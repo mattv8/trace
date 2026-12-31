@@ -2696,6 +2696,64 @@ class FirmwareFake:
             route.fallback()
 
 
+def exercise_firmware_layout(page: Page) -> None:
+    """Check the routed live run across container breakpoints without remounting serial."""
+    viewport = page.viewport_size
+    inspector_open = page.locator("#inspector").count() > 0
+    if inspector_open:
+        close_inspector(page)
+    page.evaluate("window.smokeSerialNode = document.querySelector('#firmware-serial')")
+    for width in (1093, 1800, 1040, 390):
+        page.set_viewport_size({"width": width, "height": 844})
+        page.wait_for_timeout(200)
+        columns = page.locator("#firmware-run-columns")
+        expect(columns).to_have_attribute("data-run-layout", "row-bento")
+        assert page.evaluate("window.smokeSerialNode === document.querySelector('#firmware-serial')")
+        io = page.locator("#lab-io").bounding_box()
+        serial = page.locator("#firmware-serial").bounding_box()
+        pins = page.locator("#firmware-gpio-lanes").bounding_box()
+        assert io and serial and pins
+        detail = page.locator("#firmware-run-detail").bounding_box()
+        assert detail
+        print(f"firmware layout viewport={width} detail={detail['width']:.1f} io={io} serial={serial} pins={pins}")
+        if detail["width"] >= 1360:
+            assert io["x"] + io["width"] < serial["x"]
+            assert serial["x"] + serial["width"] < pins["x"]
+        elif detail["width"] >= 720:
+            assert io["width"] >= 334
+            assert io["x"] + io["width"] < serial["x"]
+            assert pins["y"] >= max(io["y"] + io["height"], serial["y"] + serial["height"]) - 1
+        else:
+            assert io["y"] < serial["y"] < pins["y"]
+            assert page.locator("#lab-panel").evaluate("el => el.scrollWidth <= el.clientWidth")
+            for handle in ("#lab-io-resize", "#lab-run-columns-resize"):
+                expect(page.locator(handle)).to_be_hidden()
+    page.set_viewport_size({"width": 900, "height": 844})
+    detail = page.locator("#firmware-run-detail")
+    expect(detail).to_be_visible()
+    detail_width = detail.bounding_box()["width"]
+    page.set_viewport_size({"width": round(900 + 809 - detail_width), "height": 844})
+    page.wait_for_timeout(200)
+    io = page.locator("#lab-io").bounding_box()
+    serial = page.locator("#firmware-serial").bounding_box()
+    pins = page.locator("#firmware-gpio-lanes").bounding_box()
+    columns = page.locator("#firmware-run-columns").bounding_box()
+    tiles = page.locator("#lab-io [data-io-ref]")
+    assert io and serial and pins and columns
+    print(f"firmware layout detail={detail.bounding_box()['width']:.1f} io={io} serial={serial} pins={pins}")
+    assert abs(detail.bounding_box()["width"] - 809) <= 1
+    assert io["width"] >= 334
+    assert tiles.count() >= 5
+    tile_xs = [tiles.nth(index).bounding_box()["x"] for index in range(5)]
+    assert max(tile_xs) - min(tile_xs) > 1
+    assert pins["y"] >= max(io["y"] + io["height"], serial["y"] + serial["height"]) - 1
+    assert abs(pins["x"] - columns["x"]) <= 1 and abs(pins["width"] - columns["width"]) <= 1
+    assert viewport
+    page.set_viewport_size(viewport)
+    if inspector_open:
+        open_inspector(page)
+
+
 def exercise_firmware(page: Page, label: str) -> None:
     fake = FirmwareFake(page)
     page.route(f"{fake.base}/**", fake.handle)
@@ -2710,6 +2768,10 @@ def exercise_firmware(page: Page, label: str) -> None:
     expect(firmware).to_have_attribute("aria-pressed", "true")
     expect(page.locator("#lab-firmware-evidence")).to_have_count(1)
     expect(page.locator("#lab-firmware-records")).to_have_count(1)
+    if page.viewport_size and page.viewport_size["width"] >= 960:
+        idle = page.locator("#lab-firmware-idle")
+        expect(page.locator("#lab-firmware-instrument")).to_have_attribute("data-idle", "true")
+        assert idle.bounding_box()["height"] >= page.locator("#lab-firmware-bench").bounding_box()["height"] - 2
     expect_unique_ids(page)
     device = page.locator('[data-mcu-ref="U1"]')
     bar = page.locator('[data-power-for="U1"]')
@@ -2743,6 +2805,7 @@ def exercise_firmware(page: Page, label: str) -> None:
     expect(bar.locator("[data-power-status]")).to_have_text("On")
     expect(power).to_be_focused()
     expect(page.locator('[data-firmware-workbench][data-live="true"]')).to_have_count(1)
+    exercise_firmware_layout(page)
     expect(page.locator("#lab-firmware-evidence")).to_have_count(0)
     expect(page.locator("#firmware-run-list")).to_have_count(0)
     states = page.evaluate("window.smokePowerStates")

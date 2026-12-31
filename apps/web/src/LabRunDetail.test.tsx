@@ -1,6 +1,8 @@
 import { describe, expect, it, test } from 'vitest'
+// @ts-expect-error Node types are not installed in the web package.
+import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { LabRunDetail, canResizeRunColumnsHeight } from './LabRunDetail.tsx'
+import { LabRunDetail } from './LabRunDetail.tsx'
 import type { FirmwareRun } from './firmwareLive'
 import { chipRun } from './labOpenRunsTestRuns'
 import type { RunEnding } from './labRuns'
@@ -12,8 +14,10 @@ const props = { open: null, ending, run, now: new Date('2025-01-01T00:01:00Z'), 
 test('renders checks and content in order', () => {
   const html = renderToStaticMarkup(<LabRunDetail {...props} />)
   for (const text of ['Qualification run', 'Pass', 'Failed', 'Not verified', 'good', 'bad', 'unknown', 'abcdef123456']) expect(html).toContain(text)
-  const positions = ['firmware-checks', 'io-node', 'serial-node', 'pins-node', 'experiment-node'].map(text => html.indexOf(text))
+  const positions = ['io-node', 'serial-node', 'pins-node', 'firmware-checks', 'experiment-node'].map(text => html.indexOf(text))
   expect(positions).toEqual([...positions].sort((a, b) => a - b))
+  expect(html).toContain('class="lab-run-summary-line"')
+  expect(html).toContain('class="lab-checks-list"')
 })
 
 test('shows scenario drives and linked checks, with optional summary', () => {
@@ -46,6 +50,7 @@ test('shows experiment provenance without exposing UART payloads', () => {
     feedback: [{ output: 2, input: 3, delay_ns: 100, inverted: false }] }
   const checks = [{ kind: 'network', status: 'pass', detail: 'Peer completed', report: { dns_count: 2, dns_answer_count: 1, upgrade_count: 3, reconnect_count: 2 } }]
   const html = renderToStaticMarkup(<LabRunDetail {...props} run={{ ...run, kind: 'experiment', scenario, checks }} />)
+  expect(html).toContain('class="lab-provenance-grid"')
   for (const text of ['Closed loop', 'hot', 'supply', 'Simulated WebSocket peer', 'peer.test', 'DNS', 'upgrade', 'reconnect', 'UART0', '115200', '1 s']) expect(html).toContain(text)
   expect(html).not.toContain('534543524554')
   expect(html).not.toContain('/ws')
@@ -102,7 +107,7 @@ test('shows session end and hides checks for live and start', () => {
 test('serial takes the full width when there is no I/O', () => {
   const html = renderToStaticMarkup(<LabRunDetail {...props} io={null} />)
   expect(html).toContain('Lamps, buttons and relays are shown only for runs of this revision.')
-  expect(html).toContain('lab-run-columns-single')
+  expect(html).toContain('data-run-layout="sparse-io"')
 })
 
 test.each([
@@ -112,7 +117,7 @@ test.each([
   const html = renderToStaticMarkup(<LabRunDetail {...props} io={io} serialReadable={false} />)
   expect(html).toContain('serial-node')
   expect(html.includes('io-node')).toBe(!isSingleColumn)
-  expect(html.includes('lab-run-columns-single')).toBe(isSingleColumn)
+  expect(html).toContain(`data-run-layout="${isSingleColumn ? 'plain' : 'compact-serial'}"`)
   expect(html).not.toContain('role="separator"')
   expect(html).not.toContain('lab-io-resize')
   expect(html).not.toContain('lab-run-columns-resize')
@@ -130,16 +135,19 @@ test('distinguishes old and other revisions, errors and retry', () => {
 })
 
 test.each([
-  { isStacked: true, hasIo: true, serialReadable: false, expected: false },
-  { isStacked: true, hasIo: false, serialReadable: false, expected: false },
-  { isStacked: false, hasIo: false, serialReadable: false, expected: false },
-  { isStacked: false, hasIo: true, serialReadable: false, expected: true },
-  { isStacked: true, hasIo: true, serialReadable: true, expected: true },
-  { isStacked: true, hasIo: false, serialReadable: true, expected: true },
-  { isStacked: false, hasIo: true, serialReadable: true, expected: true },
-  { isStacked: false, hasIo: false, serialReadable: true, expected: true },
-])('canResizeRunColumnsHeight with $isStacked stacked, $hasIo I/O, $serialReadable readable', ({ expected, ...args }) => {
-  expect(canResizeRunColumnsHeight(args)).toBe(expected)
+  [1, 'terminal', 'row-bento'], [1, 'compact', 'compact-serial'],
+  [0, 'terminal', 'sparse-io'], [0, 'viewer', 'plain'],
+] as const)('selects layout for %s readings and %s serial', (ioCount, serialMode, layout) => {
+  expect(renderToStaticMarkup(<LabRunDetail {...props} ioCount={ioCount} serialMode={serialMode} />)).toContain(`data-run-layout="${layout}"`)
+})
+
+test('keeps responsive resize and sticky layout contracts', () => {
+  const css = readFileSync(new URL('./LabRunDetail.css', import.meta.url), 'utf8') as string
+  const source = readFileSync(new URL('./LabRunDetail.tsx', import.meta.url), 'utf8') as string
+  for (const rule of ['@container (min-width: 720px)', '@container (min-width: 1040px)', '@container (min-width: 1360px)', '.lab-io-col', ':has(.lab-power-problem)', '--lab-sticky-top', 'calc(100cqh - var(--lab-sticky-top) - var(--gap-panel))', ':is(#lab-io, #firmware-serial)', "grid-template-areas: 'io' '.' 'serial' 'rowsplit' 'pins'", "[data-run-layout='sparse-io'] #firmware-serial[data-serial-mode='terminal'] .lab-serial-terminal", '55% - 290px', 'clamp(334px, 24%, 460px)', '#firmware-experiment-provenance .section-title']) expect(css).toContain(rule)
+  expect(css).not.toContain('[data-power-allow]')
+  expect(css).not.toContain(".lab-run-columns[data-run-layout='sparse-io'] .lab-serial-terminal { height: auto; }")
+  for (const rule of ["'lab-run-columns-resize:row'", "'lab-run-columns-resize:terminal'", 'heir="#firmware-run-title"', 'observeRef: columnsRef', 'firmwareSideBySideRowHeight', "hasAttribute('data-columns-resized')", 'Resize serial output height', 'Resize board I/O and serial height', 'Resize serial and pins height', 'Resize workspace row height']) expect(source).toContain(rule)
 })
 
 describe('the end of a run', () => {

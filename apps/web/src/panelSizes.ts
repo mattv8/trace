@@ -3,6 +3,13 @@ export const GUTTER_PX = 9;
 export const BENCH_PLACES_COL_PX = 300;
 /** From this width on, band and paired add a 300px Places column. The same number is in LabBench.css. */
 export const BENCH_ULTRAWIDE_PX = 1360;
+/** From this width on, Board I/O stands beside Serial. The same number is in LabRunDetail.css. */
+export const FIRMWARE_IO_SPLIT_PX = 720;
+/** From this width on, sparse-io places Serial beside Pins. The same number is in LabRunDetail.css. */
+export const FIRMWARE_SIGNALS_SPLIT_PX = 1040;
+/** From this width on, row-bento uses three columns (Board I/O, Serial, Pins). The same number is in LabRunDetail.css. */
+export const FIRMWARE_ULTRAWIDE_PX = 1360;
+const FIRMWARE_IO_MIN_PX = 334;
 const BENCH_STACKED_EVENTS_MIN_PX = 180 + 120 + GUTTER_PX;
 export const MIN_USABLE_RESIZE_RANGE_PX = 64;
 const EVENTS_MIN_PX = 140;
@@ -121,9 +128,27 @@ export function labFirmwareBenchBounds({ containerWidth }: { containerWidth: num
   return pixelBounds({ available: containerWidth >= 960, min: 280, rawMax: Math.min(480, containerWidth - GUTTER_PX - 520), defaultValue: 320, spanPx: containerWidth });
 }
 
-export function labIoBounds({ containerWidth }: { containerWidth: number }): SplitBounds {
-  const spanPx = containerWidth - GUTTER_PX;
-  return percentBounds({ available: containerWidth >= 600, spanPx, minPx: 210, maxPx: spanPx - 310 });
+export function firmwarePinsColPx(containerWidth: number): number {
+  return clampSize(Math.round(containerWidth * 0.55 - 290), 460, 760);
+}
+
+export function labIoBounds({ containerWidth, hasPinsCol = false }: {
+  containerWidth: number; hasPinsCol?: boolean;
+}): SplitBounds {
+  const spanPx = hasPinsCol
+    ? containerWidth - firmwarePinsColPx(containerWidth) - GUTTER_PX * 2
+    : containerWidth - GUTTER_PX;
+  const bounds = percentBounds({
+    available: containerWidth >= (hasPinsCol ? FIRMWARE_ULTRAWIDE_PX : FIRMWARE_IO_SPLIT_PX),
+    spanPx,
+    minPx: FIRMWARE_IO_MIN_PX,
+    maxPx: Math.min(560, spanPx - (hasPinsCol ? 360 : 310)),
+  });
+  const defaultPx = hasPinsCol
+    ? clampSize(containerWidth * 0.24, FIRMWARE_IO_MIN_PX, 460)
+    : clampSize(containerWidth * 0.42, FIRMWARE_IO_MIN_PX, 500);
+  const defaultValue = spanPx > 0 ? clampSize(defaultPx / spanPx * 100, bounds.min, bounds.max) : bounds.min;
+  return { ...bounds, defaultValue };
 }
 
 export function labCircuitSidebarBounds({ containerWidth }: { containerWidth: number }): SplitBounds {
@@ -160,9 +185,11 @@ export function labFirmwareRunsBounds({ containerWidth, budgetHeight }: { contai
   return pixelBounds({ available: containerWidth >= 960 && budgetHeight > 0, min, rawMax, defaultValue: clampSize(Math.round(budgetHeight * 0.5), min, Math.max(min, rawMax)), spanPx: budgetHeight });
 }
 
-export function labRunColumnsBounds({ containerWidth, viewportWidth, viewportHeight }: { containerWidth: number; viewportWidth: number; viewportHeight: number }): SplitBounds {
+export function labRunColumnsBounds({ containerWidth, viewportWidth, viewportHeight, naturalHeight = 0 }: {
+  containerWidth: number; viewportWidth: number; viewportHeight: number; naturalHeight?: number;
+}): SplitBounds {
   const min = 220;
-  const rawMax = Math.min(760, Math.max(480, Math.round(viewportHeight * 0.75)));
+  const rawMax = Math.max(Math.min(760, Math.max(480, Math.round(viewportHeight * 0.75))), Math.round(naturalHeight));
   return pixelBounds({ available: containerWidth > 0 && viewportWidth >= 720 && viewportHeight > 0, min, rawMax, defaultValue: clampSize(380, min, Math.max(min, rawMax)), spanPx: viewportHeight });
 }
 

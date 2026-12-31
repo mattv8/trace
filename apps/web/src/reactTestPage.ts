@@ -16,6 +16,7 @@ export class FakeNode {
   set nodeValue(text: string) { this.data = text }
   setAttribute() {}
   removeAttribute() {}
+  hasAttribute() { return false }
   addEventListener() {}
   removeEventListener() {}
   focus() {}

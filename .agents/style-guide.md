@@ -214,7 +214,11 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   output is flat, and `#lab-pin-span` offers Show: Last 10 s and Last 60 s. The live bench
   expands across the workbench, with the sticky power bar and without Scenarios or Runs.
   Idle and replay keep their layout when `!current` or the live MCU is absent.
-  Run checks are promoted to `#firmware-checks`.
+  Run checks are promoted to `#firmware-checks`, which renders below `Pins` (in two columns from 720px).
+- Firmware run layout hooks: `#firmware-run-columns` has `[data-run-layout]` (`row-bento`, `compact-serial`, `sparse-io`, `plain`),
+  `[data-has-io]`, `[data-resizable]` and `[data-height-resizable]`; `#firmware-serial` has `[data-serial-mode]` (`terminal`,
+  `compact`, `viewer`); `#lab-io` has `[data-replay]` (when not live) and `[data-empty]` (no readings); `.lab-firmware-workbench` and
+  `#lab-firmware-instrument` have `[data-idle]` when no run is shown.
 - Field ids. Strip: `#field-strip`, `#field-name`, `#field-legend`, `#field-play`, `#field-time`,
   `#field-peak`, `#field-status`, `#field-show`, `#field-announce`. Inspector sections, each a
   native `details` with `data-inspector-section`, in this order: `#inspector-lab-run` (Lab → Circuit only, **Run details**, `#lab-run-details`), `#inspector-simulation` (`#inspector-run`, a select;
@@ -249,6 +253,8 @@ vendor's assets or branding, except the monochrome agent icons with their notice
 - Vertical dividers (7): `#inspector-resize`, `#drawers-resize`,
   `#lab-firmware-bench-resize`, `#lab-io-resize`, `#lab-circuit-sidebar-resize`, `#lab-events-resize`,
   `#lab-bench-resize` (board and scope, 0.8 to 1 until it is moved; in `band` and `paired` it sits in Row 1, and from 1360px it stops before the 300px Places column).
+  - `#lab-io-resize` is active in `row-bento` from 720px (minimum 334px, which keeps two tile columns). From 1360px its bounds
+    exclude `--lab-pins-col` (`clamp(460px, 55% - 290px, 760px)`). It is hidden in every other layout.
 - Horizontal dividers (11): `#view-panel-resize`, `#design-notes-resize`, `#notes-composer-resize`, `#lab-firmware-runs-resize`,
   `#lab-run-columns-resize`, `#lab-new-simulation-resize`, `#lab-scope-height-resize`,
   `#lab-events-stack-resize`, `#lab-board-height-resize`, `#lab-places-height-resize`,
@@ -263,6 +269,12 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   - `#lab-board-height-resize` sizes the board canvas, which re-fits and is never clipped. It is active in
     side-by-side `compact` and in stacked layouts (720–959px). It is hidden in side-by-side `band`, `paired` and
     `plain`, where `#lab-scope-height-resize` sizes the bench.
+  - `#lab-run-columns-resize` exists only when `#firmware-serial` is `data-serial-mode="terminal"`. It is hidden for `viewer`
+    and for an ended `compact` serial. It uses `lab-run-columns-resize:terminal` when stacked, or `sparse-io` below 1040px, and
+    `lab-run-columns-resize:row` in side-by-side `row-bento` (720px and wider) and `sparse-io` (1040px and wider). Between
+    Serial and Pins it sits in `#firmware-run-columns` for side-by-side `row-bento` from 720px to 1359px, stacked terminal
+    below 720px, and `sparse-io` below 1040px. Below `#firmware-run-columns` it sits in ultrawide three-column `row-bento`
+    (1360px and wider) and `sparse-io` from 1040px.
 - Circuit Lab bench layouts (`[data-bench-layout]` on `#lab-bench-grid`, chosen by `benchLayout` in `labBenchLayout.ts`):
   `plain` when there are no Places (with or without Events); `paired` when a run has Events, with Events beside Places;
   `compact` for a DC operating point of up to 8 valid traces, or empty waveforms; otherwise `band`.
@@ -273,6 +285,12 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   is height-resized, Board sticks to the top of its row side by side (and in `compact` beside stacked Scope and
   Places; from 1360px in `band` and `paired`, Scope sticks beside Places as well). Tab order is Board, Scope, Places side by side and on phones;
   stacked desktop keeps Board, Places, Scope.
+- Firmware Lab responsive layout: `Board I/O`, `Serial` and `Pins` stay permanent children of `#firmware-run-columns` across
+  breakpoints, so nothing remounts when the layout changes. In ultrawide `row-bento` (1360px and wider), `Board I/O` and
+  `Serial` both stick below the live power bar, offset by `--lab-sticky-top` (the bar height with a fine or coarse pointer,
+  plus the 9px gap). Stickiness disables while the row is height-resized (`[data-columns-resized="true"]`) or while `.lab-power-problem` is shown.
+  Replay `#lab-io` readouts are compact horizontal rows, with the note "Follows the replay time in Pins." From 960px
+  `#lab-firmware-idle` stretches to the bench height, with "No firmware runs yet" centred.
 - A run with a board has no `#lab-events-resize`, because its events stand below or beside Places.
 
 Enforced by `tests/browser_smoke.py` (both colour schemes), `tests/browser_accounts.py` and the
@@ -797,7 +815,7 @@ transparent border and a fully rounded end; hover and active use the stronger to
 - The Firefox properties sit in `@supports not selector(::-webkit-scrollbar)`. Chrome 121 and later
   ignore the WebKit rules once `scrollbar-color` is set, so the guard keeps the two sets apart.
 - `.scroll-quiet` hides a bar and keeps the scroll. Canvas surfaces never show a bar.
-- `scrollbar-gutter: stable` is set in `styles/base.css` on `.page` and on list or table scrollers that refresh on a timer.
+- `scrollbar-gutter: stable` is set in `styles/base.css` on `.page` (except `#lab-panel`) and on list or table scrollers that refresh on a timer.
 - No other stylesheet sets `scrollbar-width`, `scrollbar-color`, `scrollbar-gutter` or `::-webkit-scrollbar`.
 
 ## Cascade layers

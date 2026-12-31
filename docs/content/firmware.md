@@ -6,7 +6,7 @@ Firmware Lab runs a program on a virtual device. It emulates firmware; it doesn�
 
 Open a project with a supported microcontroller and choose **Lab → Firmware**, then **Upload firmware**. Use only firmware you trust.
 
-The idle panel offers **Power on**, **Record** and **Scenarios**. **Copy prompt** asks your agent for a test. Titles and summaries don’t change test identity.
+The centered **No firmware runs yet** panel fills the bench until you select a run. The device offers **Power on**, **Record** and **Scenarios**. **Copy prompt** asks your agent for a test. Titles and summaries don’t change test identity.
 
 ![The U1 device of an example project with Upload firmware and no runs yet](shot:firmware)
 
@@ -14,11 +14,13 @@ The idle panel offers **Power on**, **Record** and **Scenarios**. **Copy prompt*
 
 Choose **Power on** for the live bench. In **Board I/O**, hold button cards, choose **Restart**, or adjust analog sliders and presets. **Serial output** streams firmware text. Under **Pins → Show**, pick **Last 10 s** or **Last 60 s**. **Power off** restores the idle panel.
 
+On very wide screens, **Board I/O**, **Serial output** and **Pins** sit in three columns below the live power bar. **Board I/O** and **Serial output** stay visible as you scroll.
+
 ![The live bench with Board I/O cards, Serial output and live Pins](shot:firmware-live)
 
 ## 3. Review a run
 
-Select a run under **Runs**. Review **Checks** above **Board I/O** and **Serial output**, then compare **Pins** with what you expected.
+Select a run under **Runs**. Compare **Pins** with what you expected, then review **Checks** below it. On wide screens, checks use two columns. Replay **Board I/O** tiles are compact horizontal readouts; an empty ended or restricted **Serial output** collapses.
 
 In this example, the **quiet** check began at 1.5 s; it doesn’t establish the voltage during startup.
 

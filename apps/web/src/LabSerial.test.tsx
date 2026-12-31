@@ -9,6 +9,21 @@ it('does not show serial output to viewers', () => {
   expect(html).toContain('Only owners and editors can read serial output, because firmware can print passwords.')
   expect(html).not.toContain('role="log"')
   expect(html).not.toContain('secret')
+  expect(html).toContain('data-serial-mode="viewer"')
+})
+
+it('chooses the serial mode from the run state', () => {
+  const base = { allowed: true, caption: '', resolvedTheme: 'light' as const, text: '' }
+  const modeOf = (props: Partial<Parameters<typeof LabSerial>[0]> & { live: boolean }) =>
+    renderToStaticMarkup(createElement(LabSerial, { ...base, ...props }))
+  expect(modeOf({ live: false })).toContain('data-serial-mode="compact"')
+  expect(modeOf({ live: true })).toContain('data-serial-mode="terminal"')
+  expect(modeOf({ live: false, isLoading: true })).toContain('data-serial-mode="terminal"')
+  expect(modeOf({ live: false, text: 'printed' })).toContain('data-serial-mode="terminal"')
+  const pages = { part: 1, count: 2, wanted: null, hasProblem: false, onPart: () => {} }
+  expect(modeOf({ live: false, pages })).toContain('data-serial-mode="terminal"')
+  expect(modeOf({ live: false, mode: 'viewer' })).toContain('data-serial-mode="viewer"')
+  expect(modeOf({ live: false, mode: 'terminal' })).toContain('data-serial-mode="terminal"')
 })
 
 it('renders escaped plain text while the terminal loads', () => {

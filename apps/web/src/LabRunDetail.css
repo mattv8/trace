@@ -10,34 +10,80 @@
 .lab-run-end { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
 .lab-run-end > p { flex: 1 1 260px; margin: 0; }
 .lab-run-refusal { margin: 0; scroll-margin-block: var(--space-3); }
+.lab-run-summary-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); min-width: 0; }
+.lab-provenance-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: var(--space-3); min-width: 0; }
+.lab-checks-list { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; }
 @media (pointer: coarse) { .lab-run-end .btn { min-height: var(--h-touch); } }
-#firmware-run-title.section-title, #firmware-checks .section-title { margin: 0; }
+#firmware-run-title.section-title, #firmware-checks .section-title, #firmware-experiment-provenance .section-title { margin: 0; }
 #firmware-injection h3 { margin: 0; }
 
 .lab-run-columns {
   --lab-io-split: 41.7;
+  --lab-sticky-top: calc(var(--h-control) + 2 * var(--space-2) + 2px + var(--gap-panel));
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: 'io' 'serial' 'pins';
   gap: var(--gap-panel);
 }
-
+.lab-run-columns:not([data-has-io]) { grid-template-areas: 'serial' 'pins'; }
+.lab-run-columns[data-has-io][data-height-resizable='true'] { grid-template-areas: 'io' '.' 'serial' 'rowsplit' 'pins'; grid-template-rows: auto var(--gap-panel) auto var(--gap-panel) auto; row-gap: 0; }
+.lab-run-columns:not([data-has-io])[data-height-resizable='true'] { grid-template-areas: 'serial' 'rowsplit' 'pins'; grid-template-rows: auto var(--gap-panel) auto; row-gap: 0; }
+@media (pointer: coarse) { .lab-run-columns { --lab-sticky-top: calc(var(--h-touch) + 2 * var(--space-2) + 2px + var(--gap-panel)); } }
+.lab-io-col { display: contents; }
+#lab-io { grid-area: io; min-width: 0; }
+#lab-io-resize { grid-area: iosplit; }
+#firmware-serial { grid-area: serial; min-width: 0; }
+.lab-run-columns #lab-run-columns-resize { grid-area: rowsplit; }
+#firmware-gpio-lanes { grid-area: pins; min-width: 0; }
 #lab-io-resize, #lab-run-columns-resize { display: none; }
-.lab-run-detail[data-columns-resized='true'] .lab-run-columns { align-items: stretch; }
 
-@container (min-width: 600px) {
-  .lab-run-columns:not(.lab-run-columns-single) {
-    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
-  }
-  .lab-run-columns:not(.lab-run-columns-single)[data-resizable='true'] { grid-template-columns: calc((100% - var(--gap-panel)) * var(--lab-io-split) / 100) var(--gap-panel) minmax(0, 1fr); column-gap: 0; }
-  .lab-run-columns:not(.lab-run-columns-single)[data-resizable='true'] > #lab-io { min-width: 0; overflow-x: auto; }
-  .lab-run-columns:not(.lab-run-columns-single)[data-resizable='true'] > #lab-io-resize { display: flex; }
-  .lab-run-detail[data-columns-resized='true'] .lab-run-columns { height: var(--lab-run-columns-height); }
-  .lab-run-detail[data-columns-resized='true'] .lab-run-columns > #lab-io { min-height: 0; overflow-y: auto; }
-  .lab-run-detail[data-columns-resized='true'] .lab-run-columns > #firmware-serial { min-height: 0; overflow: hidden; }
+@container (min-width: 720px) {
+  .lab-checks-list { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: var(--space-4); }
+  .lab-run-columns[data-run-layout='row-bento'] { grid-template-columns: clamp(334px, 42%, 500px) minmax(0, 1fr); grid-template-areas: 'io serial' 'pins pins'; }
+  .lab-run-columns[data-run-layout='row-bento'][data-resizable='true'] { grid-template-columns: clamp(334px, 42%, 500px) var(--gap-panel) minmax(0, 1fr); grid-template-areas: 'io iosplit serial' 'pins pins pins'; column-gap: 0; }
+  .lab-run-columns[data-run-layout='row-bento'][data-io-resized='true'] { grid-template-columns: calc((100% - var(--gap-panel)) * var(--lab-io-split) / 100) var(--gap-panel) minmax(0, 1fr); }
+  .lab-run-columns[data-run-layout='row-bento'][data-height-resizable='true'] { grid-template-areas: 'io serial' 'rowsplit rowsplit' 'pins pins'; grid-template-rows: auto var(--gap-panel) auto; row-gap: 0; }
+  .lab-run-columns[data-run-layout='row-bento'][data-resizable='true'][data-height-resizable='true'] { grid-template-areas: 'io iosplit serial' 'rowsplit rowsplit rowsplit' 'pins pins pins'; }
+  .lab-run-detail[data-columns-resized='true'] .lab-run-columns[data-run-layout='row-bento'] { grid-template-rows: var(--lab-run-columns-height) auto; }
+  .lab-run-detail[data-columns-resized='true'] .lab-run-columns[data-run-layout='row-bento'][data-height-resizable='true'] { grid-template-rows: var(--lab-run-columns-height) var(--gap-panel) auto; }
+  .lab-run-detail[data-columns-resized='true'] .lab-run-columns[data-run-layout='row-bento'] #lab-io { min-height: 0; height: 100%; overflow-y: auto; }
+  .lab-run-detail[data-columns-resized='true'] .lab-run-columns[data-run-layout='row-bento'] #firmware-serial { min-height: 0; height: 100%; overflow: hidden; }
+  .lab-run-columns[data-resizable='true'] > #lab-io-resize { display: flex; }
 }
 
-@container (max-width: 599px) {
-  .lab-run-detail[data-columns-resized='true'] .lab-serial-terminal { height: var(--lab-run-columns-height); min-height: 160px; }
+@container (max-width: 719.98px) {
+  .lab-run-detail[data-columns-resized='true'] #firmware-serial[data-serial-mode='terminal'] .lab-serial-terminal { height: var(--lab-run-columns-height); min-height: 160px; }
+}
+@container (min-width: 720px) and (max-width: 1039.98px) {
+  .lab-run-detail[data-columns-resized='true'] .lab-run-columns[data-run-layout='sparse-io'] #firmware-serial[data-serial-mode='terminal'] .lab-serial-terminal { height: var(--lab-run-columns-height); min-height: 160px; }
+}
+
+@container (min-width: 1040px) {
+  .lab-run-columns[data-run-layout='sparse-io'] { grid-template-columns: minmax(0, 44%) minmax(0, 1fr); grid-template-areas: 'io io' 'serial pins'; grid-template-rows: auto auto; row-gap: var(--gap-panel); }
+  .lab-run-columns[data-run-layout='sparse-io']:not([data-has-io]) { grid-template-areas: 'serial pins'; grid-template-rows: auto; }
+  .lab-run-detail[data-columns-resized='true'] .lab-run-columns[data-run-layout='sparse-io'] { grid-template-rows: auto var(--lab-run-columns-height); }
+  .lab-run-detail[data-columns-resized='true'] .lab-run-columns[data-run-layout='sparse-io']:not([data-has-io]) { grid-template-rows: var(--lab-run-columns-height); }
+  .lab-run-detail[data-columns-resized='true'] .lab-run-columns[data-run-layout='sparse-io'] #firmware-serial { min-height: 0; height: 100%; overflow: hidden; }
+  .lab-run-detail[data-columns-resized='true'] .lab-run-columns[data-run-layout='sparse-io'] #firmware-gpio-lanes { min-height: 0; height: 100%; overflow-y: auto; }
+}
+
+@container (min-width: 1360px) {
+  .lab-run-columns[data-run-layout='sparse-io'] { grid-template-columns: minmax(0, 42%) minmax(0, 1fr); }
+  .lab-run-columns[data-run-layout='row-bento'] { --lab-pins-col: clamp(460px, 55% - 290px, 760px); grid-template-columns: clamp(334px, 24%, 460px) minmax(360px, 1fr) var(--lab-pins-col); grid-template-areas: 'io serial pins'; grid-template-rows: auto; column-gap: var(--gap-panel); row-gap: 0; }
+  .lab-run-columns[data-run-layout='row-bento'][data-resizable='true'] { grid-template-columns: clamp(334px, 24%, 460px) var(--gap-panel) minmax(360px, 1fr) var(--gap-panel) var(--lab-pins-col); grid-template-areas: 'io iosplit serial . pins'; column-gap: 0; }
+  .lab-run-columns[data-run-layout='row-bento'][data-io-resized='true'] { grid-template-columns: calc((100% - var(--lab-pins-col) - 2 * var(--gap-panel)) * var(--lab-io-split) / 100) var(--gap-panel) minmax(360px, 1fr) var(--gap-panel) var(--lab-pins-col); }
+  .lab-run-columns[data-run-layout='row-bento'] .lab-io-col { display: block; grid-area: io; align-self: stretch; min-width: 0; min-height: 0; }
+  .lab-run-detail:not([data-columns-resized='true']) .lab-run-columns[data-run-layout='row-bento'] :is(#lab-io, #firmware-serial) { position: sticky; top: 0; max-height: 100cqh; }
+  .lab-run-detail:not([data-columns-resized='true']) .lab-run-columns[data-run-layout='row-bento'] #lab-io { overflow-y: auto; }
+  .lab-run-detail:not([data-columns-resized='true']) .lab-run-columns[data-run-layout='row-bento'] #firmware-serial { overflow: hidden; }
+  .lab-run-detail:not([data-columns-resized='true']) .lab-run-columns[data-run-layout='row-bento'][data-live='true'] :is(#lab-io, #firmware-serial) { top: var(--lab-sticky-top); max-height: calc(100cqh - var(--lab-sticky-top) - var(--gap-panel)); }
+  #lab-firmware-instrument:has(.lab-power-problem) .lab-run-detail:not([data-columns-resized='true']) .lab-run-columns[data-run-layout='row-bento'] #lab-io { position: static; max-height: none; overflow: visible; }
+  #lab-firmware-instrument:has(.lab-power-problem) .lab-run-detail:not([data-columns-resized='true']) .lab-run-columns[data-run-layout='row-bento'] #firmware-serial { position: static; max-height: none; }
+  .lab-run-detail[data-columns-resized='true'] .lab-run-columns[data-run-layout='row-bento'] { height: var(--lab-run-columns-height); grid-template-rows: minmax(0, 1fr); }
+  .lab-run-detail[data-columns-resized='true'] .lab-run-columns[data-run-layout='row-bento'] .lab-io-col { height: 100%; }
+  .lab-run-detail[data-columns-resized='true'] .lab-run-columns[data-run-layout='row-bento'] #lab-io { height: 100%; min-height: 0; overflow-y: auto; }
+  .lab-run-detail[data-columns-resized='true'] .lab-run-columns[data-run-layout='row-bento'] #firmware-serial { height: 100%; min-height: 0; overflow: hidden; }
+  .lab-run-detail[data-columns-resized='true'] .lab-run-columns[data-run-layout='row-bento'] #firmware-gpio-lanes { height: 100%; min-height: 0; overflow-y: auto; }
 }
 
 @media (min-width: 720px) {
@@ -45,6 +91,6 @@
 }
 
 @media (max-width: 719px) {
-  #lab-run-columns-resize { display: none; }
+  #lab-io-resize, #lab-run-columns-resize { display: none; }
 }
 .lab-run-detail .record-row[data-linked='true'] { background: var(--color-hover); }

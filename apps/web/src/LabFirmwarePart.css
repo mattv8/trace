@@ -15,6 +15,9 @@
 
 @container (min-width: 960px) {
   .lab-firmware-workbench { grid-template-columns: minmax(280px, 320px) minmax(0, 1fr); }
+  .lab-firmware-workbench[data-idle='true'] { align-items: stretch; }
+  #lab-firmware-instrument[data-idle='true'] { align-content: stretch; }
+  #lab-firmware-idle { align-content: center; justify-items: center; text-align: center; min-height: 100%; }
   .lab-firmware-bench { position: sticky; top: 0; max-height: 100cqh; overflow-y: auto; align-content: start; }
   .lab-firmware-workbench[data-resizable='true'] { grid-template-columns: var(--lab-bench-size) var(--gap-panel) minmax(0, 1fr); column-gap: 0; }
   .lab-firmware-workbench[data-resizable='true'] > #lab-firmware-bench-resize { display: flex; }
