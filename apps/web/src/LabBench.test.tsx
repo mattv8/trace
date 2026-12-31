@@ -74,6 +74,12 @@ describe('LabBench', () => {
       expect(benchGrid(render({ ...nothingYet, state }))).toContain('data-bench-layout="plain"')
     }
   })
+  it('marks operating points before fields arrive regardless of bench layout', () => {
+    const point = { ...report, x: [0], traces: Array.from({ length: 9 }, (_, i) => ({ name: `v${i}`, unit: 'V', values: [1] })) }
+    expect(benchGrid(render({ ...nothingYet, state: 'waiting' }, true, false, point))).toContain('data-field-operating-point')
+    expect(benchGrid(render({ ...nothingYet, state: 'waiting' }, true, false, report))).not.toContain('data-field-operating-point')
+    expect(benchGrid(render({ ...nothingYet, state: 'waiting' }, true, false, { ...report, x: [] }))).not.toContain('data-field-operating-point')
+  })
   it('marks the grid only while the places are shown', () => {
     expect(benchGrid(render({ ...nothingYet, state: 'waiting' }))).toContain('data-has-places')
     expect(benchGrid(render({ data: null, summary: testSummary, state: 'ready' }))).toContain('data-has-places')
