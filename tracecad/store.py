@@ -14,6 +14,13 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .engineering import (
+    PAD_SPACING_CODE,
+    PAD_SPACING_PREFIX,
+    evidence_rules,
+    settled_by,
+)
+
 SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb")
 NO_CONNECT_HISTORY_LIMIT = 32
 HISTORY_LIMIT = 200
@@ -115,7 +122,8 @@ def _modified_at(directory):
         return None
 
 
-FABRICATION_REOPEN_PREFIXES = ("overhang-", "assembly-mask-", "assembly-holes-", "assembly-export-")
+FABRICATION_REOPEN_PREFIXES = ("overhang-", "assembly-mask-", "assembly-holes-", "assembly-export-",
+                               PAD_SPACING_PREFIX)
 
 
 def reopens(identifier: str, ruled: Collection[str]) -> bool:
@@ -137,9 +145,33 @@ def _footprint_reviews(design: dict) -> set[str]:
             and footprint.startswith("Project:")}
 
 
+def _retire_pad_spacing(current: dict, incoming: dict, previous: Path, earlier: list[dict], findings: list[dict]) -> dict:
+    """Drop the decision about a pad spacing finding that this change removes. Left open, it would block a first article.
+
+    A record that the change edits, that a rule names or that never had such a finding stays.
+    """
+    if not any(row["id"].startswith(PAD_SPACING_PREFIX) for row in current["evidence"]):
+        return current
+    from .engine import Evidence
+    from .pad_spacing import pad_spacing_findings
+
+    prior = _read_json(previous / "design.json")
+    # Revisions from before this check have no stored finding, only that of a job.
+    earlier = [*earlier, *pad_spacing_findings(prior, previous / "board.kicad_pcb")]
+    before, after = ({settled_by(row) for row in rows if row.get("code") == PAD_SPACING_CODE}
+                     for rows in (earlier, findings))
+    ruled = {rule["id"] for state in (prior, current) for rule in evidence_rules(state)}
+    old = {row["id"]: row for row in prior.get("evidence") or []}
+    sent = {row["id"]: Evidence.model_validate(row).model_dump(mode="json", exclude_none=True)
+            for row in incoming.get("evidence") or []}
+    retired = {identifier for identifier in before - after - ruled
+               if identifier in old and old[identifier]["category"] == "decision" and old[identifier] == sent.get(identifier)}
+    return {**current, "evidence": [row for row in current["evidence"] if row["id"] not in retired]}
+
+
 def _reopen_reviews(design: dict, previous: Path, *, source_changed=False) -> dict:
     from .engine import Design
-    from .engineering import evidence_rules, reopened_ids
+    from .engineering import reopened_ids
     from .fabrication import ALL_REQUIRED_EVIDENCE
 
     current = Design.model_validate(design).model_dump(mode="json", exclude_none=True)
@@ -601,6 +633,7 @@ class Store:
                 current = _read_json(destination / "design.json")
                 reopened = (_reopen_reviews(current, previous, source_changed=True) if source_changed
                             else {**current, "evidence": [dict(item) for item in current["evidence"]]})
+                reopened = _retire_pad_spacing(reopened, design, previous, manifest["findings"], findings)
                 first_article.require_measurement_outcomes(
                     previous_design, reopened, tests,
                     previous_board=first_article.hardware_id(previous_design, manifest["digests"]),

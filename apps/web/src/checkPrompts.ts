@@ -1,4 +1,4 @@
-import { PROFILE_LABELS, SCOPE_ARIA_LABELS, displayVendor, legacyApprovalCause, statusWord, stepDetail, type DisplayStep } from './package'
+import { PROFILE_LABELS, SCOPE_ARIA_LABELS, displayVendor, legacyApprovalCause, pcbwaySummary, statusWord, stepDetail, type DisplayStep } from './package'
 import type { GateAction, ReconciliationCaseStatus, ResolvedFabricationTarget, SimulationPrerequisite, SimulationReconciliation } from './types'
 
 /** Kept identical to REVIEW_PROMPT in tracecad/review_prompt.py by tests/test_review_prompt.py. */
@@ -76,9 +76,10 @@ function actionLines({ action, code, evidence_id, responsible, ref, refs = [], d
   return [`- ${oneLine(action)} (${oneLine(context)})`, ...details.map(detail => `  - ${oneLine(detail)}`)]
 }
 
-export function buildManufacturingPrompt(project: string, revisionLabel: string | undefined, actions: GateAction[], target?: Pick<ResolvedFabricationTarget, 'profile' | 'scope' | 'vendor'>): string {
+export function buildManufacturingPrompt(project: string, revisionLabel: string | undefined, actions: GateAction[], target?: Pick<ResolvedFabricationTarget, 'profile' | 'scope' | 'vendor' | 'pcbway'>): string {
   const vendor = target ? displayVendor(target) : null
-  const context = target ? ` (${PROFILE_LABELS[target.profile]} profile${vendor ? `, vendor ${quoted(vendor)}` : ''}, ${SCOPE_ARIA_LABELS[target.scope]})` : ''
+  const choices = target ? pcbwaySummary(target).join(', ') : ''
+  const context = target ? ` (${PROFILE_LABELS[target.profile]} profile${vendor ? `, vendor ${quoted(vendor)}` : ''}${choices ? `, ${choices}` : ''}, ${SCOPE_ARIA_LABELS[target.scope]})` : ''
   return [
     `Resolve the manufacturing rule blockers${context} of my Trace project ${projectLabel(project, revisionLabel)}.`,
     '',

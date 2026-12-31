@@ -861,6 +861,8 @@ class Jobs:
                     job["termination"] = result["termination"]
                 if "gate" in result:
                     job["gate"] = {**result["gate"], "job_id": job["id"]}
+                if result.get("pad_spacing_checked"):
+                    job["pad_spacing_checked"] = True
                 if "routed_paths" in result:
                     job["routed_paths"] = _stamp_routed(result["routed_paths"], job["revision"])
         except Exception as exc:  # noqa: BLE001 - a failed job must not stop the worker

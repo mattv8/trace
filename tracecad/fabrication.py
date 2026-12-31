@@ -10,12 +10,23 @@ import string
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import get_args
 
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
 from . import engineering, evidence, lab
-from .engine import FabricationTarget
+from .engine import FabricationTarget, PcbwayChoices
+from .pcbway_mask import (
+    PROCESS_LABELS,
+    SOURCE_URL,
+    VERIFIED_ON,
+    Choices,
+    CopperWeight,
+    MaskColor,
+    Process,
+    published_limits,
+)
 from .qualification import design_digest
 from .sim.qualification import NOMINAL, NOT_RUN, PREREQUISITE_NOT_RUN
 from .sim.qualification import RELEASE as RELEASE_PURPOSE
@@ -70,13 +81,25 @@ PROFILES = {
 
 def target_of(design: dict) -> dict:
     target = design.get("fabrication")
-    return {"profile": (target or {}).get("profile", "generic"),
-            "scope": (target or {}).get("scope", "assembly"),
-            "vendor": (target or {}).get("vendor"), "is_default": target is None}
+    result = {"profile": (target or {}).get("profile", "generic"),
+              "scope": (target or {}).get("scope", "assembly"),
+              "vendor": (target or {}).get("vendor"), "is_default": target is None}
+    if (target or {}).get("pcbway"):
+        result["pcbway"] = target["pcbway"]
+    return result
 
 
 def capabilities_summary() -> dict:
-    return {name: asdict(spec) for name, spec in PROFILES.items()}
+    profiles = {name: asdict(spec) for name, spec in PROFILES.items()}
+    profiles["pcbway"]["pad_spacing"] = {
+        "limits": [asdict(limit) for limit in published_limits(Choices())],
+        "processes": list(get_args(Process)),
+        "outer_copper_oz": list(get_args(CopperWeight)),
+        "solder_mask_colors": list(get_args(MaskColor)),
+        "source": SOURCE_URL,
+        "verified_on": VERIFIED_ON,
+    }
+    return profiles
 
 
 def excluded_components(design: dict) -> list[str]:
@@ -92,17 +115,24 @@ def waived_on_bare_board(design: dict, identifier: str) -> bool:
     return identifier not in {rule["id"] for rule in engineering.evidence_rules(design)}
 
 
-def save_target(store, jobs, name: str, expected: str, profile: str, scope: str, vendor: str | None = None) -> dict:
-    target = FabricationTarget(profile=profile, scope=scope,
+def save_target(store, jobs, name: str, expected: str, profile: str, scope: str, vendor: str | None = None,
+                pcbway: PcbwayChoices | None = None) -> dict:
+    target = FabricationTarget(profile=profile, scope=scope, pcbway=pcbway,
                                vendor=(vendor.strip() or None) if isinstance(vendor, str) else vendor)
     head = store.inspect(name)
     if head["revision"] != expected:
         raise RevisionConflict("revision conflict")
     design = dict(head["design"])
     current = target_of(design)
-    if (target.profile, target.scope, target.vendor) == (current["profile"], current["scope"], current["vendor"]):
+    saved = target.model_dump(exclude_none=True)
+    if target.profile == current["profile"] == "pcbway":
+        choices = {**current.get("pcbway", {}), **(pcbway.model_dump(exclude_unset=True) if pcbway else {})}
+        saved = target.model_copy(update={"pcbway": PcbwayChoices(**choices).chosen()}).model_dump(exclude_none=True)
+    if (target.profile, target.scope, target.vendor, saved.get("pcbway")) == (
+        current["profile"], current["scope"], current["vendor"], current.get("pcbway")
+    ):
         raise ValueError("Manufacturing target is unchanged")
-    design["fabrication"] = target.model_dump(exclude_none=True)
+    design["fabrication"] = saved
     return jobs.refreshed(store.save(design, expected))
 WARNING_ONLY_CODE = "review_required"
 SIMULATED_STATUS = "simulated"
@@ -599,7 +629,8 @@ def _finding_reasons(findings: list[dict], resolved: set[str], *, automatic: boo
                 code.startswith("open_") or code in SIMULATION_FINDINGS or code in {
                     WARNING_ONLY_CODE, "generic_symbols", "unlisted_pads", "footprint_review", "pin_driver_uncertain",
                     "unverified_assumptions", "no_validation_profile", "courtyard_overhang",
-                    "mask_web_narrow", "thermal_holes_under_paste", "manufacturing_blocked", "failed_measurement",
+                    "mask_web_narrow", engineering.PAD_SPACING_CODE, "thermal_holes_under_paste",
+                    "manufacturing_blocked", "failed_measurement",
                 }
             ):
                 continue
@@ -965,6 +996,10 @@ def _checklist(design: dict, revision: str, reasons: list[str], firmware: dict |
     eligible = not reasons
     target = target_of(design)
     spec = PROFILES[target["profile"]]
+    choices = target.get("pcbway", {})
+    process = PROCESS_LABELS.get(choices.get("process"), "Not decided")
+    copper = f'{choices["outer_copper_oz"]} oz' if choices.get("outer_copper_oz") else "Not decided"
+    color = choices.get("solder_mask_color", "").replace("_", " ").capitalize() or "Not decided"
     assembly = target["scope"] == "assembly"
     review_scope = "fabrication and assembly" if assembly else "fabrication"
     excluded_section = [
@@ -1027,6 +1062,8 @@ def _checklist(design: dict, revision: str, reasons: list[str], firmware: dict |
         "",
         "## Service choices",
         "",
+        *([f"- PCBWay process: {process}", f"- Outer copper: {copper}", f"- Solder mask color: {color}"]
+          if target["profile"] == "pcbway" else []),
         *(["- Fabrication and assembly: includes BOM, placement (CPL) and assembly PDF. Requires no blockers."]
           if assembly else ["Bare-board fabrication only: no BOM, placement file or assembly checks were run."]),
         "- Choose the service yourself; Trace does not order.",

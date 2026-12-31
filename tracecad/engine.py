@@ -32,7 +32,9 @@ from .multilayer import (
     VIA_DRILL_MM,
     VIA_RADIUS_MM,
 )
+from .pad_spacing import pad_spacing_findings
 from .pcb import write_board
+from .pcbway_mask import CopperWeight, MaskColor, Process
 from .pin_roles import PinRoles
 from .project_footprints import ProjectFootprint
 from .routing import CLEARANCE, EDGE_CLEARANCE, TRACE_WIDTH
@@ -407,13 +409,35 @@ FabricationProfile = Literal["generic", "jlcpcb", "pcbway", "oshpark"]
 FabricationScope = Literal["assembly", "bare_board"]
 
 
+class PcbwayChoices(Record):
+    process: Process | None = None
+    outer_copper_oz: CopperWeight | None = None
+    solder_mask_color: MaskColor | None = None
+
+    @field_validator("outer_copper_oz", mode="before")
+    @classmethod
+    def validate_copper_weight(cls, value):
+        if value is not None and type(value) is not int:
+            raise ValueError("outer copper weight must be an integer")
+        return value
+
+    def chosen(self) -> "PcbwayChoices | None":
+        """Nothing when no choice is made, so that the design stays as it was without them."""
+        return self if any(self.model_dump().values()) else None
+
+
 class FabricationTarget(Record):
     profile: FabricationProfile = "generic"
     scope: FabricationScope = "assembly"
     vendor: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)] | None = None
+    pcbway: PcbwayChoices | None = None
 
     @model_validator(mode="after")
     def validate_target(self):
+        if self.pcbway is not None:
+            if self.profile != "pcbway":
+                raise ValueError("pcbway choices are allowed only for the pcbway profile")
+            self.pcbway = self.pcbway.chosen()
         if self.vendor is not None:
             if not self.vendor.isprintable():
                 raise ValueError("vendor must contain printable characters only")
@@ -573,6 +597,7 @@ def _generate(design: Design, dest: Path, earlier_no_connects, *, strict_routing
         data["routing"]["fingerprint"] = board.restamped
     (dest / "design.json").write_text(json.dumps(data, indent=2) + "\n")
     findings = board.findings
+    findings.extend(pad_spacing_findings(data, dest / "board.kicad_pcb"))
     if design.enclosure:
         from .enclosure import report
 

@@ -20,6 +20,10 @@ const group = (code: string, severity: Finding['severity'], count = 1, message =
 const noReview: EngineeringReviewState = { status: 'loading', review: null, retry: () => {} }
 const idlePackage: PackageView = { state: 'idle', summary: 'Not run', jobId: '', steps: [], blockers: [], submissionFiles: [], reviewFiles: [] }
 const handlers = { busy: false, running: false, onRun: () => {}, onSelect: () => {}, onShowRoute: () => {} }
+const spacing = { status: 'depends', pairs: [{ pads: ['1', '2'], side: 'top', gap_mm: 0.21, exact: true, status: 'depends' }],
+  choices: { process: null, outer_copper_oz: null, solder_mask_color: null }, minimum_mm: null, limits: [],
+  compatible_colors: [], unmeasured_pads: [], source: 'https://example.com', verified_on: '2026-12-31' }
+const spacingFinding: Finding = { code: 'pcbway_pad_spacing', severity: 'error', ref: 'IC1', message: 'Pads are 0.21 mm apart. Remaining detail.', pad_spacing: spacing }
 const project = { name: 'board', revision: 'abc', history: ['abc'], jobs: [], findings: [], design: { components: [] } } as unknown as Project
 const packageProps = {
   project, revision: 'abc', requestedRevision: 'abc', pkg: idlePackage,
@@ -53,6 +57,20 @@ const renderRoutes = (groups: ReturnType<typeof routedGroup>[], revision = 'abcd
 
 it('formats millimetres to two decimal places without trailing zeroes', () => {
   expect([12.3456789, 37.300000000000004, 10].map(formatMm)).toEqual(['12.35', '37.3', '10'])
+})
+
+it('shows the complete message when a pad-spacing payload is malformed', () => {
+  const finding: Finding = { code: 'pcbway_pad_spacing', severity: 'error', message: 'First sentence. Remaining detail.', ref: 'IC1', pad_spacing: { status: 'below' } }
+  const html = renderToStaticMarkup(<Checks {...handlers} groups={[{ finding, count: 1 }]} pkg={idlePackage} review={noReview} />)
+  expect(html).toContain('First sentence. Remaining detail.')
+  expect(html).not.toContain('data-pad-spacing=')
+})
+
+it('shortens a valid pad-spacing finding after its first sentence', () => {
+  const html = renderToStaticMarkup(<Checks {...handlers} groups={[{ finding: spacingFinding, count: 1 }]} pkg={idlePackage} review={noReview} />)
+  expect(html).toContain('Pads are 0.21 mm apart.')
+  expect(html).not.toContain('Remaining detail.')
+  expect(html).toContain('data-pad-spacing="IC1"')
 })
 
 it('shows distinct values for a route just over its length limit', () => {
@@ -233,6 +251,21 @@ describe('Checks stage choice', () => {
     page.press('View KiCad checks →')
     await page.someTasks()
     expect(stage()).toBe('checks-stage-kicad')
+  })
+
+  it('opens the package stage from a pad-spacing finding and engineering note', async () => {
+    const review = loadedReview([reviewItem('pad-spacing-ic1', { findings: [{ ...spacingFinding, accepted: false }] })])
+    await show({ groups: [{ finding: spacingFinding, count: 1 }], review })
+    await click('kicad')
+    const targetButtons = () => page.place.all().filter(node => (node.handlers?.['data-open-stage'] as unknown) === 'package')
+    expect(targetButtons()).toHaveLength(2)
+    targetButtons()[0].handlers.onClick()
+    await page.someTasks()
+    expect(stage()).toBe('checks-stage-package')
+    await click('kicad')
+    targetButtons()[1].handlers.onClick()
+    await page.someTasks()
+    expect(stage()).toBe('checks-stage-package')
   })
 })
 

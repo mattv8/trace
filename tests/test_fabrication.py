@@ -15,7 +15,7 @@ from tracecad.firmware.inventory import inventory
 from tracecad.firmware.qualification import digest as firmware_digest
 from tracecad.firmware.qualification import evaluate
 from tracecad.jobs import Jobs
-from tracecad.store import Store
+from tracecad.store import RevisionConflict, Store
 
 
 def prepare_qualified(directory, design, revision, findings):
@@ -1558,6 +1558,95 @@ def test_save_target_saves_and_rejects_unchanged_targets(tmp_path):
     assert fabrication.target_of(saved["design"])["profile"] == "jlcpcb"
     with pytest.raises(ValueError, match="Manufacturing target is unchanged"):
         fabrication.save_target(store, jobs, "garage-test", saved["revision"], "jlcpcb", "assembly")
+
+
+def test_pcbway_choices_merge_and_clear(tmp_path):
+    from tracecad.engine import PcbwayChoices
+
+    store = Store(tmp_path)
+    jobs = Jobs(store)
+    design = make_design()
+    for part in design["components"]:
+        part.setdefault("pins", {"1": "SIGNAL"})
+    revision = store.save(design, None)["revision"]
+    saved = fabrication.save_target(store, jobs, "garage-test", revision, "pcbway", "assembly",
+                                    pcbway=PcbwayChoices(process="standard", solder_mask_color="black"))
+    assert saved["design"]["fabrication"]["pcbway"] == {"process": "standard", "solder_mask_color": "black"}
+    with pytest.raises(ValueError, match="unchanged"):
+        fabrication.save_target(store, jobs, "garage-test", saved["revision"], "pcbway", "assembly")
+    with pytest.raises(ValueError, match="unchanged"):
+        fabrication.save_target(store, jobs, "garage-test", saved["revision"], "pcbway", "assembly", pcbway=None)
+    saved = fabrication.save_target(store, jobs, "garage-test", saved["revision"], "pcbway", "assembly",
+                                    pcbway=PcbwayChoices(solder_mask_color="green"))
+    assert saved["design"]["fabrication"]["pcbway"] == {"process": "standard", "solder_mask_color": "green"}
+    saved = fabrication.save_target(store, jobs, "garage-test", saved["revision"], "pcbway", "assembly",
+                                    pcbway=PcbwayChoices(process=None, solder_mask_color=None))
+    assert "pcbway" not in saved["design"]["fabrication"]
+    assert saved["design"]["fabrication"] == {"profile": "pcbway", "scope": "assembly"}
+
+
+def test_invalid_target_is_named_before_a_stale_revision(tmp_path):
+    from tracecad.engine import PcbwayChoices
+
+    store = Store(tmp_path)
+    design = make_design()
+    for part in design["components"]:
+        part.setdefault("pins", {"1": "SIGNAL"})
+    store.save(design, None)
+    stale = "0" * 32
+    with pytest.raises(ValueError, match="at most 60"):
+        fabrication.save_target(store, Jobs(store), "garage-test", stale, "generic", "assembly", "x" * 61)
+    with pytest.raises(ValueError, match="only for the pcbway profile"):
+        fabrication.save_target(store, Jobs(store), "garage-test", stale, "generic", "assembly",
+                                pcbway=PcbwayChoices(process="standard"))
+    with pytest.raises(RevisionConflict):
+        fabrication.save_target(store, Jobs(store), "garage-test", stale, "pcbway", "assembly")
+
+
+@pytest.mark.parametrize("first_article_release,record,status", [
+    (False, None, "eligible"), (True, None, "blocked"), (True, "assembly-mask-u1", "blocked"),
+    (True, "pad-spacing-u1", "eligible"),
+])
+def test_pad_spacing_is_advice_for_production_and_a_decision_for_a_first_article(
+        tmp_path, monkeypatch, first_article_release, record, status):
+    from tracecad import first_article, manufacturing
+
+    directory, design = make_directory(tmp_path, fabrication={"profile": "pcbway", "scope": "assembly"})
+    if record:
+        design["evidence"].append({"id": record, "category": "decision", "status": "resolved",
+                                   "text": "PCBWay keeps the bridge", "source": "PCBWay quote"})
+    write_artifacts(directory, design)
+    report = fabrication._read_json(directory / "simulation.json")
+    monkeypatch.setattr("tracecad.qualification.simulate", lambda *args, **kwargs: report)
+    approval = ({**first_article.proposal(design, REVISION, {}), "approved_by": "owner", "approved_at": "today"}
+                if first_article_release else None)
+    finding = {"severity": "warning", "code": "pcbway_pad_spacing", "ref": "U1", "evidence": "pad-spacing-u1",
+               "message": "Pads too close"}
+    gate = manufacturing.qualify(directory, design, REVISION, [finding], first_article=approval)
+    assert gate["status"] == status
+    assert [row["code"] for row in gate["advisories"]].count("pcbway_pad_spacing") == (status == "eligible")
+    assert [row["code"] for row in gate["blockers"]] == (["pcbway_pad_spacing"] if status == "blocked" else [])
+
+
+def test_pcbway_checklist_and_warning_gate():
+    design = make_design(fabrication={"profile": "pcbway", "scope": "assembly"})
+    assert fabrication.target_of(design) == {
+        "profile": "pcbway", "scope": "assembly", "vendor": None, "is_default": False,
+    }
+    checklist = fabrication._checklist(design, REVISION, [])
+    assert "- PCBWay process: Not decided" in checklist
+    assert "- Outer copper: Not decided" in checklist
+    assert "- Solder mask color: Not decided" in checklist
+    design["fabrication"]["pcbway"] = {"process": "standard", "outer_copper_oz": 1, "solder_mask_color": "black"}
+    checklist = fabrication._checklist(design, REVISION, [])
+    assert "- PCBWay process: Standard PCB" in checklist
+    assert "- Outer copper: 1 oz" in checklist
+    assert "- Solder mask color: Black" in checklist
+    finding = {"severity": "warning", "code": "pcbway_pad_spacing", "ref": "U1", "evidence": "pad-spacing-u1",
+               "message": "Pads too close"}
+    assert fabrication._finding_reasons([finding], set(), automatic=True) == []
+    assert fabrication._finding_reasons([finding], set())
+    assert fabrication._finding_reasons([finding], {"pad-spacing-u1"}) == []
 
 
 @pytest.mark.parametrize(("profile", "scope", "width", "blocked"), [

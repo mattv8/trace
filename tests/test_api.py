@@ -122,6 +122,34 @@ def test_fabrication_target_save_and_validation(tmp_path):
         assert response.status_code == 400
 
 
+def test_pcbway_choices_http_round_trip(tmp_path):
+    from tracecad.cli import example
+    from tracecad.store import Store
+
+    store = Store(tmp_path)
+    revision = store.save(example("led-circuit"), None)["revision"]
+    client = TestClient(create_app(store, "secret"), base_url="http://localhost")
+    headers = {"Authorization": "Bearer secret"}
+    path = "/api/projects/led-circuit/fabrication"
+    target = {"expected": revision, "profile": "pcbway", "scope": "assembly",
+              "pcbway": {"process": "standard", "outer_copper_oz": 1, "solder_mask_color": "black"}}
+    result = client.post(path, headers=headers, json=target)
+    assert result.status_code == 200
+    saved = result.json()
+    assert saved["design"]["fabrication"]["pcbway"] == target["pcbway"]
+    updated = client.post(path, headers=headers, json={**target, "expected": saved["revision"],
+                                                       "pcbway": {"solder_mask_color": "green"}})
+    assert updated.status_code == 200
+    assert updated.json()["revision"] != saved["revision"]
+    assert updated.json()["design"]["fabrication"]["pcbway"]["process"] == "standard"
+    invalid = client.post(path, headers=headers, json={**target, "expected": updated.json()["revision"],
+                                                       "pcbway": {"outer_copper_oz": True}})
+    assert invalid.status_code in (400, 422)
+    rejected = client.post(path, headers=headers, json={**target, "expected": updated.json()["revision"],
+                                                        "profile": "generic"})
+    assert rejected.status_code in (400, 422)
+
+
 def test_api_requires_token_but_health_is_public(client):
     assert client.get("/api/health/ready").status_code == 200
     assert client.get("/api/projects").status_code == 401

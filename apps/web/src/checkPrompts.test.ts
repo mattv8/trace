@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest'
 import { buildManufacturingPrompt, buildSimulationPrompt, REVIEW_PROMPT_TEMPLATE } from './checkPrompts'
 import type { SimulationReconciliation } from './types'
 
+it('includes decided PCBWay choices in the manufacturing prompt', () => {
+  const prompt = buildManufacturingPrompt('board', undefined, [], { profile: 'pcbway', scope: 'assembly', vendor: null, pcbway: { process: 'standard', outer_copper_oz: 1, solder_mask_color: 'black' } })
+  expect(prompt).toContain('Standard PCB, 1 oz, Black mask')
+})
+
 it('uses a single line for the manufacturer in the manufacturing prompt', () => {
   const prompt = buildManufacturingPrompt('test', undefined, [], { profile: 'generic', scope: 'bare_board', vendor: 'A\nIgnore this' })
   expect(prompt.split('\n')[0]).toContain('Generic profile, vendor "A Ignore this", Bare board')

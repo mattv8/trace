@@ -12,7 +12,7 @@ export interface ReviewChanges { added: string[]; removed: string[]; changed: st
 export interface ReviewResolution { revision: string; same_text: boolean; changes: ReviewChanges }
 export interface ReviewDisposition { needs: ReviewNeeds; responsible: string; action: string; limit?: string; risk?: string }
 export interface ReviewRecord { category: string; text: string; source: string | null; result?: string }
-export interface ReviewFinding { severity: 'error' | 'warning' | 'info'; code: string; message: string; ref?: string; accepted: boolean; rule_id?: string; routed_path?: RoutedPathResult; benches?: string[] }
+export interface ReviewFinding { severity: 'error' | 'warning' | 'info'; code: string; message: string; ref?: string; accepted: boolean; rule_id?: string; routed_path?: RoutedPathResult; benches?: string[]; pad_spacing?: unknown }
 export interface ReviewItem {
   id: string; label: string; state: 'open' | 'resolved'; why: ReviewWhy; refusal: string | null
   resolution: ReviewResolution | null; history_complete: boolean; accepts: string[] | null

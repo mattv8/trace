@@ -22,7 +22,7 @@ Firmware runs are optional. A failed qualification blocks the package until an i
 
 ## 3. Build the package
 
-Check **Manufacturing target** in **Checks → Release package** (**Change…** saves a new revision). Its profile and scope (**Fabrication & assembly** or **Bare board**) set files and checks.
+Check **Manufacturing target** in **Checks → Release package** (**Change…** saves a new revision). Its profile and scope (**Fabrication & assembly** or **Bare board**) set files and checks. For PCBWay, also set the choices for [pad spacing](/docs/pad-spacing/).
 
 Once unblocked, select **Build manufacturing package**. The build runs checks, simulation and manufacturing rules and can find new blockers. If only the last run blocks it, select **Recheck package**.
 

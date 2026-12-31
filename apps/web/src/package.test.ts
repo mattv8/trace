@@ -21,6 +21,16 @@ it('resolves and compares manufacturing targets and formats their summaries', ()
   expect(fabricationSummaryItems({ ...target, profile: 'jlcpcb' })).toEqual(['JLCPCB', 'Bare board'])
 })
 
+it('includes decided PCBWay choices in target summaries and comparisons', () => {
+  const choices = { process: 'standard' as const, outer_copper_oz: 1 as const, solder_mask_color: 'black' as const }
+  const target = resolveFabricationTarget({ fabrication: { profile: 'pcbway', scope: 'assembly', pcbway: choices } })
+  expect(fabricationSummaryItems(target)).toEqual(['PCBWay', 'Standard PCB', '1 oz', 'Black mask', 'Fabrication & assembly'])
+  expect(fabricationAriaSummary(target)).toContain('Standard PCB, 1 oz, Black mask')
+  expect(fabricationAriaSummary({ ...target, pcbway: { ...choices, solder_mask_color: 'other' } })).toContain('Other mask color')
+  expect(sameFabricationTarget(target, { ...target, pcbway: { ...choices, solder_mask_color: 'green' } })).toBe(false)
+  expect(sameFabricationTarget({ ...target, pcbway: null }, { ...target, pcbway: { process: null, outer_copper_oz: null, solder_mask_color: null } })).toBe(true)
+})
+
 // Realistic API shape: history is newest-first, history[0] is current, project.revision is the selected one.
 const current = 'a'.repeat(40)
 const older = 'b'.repeat(40)

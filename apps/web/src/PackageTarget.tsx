@@ -4,8 +4,11 @@ import { ApiError, type createApi } from './api'
 import { InlineConfirm } from './accounts/shared'
 import { InfoTip } from './InfoTip'
 import { MetaRow } from './MetaRow'
-import { PROFILE_LABELS, SCOPE_LABELS, fabricationAriaSummary, fabricationSummaryItems, isReservedProfileVendor, resolveFabricationTarget, sameFabricationTarget } from './package'
-import type { FabricationProfile, FabricationScope, Project, ResolvedFabricationTarget } from './types'
+import {
+  PCBWAY_COLOR_OPTIONS, PCBWAY_COPPER_OPTIONS, PCBWAY_PROCESS_OPTIONS, PROFILE_LABELS, SCOPE_LABELS, fabricationAriaSummary, fabricationSummaryItems,
+  isReservedProfileVendor, normalizedPcbwayChoices, resolveFabricationTarget, sameFabricationTarget, undecidedPcbwayChoices,
+} from './package'
+import type { FabricationProfile, FabricationScope, PcbwayChoices, PcbwayColor, PcbwayProcess, Project, ResolvedFabricationTarget } from './types'
 
 const RESERVED_VENDOR_MESSAGE = 'Choose the matching manufacturer profile instead of naming it as a generic vendor.'
 const UNCHANGED_CONFLICT_MESSAGE = 'Another revision was saved while updating. Check the current revision and try again.'
@@ -19,6 +22,7 @@ export interface TargetDraft {
   profile: FabricationProfile
   scope: FabricationScope
   vendor: string
+  pcbway: PcbwayChoices
   /** The scope to return to when leaving OSH Park, which allows bare boards only. */
   prevScope: FabricationScope
 }
@@ -42,16 +46,17 @@ export interface PackageTargetSession {
   setProfile: (profile: FabricationProfile) => void
   setScope: (scope: FabricationScope) => void
   setVendor: (vendor: string) => void
+  setPcbway: (choices: PcbwayChoices) => void
   save: () => void
   keepEditing: () => void
   /** Escape from the page. Returns false when there is no target editor to close. */
   handleEscape: () => boolean
 }
 
-interface TargetBody { profile: FabricationProfile; scope: FabricationScope; vendor: string | null }
+interface TargetBody { profile: FabricationProfile; scope: FabricationScope; vendor: string | null; pcbway?: PcbwayChoices }
 
-function bodyOf({ profile, scope, vendor }: TargetDraft): TargetBody {
-  return { profile, scope, vendor: profile === 'generic' ? vendor.trim() || null : null }
+function bodyOf({ profile, scope, vendor, pcbway }: TargetDraft): TargetBody {
+  return { profile, scope, vendor: profile === 'generic' ? vendor.trim() || null : null, ...(profile === 'pcbway' ? { pcbway } : {}) }
 }
 
 function changedProfile(current: TargetDraft, profile: FabricationProfile): TargetDraft {
@@ -151,7 +156,7 @@ export function usePackageTargetSession(project: Project | null, api: ReturnType
     if (!project || isHistorical) return
     const saved = resolveFabricationTarget(project.design)
     setBaseline(saved)
-    setDraft({ profile: saved.profile, scope: saved.scope, vendor: saved.vendor ?? '', prevScope: saved.profile === 'oshpark' ? 'assembly' : saved.scope })
+    setDraft({ profile: saved.profile, scope: saved.scope, vendor: saved.vendor ?? '', pcbway: normalizedPcbwayChoices(saved.pcbway), prevScope: saved.profile === 'oshpark' ? 'assembly' : saved.scope })
     setError(''); setConflict(null); setConfirming(false); setStatusMessage('')
     focusRequest.current = 'profile'
   }
@@ -188,13 +193,14 @@ export function usePackageTargetSession(project: Project | null, api: ReturnType
     setProfile: profile => setDraft(current => current && changedProfile(current, profile)),
     setScope: scope => setDraft(current => current && current.profile !== 'oshpark' ? { ...current, scope } : current),
     setVendor: vendor => setDraft(current => current && { ...current, vendor }),
+    setPcbway: pcbway => setDraft(current => current && { ...current, pcbway: { ...current.pcbway, ...pcbway } }),
   }
 }
 
 /** Stands in for a session when the package has none, so the saved target still reads at rest. */
 export const REST_TARGET_SESSION: PackageTargetSession = {
   draft: null, isEditing: false, saving: false, dirty: false, becomesBareBoard: false, reservedVendor: false, error: '', conflict: null, confirming: false, statusMessage: '',
-  focusRequest: { current: null }, open: () => undefined, close: () => undefined, setProfile: () => undefined, setScope: () => undefined, setVendor: () => undefined,
+  focusRequest: { current: null }, open: () => undefined, close: () => undefined, setProfile: () => undefined, setScope: () => undefined, setVendor: () => undefined, setPcbway: () => undefined,
   save: () => undefined, keepEditing: () => undefined, handleEscape: () => false,
 }
 
@@ -225,6 +231,7 @@ export function PackageTarget({ project, session, canChange, busyReason }: Packa
   const errorText = session.reservedVendor ? RESERVED_VENDOR_MESSAGE : session.error
   const saveDisabled = !session.dirty || session.reservedVendor || session.saving
   const saveDescribedBy = session.reservedVendor ? 'package-target-error' : !session.dirty && !errorText ? 'package-target-unchanged' : undefined
+  const undecided = saved.profile === 'pcbway' ? undecidedPcbwayChoices(saved.pcbway) : []
 
   return <section id="package-target" className="package-target" aria-labelledby="package-target-title" data-target-state={state} data-target-profile={saved.profile} data-target-scope={saved.scope}>
     <div className="package-target-heading">
@@ -235,6 +242,7 @@ export function PackageTarget({ project, session, canChange, busyReason }: Packa
     </div>
     {!draft && <div className="package-target-row">
       <p id="package-target-summary" className="muted"><MetaRow items={fabricationSummaryItems(saved, { includeDefault: true })} /></p>
+      {!!undecided.length && <p id="package-target-undecided" className="muted">Not decided: {undecided.join(', ')}.</p>}
       {showChange && <button ref={changeRef} id="package-target-change" type="button" className="btn package-target-change" data-variant="link"
         aria-disabled={busyReason ? true : undefined} aria-describedby={busyReason ? 'package-target-busy' : undefined}
         aria-label={`Change manufacturing target, ${fabricationAriaSummary(saved)}`} onClick={() => { if (!busyReason) session.open() }}>Change…</button>}
@@ -247,6 +255,33 @@ export function PackageTarget({ project, session, canChange, busyReason }: Packa
           {PROFILES.map(profile => <option key={profile} value={profile}>{PROFILE_LABELS[profile]}</option>)}
         </select>
       </div>
+      {draft.profile === 'pcbway' && <>
+        <div className="package-target-field">
+          <label htmlFor="package-target-process">Process</label>
+          <select id="package-target-process" className="field-control package-target-control" aria-describedby="package-target-pcbway-hint"
+            value={draft.pcbway.process ?? ''} onChange={event => session.setPcbway({ process: (event.target.value || null) as PcbwayProcess | null })}>
+            <option value="">Not decided</option>
+            {PCBWAY_PROCESS_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </div>
+        <div className="package-target-field">
+          <label htmlFor="package-target-copper-weight">Outer copper weight</label>
+          <select id="package-target-copper-weight" className="field-control package-target-control" aria-describedby="package-target-pcbway-hint"
+            value={draft.pcbway.outer_copper_oz ?? ''} onChange={event => session.setPcbway({ outer_copper_oz: event.target.value ? Number(event.target.value) as 1 | 2 | 3 : null })}>
+            <option value="">Not decided</option>
+            {PCBWAY_COPPER_OPTIONS.map(weight => <option key={weight} value={weight}>{weight} oz</option>)}
+          </select>
+        </div>
+        <div className="package-target-field">
+          <label htmlFor="package-target-mask-color">Solder mask color</label>
+          <select id="package-target-mask-color" className="field-control package-target-control" aria-describedby="package-target-pcbway-hint"
+            value={draft.pcbway.solder_mask_color ?? ''} onChange={event => session.setPcbway({ solder_mask_color: (event.target.value || null) as PcbwayColor | null })}>
+            <option value="">Not decided</option>
+            {PCBWAY_COLOR_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+          <p id="package-target-pcbway-hint" className="muted">Process, copper weight and mask color only decide which PCBWay pad spacing limits apply.</p>
+        </div>
+      </>}
       {draft.profile === 'generic' && <div className="package-target-field">
         <label htmlFor="package-target-vendor">Vendor name (optional)</label>
         <input id="package-target-vendor" className="field-control package-target-control" type="text" maxLength={60} value={draft.vendor}

@@ -155,6 +155,10 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   (`#package-target-profile`, `#package-target-vendor`, `#package-target-vendor-hint`, `#package-target-scope`,
   `#package-target-scope-assembly`, `#package-target-scope-bare-board`, `#package-target-scope-hint`,
   `#package-target-consequence`, `#package-target-unchanged`, `#package-target-save`, `#package-target-cancel` and `#package-target-discard`).
+  With PCBWay it adds `#package-target-process`, `#package-target-copper-weight`, `#package-target-mask-color`,
+  `#package-target-pcbway-hint` and, at rest with an open choice, `#package-target-undecided`. The pad spacing details in the findings table and Engineering notes are `[data-pad-spacing]`
+  (the reference) with `[data-pad-spacing-status]` (`below`, `depends` or `unverified`) and one `[data-pad-spacing-limit]` per limit;
+  its `[data-open-stage="package"]` button opens the release package stage.
   `#package-target-status` is an `sr-only` polite live span mounted in the app shell outside `Checks`, so it survives revision remounts.
   Release decisions use `#release-decisions`, `#release-decisions-title`, `#release-decision-items`,
   `#release-decision-history` and `#release-decision-error`. Active items are `[data-release-item]`, with

@@ -6,6 +6,8 @@ import { EngineeringNotes, ReviewSummary, RunChecksButton } from './EngineeringR
 import type { useFirmwareQualification } from './FirmwareExceptions'
 import { takeRequest } from './inspectorSections'
 import { MetaRow } from './MetaRow'
+import { PadSpacing } from './PadSpacing'
+import { PAD_SPACING_CODE, padSpacingLead } from './padSpacingData'
 import { Package } from './Package.tsx'
 import type { PackageTargetSession } from './PackageTarget'
 import { ResizeHandle } from './ResizeHandle'
@@ -225,7 +227,12 @@ export function Checks({ groups, notes, revision, candidateSource, pkg, review, 
             return <tr className="finding" data-finding-code={code} data-severity={severity} data-route-rule={rule} tabIndex={rule ? -1 : undefined} key={JSON.stringify([severity, code, message, ref, finding.rule_id ?? null])}>
               <td className="finding-severity"><span className="badge" data-status={severity === 'error' ? 'fail' : severity}>{severity[0].toUpperCase() + severity.slice(1)}</span></td>
               <td className="mono finding-rule">{code}</td>
-              <td className="finding-body"><div className="finding-message">{message}{ref && <button className="btn mono finding-ref" data-variant="link" type="button" onClick={() => onSelect(ref)} aria-label={`Show ${ref} on PCB`}>{ref} ↗</button>}{route && <RouteSummary route={route} revision={revision} project={project} onShow={onShowRoute} onChooseRevision={onChooseRevision} />}</div></td>
+              <td className="finding-body"><div className="finding-message">
+                {padSpacingLead(finding)}
+                {ref && <button className="btn mono finding-ref" data-variant="link" type="button" onClick={() => onSelect(ref)} aria-label={`Show ${ref} on PCB`}>{ref} ↗</button>}
+                {route && <RouteSummary route={route} revision={revision} project={project} onShow={onShowRoute} onChooseRevision={onChooseRevision} />}
+                {code === PAD_SPACING_CODE && <PadSpacing refName={ref} value={finding.pad_spacing} onOpenTarget={() => openStage('package')} />}
+              </div></td>
               {showReports && <td className="num finding-reports">{count > 1 && `×${count}`}</td>}
             </tr>
           })}
@@ -239,7 +246,7 @@ export function Checks({ groups, notes, revision, candidateSource, pkg, review, 
       </div>}
     </div>}
     {Boolean(notes?.length) && notesOpen && notesSplit.active && <ResizeHandle id="design-notes-resize" controls="design-notes" direction="vertical" ariaLabel="Resize findings and Board notes" value={notesSplit.value} defaultValue={notesSplit.defaultValue} min={notesSplit.min} max={notesSplit.max} valueUnit="pixels" onResize={notesSplit.onResize} onResizeTo={notesSplit.onResizeTo} onResizeEnd={notesSplit.onResizeEnd} onResizeCancel={notesSplit.onResizeCancel} onResizeReset={notesSplit.onResizeReset} flexGutter />}
-    <EngineeringNotes review={review} />
+    <EngineeringNotes review={review} onOpenTarget={() => openStage('package')} />
     {!!notes?.length && <details id="design-notes" className="details-panel" onToggle={event => setNotesOpen(event.currentTarget.open)}>
       <summary ref={notesSummaryRef}>Board notes <span className="badge" data-status="neutral" data-variant="count">{notes.length}</span></summary>
       <div id="checks-board-notes" className="details-panel-body">

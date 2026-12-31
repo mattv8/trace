@@ -26,6 +26,23 @@ test('updates the manufacturing target with a normalized vendor', async () => {
   }))
 })
 
+test('sends PCBWay choices only for the PCBWay profile', async () => {
+  const fetcher = vi.fn().mockImplementation(async () => new Response('{}'))
+  vi.stubGlobal('fetch', fetcher)
+  const api = createApi('')
+  const pcbway = { process: 'standard' as const, outer_copper_oz: null, solder_mask_color: 'black' as const }
+  await api.updateFabrication('board', { expected: 'r', profile: 'pcbway', scope: 'assembly', pcbway })
+  expect(JSON.parse(fetcher.mock.lastCall![1].body).pcbway).toEqual(pcbway)
+  await api.updateFabrication('board', { expected: 'r', profile: 'pcbway', scope: 'assembly' })
+  expect(JSON.parse(fetcher.mock.lastCall![1].body)).not.toHaveProperty('pcbway')
+  await api.updateFabrication('board', { expected: 'r', profile: 'pcbway', scope: 'assembly', pcbway: { process: null } })
+  expect(JSON.parse(fetcher.mock.lastCall![1].body).pcbway).toEqual({ process: null })
+  await api.updateFabrication('board', { expected: 'r', profile: 'pcbway', scope: 'assembly', pcbway: null })
+  expect(JSON.parse(fetcher.mock.lastCall![1].body).pcbway).toBeNull()
+  await api.updateFabrication('board', { expected: 'r', profile: 'generic', scope: 'assembly', pcbway })
+  expect(JSON.parse(fetcher.mock.lastCall![1].body)).not.toHaveProperty('pcbway')
+})
+
 test('sends a null vendor for a generic target whose vendor is blank or omitted', async () => {
   const fetcher = vi.fn().mockImplementation(async () => new Response('{}'))
   vi.stubGlobal('fetch', fetcher)
@@ -79,6 +96,31 @@ test('groups identical findings whatever record they are about, as the findings 
     { ...finding, evidence: 'first' }, { ...finding, evidence: 'first' },
     { ...finding, evidence: 'second' }, finding,
   ]).map(group => group.count)).toEqual([4])
+})
+
+test('retains one pad-spacing finding per component from the latest authoritative job after a preview', () => {
+  const finding = (ref: string, message: string) => ({ severity: 'warning' as const, code: 'pcbway_pad_spacing', ref, message })
+  const stored = [finding('IC1', 'old'), finding('IC2', 'stored')]
+  const fresh = finding('IC1', 'new')
+  const project = {
+    revision: 'r1', findings: stored,
+    jobs: [
+      { revision: 'r1', status: 'ready', kind: 'preview', findings: [] },
+      { revision: 'r1', status: 'ready', kind: 'checks', pad_spacing_checked: true, findings: [fresh] },
+    ],
+  } as unknown as Project
+  expect(currentFindings(project)).toEqual([fresh])
+  expect(groupFindings([finding('IC1', 'same'), finding('IC2', 'same')])).toHaveLength(2)
+  project.jobs[1].kind = 'manufacturing'
+  expect(currentFindings(project)).toEqual([fresh])
+  project.jobs[0].findings = [finding('IC2', 'preview')]
+  expect(currentFindings(project)).toEqual([fresh])
+  project.jobs.push({ ...project.jobs[1], findings: stored })
+  expect(currentFindings(project)).toEqual([fresh])
+  project.jobs[1].findings = []
+  expect(currentFindings(project)).toEqual([])
+  project.jobs = [{ ...project.jobs[1], pad_spacing_checked: undefined }]
+  expect(currentFindings(project)).toEqual(stored)
 })
 
 test('binds only system notes requests to the current account', async () => {

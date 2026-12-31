@@ -74,10 +74,31 @@ def test_pcb_fabrication_and_capabilities(tmp_path):
     server = create_server(store)
     profiles = call(server, "pcb_capabilities")["manufacturing_profiles"]
     assert set(profiles) == {"generic", "jlcpcb", "pcbway", "oshpark"}
+    spacing = profiles["pcbway"]["pad_spacing"]
+    assert spacing["source"].startswith("https://www.pcbway.com/")
+    assert spacing["verified_on"] == "2026-12-31"
+    assert spacing["limits"]
+    assert spacing["outer_copper_oz"] == [1, 2, 3]
+    assert all("pad_spacing" not in profiles[name] for name in ("generic", "jlcpcb", "oshpark"))
     saved = call(server, "pcb_fabrication", name="led-circuit", expected=revision,
                  profile="oshpark", scope="bare_board")
     assert saved["revision"] != revision
     assert saved["design"]["fabrication"] == {"profile": "oshpark", "scope": "bare_board"}
+
+
+def test_pcbway_choices_mcp_round_trip(tmp_path):
+    store = Store(tmp_path)
+    revision = store.save(example("led-circuit"), None)["revision"]
+    server = create_server(store)
+    saved = call(server, "pcb_fabrication", name="led-circuit", expected=revision, profile="pcbway",
+                 scope="assembly", pcbway={"process": "standard", "solder_mask_color": "black"})
+    assert saved["design"]["fabrication"]["pcbway"]["solder_mask_color"] == "black"
+    changed = call(server, "pcb_fabrication", name="led-circuit", expected=saved["revision"], profile="pcbway",
+                   scope="assembly", pcbway={"solder_mask_color": None})
+    assert changed["design"]["fabrication"]["pcbway"] == {"process": "standard"}
+    switched = call(server, "pcb_fabrication", name="led-circuit", expected=changed["revision"], profile="generic",
+                    scope="assembly")
+    assert "pcbway" not in switched["design"]["fabrication"]
 
 
 def test_silkscreen_replaces_and_removes_labels(tmp_path):

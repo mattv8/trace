@@ -4,18 +4,22 @@ from typing import Annotated, Literal
 
 from pydantic import Strict
 
-from .engine import FabricationProfile, FabricationScope
+from .engine import FabricationProfile, FabricationScope, PcbwayChoices
 from .identity import context
 
 
 def register_tools(expose, store, jobs) -> None:
     @expose
     def pcb_fabrication(name: str, expected: str, profile: FabricationProfile, scope: FabricationScope,
-                        vendor: str | None = None) -> dict:
-        """Save the manufacturing target as a new project revision."""
+                        vendor: str | None = None, pcbway: PcbwayChoices | None = None) -> dict:
+        """Save the manufacturing target as a new project revision.
+
+        Omitting pcbway or a field keeps existing PCBWay choices; null fields clear them and values replace them.
+        Changing the profile drops existing PCBWay choices.
+        """
         from . import fabrication
 
-        return fabrication.save_target(store, jobs, name, expected, profile, scope, vendor)
+        return fabrication.save_target(store, jobs, name, expected, profile, scope, vendor, pcbway)
 
     @expose
     def pcb_capabilities() -> dict:
