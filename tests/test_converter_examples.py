@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from tracecad.sim import bench as bench_judge
 from tracecad.sim import service
 from tracecad.sim.devices import buck_controller, buck_loop, versions
 
@@ -31,17 +32,27 @@ def test_every_bench_would_notice_a_converter_that_never_starts(name):
     """A dead output has no ripple and no overshoot, so one check of each bench asks for at least something."""
     for bench in load(name)["simulation_spec"]["testbenches"]:
         assert any(check.get("minimum", 0) > 0 for check in bench["assertions"]), bench["id"]
+        if bench["id"] == "start-up":
+            wave = {"x": [0.0, 1.0], "traces": [{"name": probe["id"], "values": [0.0, 0.0]}
+                                                   for probe in bench["probes"]]}
+            checks = bench_judge.evaluate(bench, wave, [])
+            assert any(check["name"] == "regulated" and check["status"] == "fail" for check in checks)
 
 
 @pytest.mark.parametrize(("name", "bench", "corner"), runs())
 def test_every_bench_runs_and_meets_its_targets(name, bench, corner):
-    result = service.run(load(name), {"bench": bench, "corner": corner})
+    design = load(name)
+    declared = next(item for item in design["simulation_spec"]["testbenches"] if item["id"] == bench)
+    result = service.run(design, {"bench": bench, "corner": corner})
     assert result["status"] == "simulated", result["limitations"]
     assert not result["coverage"]["missing"]
     # These corners have too little input voltage on purpose.
     expected = "fail" if corner in ("dropout", "undervoltage") else "pass"
+    names = [check["id"] for check in declared["assertions"]]
+    assert len(result["checks"]) == len(names)
+    assert {check["name"] for check in result["checks"]} == set(names)
     assert {check["name"]: check["status"] for check in result["checks"]} == {
-        check["name"]: expected for check in result["checks"]}
+        name: expected for name in names}
 
 
 @pytest.mark.parametrize("name", CONVERTERS)

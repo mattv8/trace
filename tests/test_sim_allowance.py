@@ -827,7 +827,8 @@ def test_checks_with_many_changes_need_no_memory_for_them(tmp_path):
 
 def test_the_window_of_a_check_takes_no_more_than_its_samples():
     x = array("d", range(1000))
-    for column in bench._window(x, x, {"start": 10.5, "stop": 900.5}):
+    first, second = bench._window(x, x, {"start": 10.5, "stop": 900.5})
+    for column in (first, second):
         assert column == array("d", [10.5, *range(11, 901), 900.5])
         assert sys.getsizeof(column) == sys.getsizeof(array("d")) + 8 * len(column)
 

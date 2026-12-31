@@ -31,6 +31,10 @@ def test_baseline_runs_and_preserves_results_when_json_is_reordered(tmp_path, or
     original_results = run_baseline(Store(tmp_path / "original"), original_garage, original)
     reordered_results = run_baseline(Store(tmp_path / "reordered"), original_garage, reordered)
     assert len(original_results) == 16
+    expected = {(bench["id"], corner["id"])
+                for bench in original["testbenches"]
+                for corner in (bench.get("corners") or [{"id": "nominal"}])}
+    assert set(original_results) == expected
     declared = {bench["id"]: sorted(assertion["id"] for assertion in bench["assertions"])
                 for bench in original["testbenches"]}
     for (bench, _), (_, checks) in original_results.items():

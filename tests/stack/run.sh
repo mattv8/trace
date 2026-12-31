@@ -56,6 +56,7 @@ unset TRACE_EMULATORS PORT LOG_LEVEL TRACE_PUBLIC_URL TRACE_BIND_IP
 unset TRACE_SMTP_HOST TRACE_SMTP_PORT TRACE_SMTP_SECURITY TRACE_SMTP_FROM TRACE_SMTP_DOMAIN
 unset TRACE_SMTP_AUTHENTICATION TRACE_SMTP_USERNAME TRACE_SMTP_PASSWORD_FILE
 unset TRACE_DIGIKEY_CLIENT_ID TRACE_DIGIKEY_CLIENT_SECRET TRACE_DIGIKEY_ACCOUNT_ID TRACE_MOUSER_API_KEY
+unset TRACE_GITHUB_CLIENT_ID TRACE_GITHUB_CLIENT_SECRET_FILE
 export POSTGRES_PASSWORD STACK_PASSWORD PORT TRACE_PUBLIC_URL TRACE_BIND_IP STACK_IMAGE
 POSTGRES_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
 STACK_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
@@ -107,8 +108,13 @@ emulators() { containers --filter label=com.docker.compose.service=emulator "$@"
 
 # Docker keeps saying "healthy" for a while when an emulator has lost its seat, so ask each one now.
 expect_emulators_answer() {
-  local emulator attempt
-  for emulator in $(emulators); do
+  local emulator attempt listed
+  listed=$(emulators)
+  if [[ $(grep -c . <<< "$listed") != 2 ]]; then
+    echo "Expected exactly two emulator containers" >&2
+    return 1
+  fi
+  for emulator in $listed; do
     for ((attempt = 0; attempt < 60; attempt++)); do
       if docker exec "$emulator" closed-python -I -S /app/tracecad/firmware/emulator_health.py 2>/dev/null; then continue 2; fi
       sleep 1

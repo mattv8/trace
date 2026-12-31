@@ -4,6 +4,8 @@ The server needs the seeded projects, `examples/interconnect/plane-feed` with re
 renders, ngspice and a running worker, because the field checks calculate real fields.
 
 Run: uv run --with playwright==1.66.0 python tests/browser_smoke.py
+Set TRACE_SMOKE_BROWSERS=chromium (comma-separated engines) to run only some engines;
+each engine named must then launch, or the run fails.
 """
 
 import base64
@@ -3466,15 +3468,36 @@ def exercise_empty_onboarding(page: Page, label: str) -> None:
         fresh.close()
 
 
+BROWSER_ENGINES = ("chromium", "webkit")
+
+
+def requested_browsers() -> tuple[tuple[str, ...], bool]:
+    """Engines to run, and whether each one must launch.
+
+    Unset TRACE_SMOKE_BROWSERS runs every engine and skips one that cannot launch.
+    When set, it names the engines to run (comma-separated), and each must launch.
+    """
+    raw = os.environ.get("TRACE_SMOKE_BROWSERS")
+    if raw is None:
+        return BROWSER_ENGINES, False
+    names = tuple(name.strip() for name in raw.split(",") if name.strip())
+    if not names or not set(names) <= set(BROWSER_ENGINES):
+        raise SystemExit(f"TRACE_SMOKE_BROWSERS must name only {', '.join(BROWSER_ENGINES)}; got {raw!r}")
+    return names, True
+
+
 def main() -> None:
     SCREENSHOTS.mkdir(parents=True, exist_ok=True)
     tested = []
+    browsers, required = requested_browsers()
     with sync_playwright() as playwright:
-        for browser_name in ("chromium", "webkit"):
+        for browser_name in browsers:
             try:
                 executable = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH") if browser_name == "chromium" else None
                 browser = getattr(playwright, browser_name).launch(executable_path=executable)
             except Error as error:
+                if required:
+                    raise SystemExit(f"FAIL {browser_name}: required browser could not launch: {error}")
                 print(f"SKIP {browser_name}: browser could not launch: {error}")
                 continue
             try:

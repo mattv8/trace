@@ -69,8 +69,8 @@ def deadline_bench(step_us, requested, deadline_us, *, witness=False):
 def test_deadline_uses_the_refinement_that_fits(step_us, requested, deadline_us, known_ns, status, check):
     """A 90 ns shift plus 100 ns tolerance reaches past the deadline only on the capped grids."""
     corner = deadline_bench(step_us, requested, deadline_us)
-    assert corner["estimates"]["loop_shift_s"] == pytest.approx(90e-9)
-    assert corner["estimates"]["refined_shift_s"] == pytest.approx(90e-9)
+    assert corner["estimates"]["loop_shift_s"] == pytest.approx(90e-9, rel=1e-6, abs=0)
+    assert corner["estimates"]["refined_shift_s"] == pytest.approx(90e-9, rel=1e-6, abs=0)
     assert (corner["status"], corner["checks"][0]["status"]) == (status, check)
     assert corner["estimates"]["known_to_s"] == pytest.approx(known_ns * 1e-9)
 

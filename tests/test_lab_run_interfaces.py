@@ -580,19 +580,25 @@ def test_private_models_are_not_even_mentioned_to_hosted_agents(store, solver, c
 def test_no_tool_runs_on_the_event_loop(store, monkeypatch):
     from tracecad.sim import tools
 
-    monkeypatch.setattr(tools, "compile_design", lambda *_, **__: time.sleep(0.5) or {"status": "compiled"})
+    compiler_threads = []
+
+    def compile_design(*_, **__):
+        compiler_threads.append(threading.get_ident())
+        return {"status": "compiled"}
+
+    monkeypatch.setattr(tools, "compile_design", compile_design)
     server = create_server(store)
 
-    async def longest_stall():
-        task = asyncio.create_task(server.call_tool("simulation_compile", {"name": NAME, "settings": {"bench": "b"}}))
-        longest = 0.0
-        while not task.done():
-            began = time.monotonic()
-            await asyncio.sleep(0.01)
-            longest = max(longest, time.monotonic() - began)
-        return longest
+    async def compile_off_loop():
+        loop_thread_id = threading.get_ident()
+        result = await asyncio.wait_for(
+            server.call_tool("simulation_compile", {"name": NAME, "settings": {"bench": "b"}}), timeout=5)
+        reply = result[1] if isinstance(result, tuple) else json.loads(result[0].text)
+        assert reply.get("result", reply)["status"] == "compiled"
+        assert len(compiler_threads) == 1
+        assert compiler_threads[0] != loop_thread_id
 
-    assert asyncio.run(longest_stall()) < 0.2
+    asyncio.run(compile_off_loop())
 
 
 # The command line

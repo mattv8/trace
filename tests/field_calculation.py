@@ -82,6 +82,8 @@ def calculate(design, board, record, placed, options, progress, room):
     progress("mesh", 0.25 if is_second_try else 0.5)
     if gate := os.environ.get("FIELD_GATE"):
         while not Path(gate).exists():
+            if (mark := os.environ.get("FIELD_BUDGET_OBSERVED")) and room.seconds_left() > 1200:
+                Path(mark).touch()
             time.sleep(0.02)
     if is_second_try:
         end = os.environ.get("FIELD_LESS_ROOM", "ready")
