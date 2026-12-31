@@ -203,16 +203,26 @@ def _divided(patches: list[Polygon], sizes: list[float | None] | None = None) ->
     return np.concatenate(points), np.concatenate(triangles)
 
 
+_BOX_BATCH = 4096
+
+
 def _squares(patch: Polygon, size: float) -> list[Polygon]:
     left, top, right, bottom = patch.bounds
     # Neighbours share their sides exactly, so every line of the lattice is rounded once.
     x, y = (np.round(start + size * np.arange(math.ceil((end - start) / size) + 1), 6) for start, end in ((left, right), (top, bottom)))
-    boxes = shapely.box(*(value.ravel() for value in (*np.meshgrid(x[:-1], y[:-1]), *np.meshgrid(x[1:], y[1:]))))
     shapely.prepare(patch)
-    boxes = boxes[shapely.intersects(patch, boxes)]
-    inside = shapely.contains(patch, boxes)
-    cut = shapely.get_parts(shapely.intersection(patch, boxes[~inside]))
-    return [*boxes[inside], *(part for part in cut if isinstance(part, Polygon) and part.area > _VANISHING_MM2 / 100)]
+    inside_parts, cut_parts = [], []
+    columns = len(x) - 1
+    for start in range(0, columns * (len(y) - 1), _BOX_BATCH):
+        indices = np.arange(start, min(start + _BOX_BATCH, columns * (len(y) - 1)))
+        rows, cols = divmod(indices, columns)
+        boxes = shapely.box(x[cols], y[rows], x[cols + 1], y[rows + 1])
+        boxes = boxes[shapely.intersects(patch, boxes)]
+        inside = shapely.contains(patch, boxes)
+        inside_parts.extend(boxes[inside])
+        cut = shapely.get_parts(shapely.intersection(patch, boxes[~inside]))
+        cut_parts.extend(part for part in cut if isinstance(part, Polygon) and part.area > _VANISHING_MM2 / 100)
+    return [*inside_parts, *cut_parts]
 
 
 def _coarse(pads: list[BaseGeometry], offset: int) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray], np.ndarray]:

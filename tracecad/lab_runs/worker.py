@@ -39,9 +39,9 @@ def _read_version(path: Path) -> str | None:
 
 @contextmanager
 def serving(store):
-    from ..field_store import _solver
+    from ..field_store import solver
 
-    version = _solver()
+    version = solver()
     path = _lock(store)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with path.with_suffix(".writer").open("a") as writer:
@@ -71,7 +71,7 @@ def solver_version(store) -> str:
 
 def available(store) -> bool:
     path = _lock(store)
-    return _read_version(path) is not None and not rows._is_free(path)
+    return _read_version(path) is not None and not rows.is_free(path)
 
 
 @dataclass(frozen=True)
@@ -80,40 +80,37 @@ class _Member:
 
 
 def _accept(runs, name: str, run_id: str) -> None:
+    runs.accept_reserved(name, run_id, lambda: _load_reserved(runs, name, run_id))
+
+
+def _load_reserved(runs, name: str, run_id: str):
     from . import orders
     from .run import Run
 
-    key = name, run_id
-    with runs._lock:
-        runs._starting.add(key)
+    row = rows.reserve(runs.store, name, run_id, runs.owner)
+    if not row:
+        return None
     try:
-        row = rows.reserve(runs.store, name, run_id, runs.owner)
-        if not row:
-            return
-        try:
-            order = orders.decode(runs.store, name, run_id, row["payload"])
-            member = _Member(row["member"]) if row["member"] else None
-            run = Run(order, member, row["max_seconds"], id=run_id, created=row["created"], has_row=True)
-            if (run.request != row["request"] or order.kind != row["kind"] or order.source != row["source"]
-                    or order.profile != row["profile"] or order.is_private):
-                raise ValueError("simulation order mismatch")
-        except sqlite3.OperationalError as error:
-            if getattr(error, "sqlite_errorcode", None) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) and "locked" not in str(error):
-                raise
-            rows.decoded(runs.store, name, run_id, runs.owner)
-            rows.return_waiting(runs.store, name, {**row, "owner": runs.owner})
-            return
-        except (ValueError, KeyError, TypeError, OSError, RuntimeError, sqlite3.Error) as error:
-            _LOG.warning("Cannot read simulation %s: %s", run_id, type(error).__name__)
-            why = {"code": "INVALID", "text": "The queued simulation could not be loaded. Start it again."}
-            rows.finish(runs.store, name, run_id, runs.owner,
-                        {"state": "failed", "ended": time.time(), "reason": json.dumps(why)}, False)
-            return
+        order = orders.decode(runs.store, name, run_id, row["payload"])
+        member = _Member(row["member"]) if row["member"] else None
+        run = Run(order, member, row["max_seconds"], id=run_id, created=row["created"], has_row=True)
+        if (run.request != row["request"] or order.kind != row["kind"] or order.source != row["source"]
+                or order.profile != row["profile"] or order.is_private):
+            raise ValueError("simulation order mismatch")
+    except sqlite3.OperationalError as error:
+        if getattr(error, "sqlite_errorcode", None) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) and "locked" not in str(error):
+            raise
         rows.decoded(runs.store, name, run_id, runs.owner)
-        runs._enter(run)
-    finally:
-        with runs._lock:
-            runs._starting.discard(key)
+        rows.return_waiting(runs.store, name, {**row, "owner": runs.owner})
+        return None
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError, sqlite3.Error) as error:
+        _LOG.warning("Cannot read simulation %s: %s", run_id, type(error).__name__)
+        why = {"code": "INVALID", "text": "The queued simulation could not be loaded. Start it again."}
+        rows.finish(runs.store, name, run_id, runs.owner,
+                    {"state": "failed", "ended": time.time(), "reason": json.dumps(why)}, False)
+        return None
+    rows.decoded(runs.store, name, run_id, runs.owner)
+    return run
 
 
 class _Inbox:

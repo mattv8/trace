@@ -8,6 +8,7 @@ import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date
+from functools import lru_cache, partial
 from pathlib import Path
 from types import MappingProxyType
 
@@ -25,8 +26,9 @@ from tracecad.parts.models import (
 )
 from tracecad.pin_roles import VALID_ROLES
 
-_SYMBOL = re.compile(r'^\t\(symbol "((?:[^"\\]|\\.)*)"', re.MULTILINE)
-_PROPERTY = re.compile(r'\(property\s+"((?:[^"\\]|\\.)*)"\s+"((?:[^"\\]|\\.)*)"')
+_QUOTED = r'((?:[^"\\]|\\.)*)'
+_SYMBOL = re.compile(r'^\t\(symbol "' + _QUOTED + r'"', re.MULTILINE)
+_PROPERTY = re.compile(r'\(property\s+"' + _QUOTED + r'"\s+"' + _QUOTED + r'"')
 _SAFE_NAME = re.compile(r"[A-Za-z0-9_.+-]+\Z")
 _VERSION = re.compile(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}\Z")
 _FIELDS = {"Footprint", "Datasheet", "Description", "ki_keywords"}
@@ -43,15 +45,17 @@ FIXED_FUNCTION_LIBRARIES: frozenset[str] = frozenset((
     "Transistor_Array", "Transistor_BJT", "Transistor_FET", "Transistor_FET_Other", "Transistor_IGBT",
     "Triac_Thyristor",
 ))
-_PIN = re.compile(r'\(name\s+"((?:[^"\\]|\\.)*)"')
+_PIN = re.compile(r'\(name\s+"' + _QUOTED + r'"')
+_PIN_NUMBER = re.compile(r'\(number\s+"' + _QUOTED + r'"')
 _PIN_OPEN = re.compile(r"\(pin\s")
-_EXTENDS = re.compile(r'\(extends\s+"((?:[^"\\]|\\.)*)"')
+_EXTENDS = re.compile(r'\(extends\s+"' + _QUOTED + r'"')
 _BUS = frozenset((
     "SDA", "SCL", "SCLK", "SCK", "MOSI", "MISO", "SDI", "SDO", "SDIO", "SMBCLK", "SMBDAT", "SMBALERT",
     "TXD", "RXD", "SWDIO", "SWCLK", "SWIM", "TCK", "TMS", "TDI", "TDO", "UPDI", "DIO",
     "COPI", "CIPO", "PICO", "POCI", "UART", "SPI", "I2C", "I²C",
 ))
 _STORED = re.compile(r'\b(?:firmware|eeprom|non-?volatile|one-time programmable)\b', re.IGNORECASE)
+_CACHE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -158,6 +162,16 @@ class Library:
     index: Mapping[str, tuple[Symbol, ...]]
     wild: tuple[Symbol, ...]
     digests: Mapping[Path, bytes] = field(default_factory=lambda: MappingProxyType({}))
+    _fixed_function_caches: dict = field(default_factory=dict, init=False, repr=False)
+
+    def _cached_fixed_function(self, calculate, value: str):
+        """Cache immutable fixed-function results for the lifetime of this snapshot."""
+        with _CACHE_LOCK:
+            cached = self._fixed_function_caches.get(calculate)
+            if cached is None:
+                cached = lru_cache(maxsize=4096)(partial(calculate, self))
+                self._fixed_function_caches[calculate] = cached
+        return cached(value)
 
     def candidates(self, number: str) -> tuple[Symbol, ...]:
         if len(number) < 3:
@@ -200,6 +214,12 @@ class Library:
         library_symbol = f"{symbol.library}:{symbol.name}"
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}:[A-Za-z0-9_.+-]{1,128}", library_symbol):
             return None
+        pins = self._pin_roles(symbol)
+        if not pins or len(pins) > 256:
+            return None
+        return {"source": source, "library_symbol": library_symbol, "library_version": self.version, "pins": pins}
+
+    def _pin_roles(self, symbol: Symbol) -> dict | None:
         pins = {}
         seen = set()
         bodies: dict[Path, dict[str, str | None] | None] = {}
@@ -218,23 +238,8 @@ class Library:
             body = file_bodies.get(symbol.name) if file_bodies is not None else None
             if body is None:
                 return None
-            for pin in _pin_expressions(body):
-                header = re.match(r'\(pin\s+(\S+)\s+\S+', pin)
-                name = re.search(r'\(name\s+"((?:[^"\\]|\\.)*)"', pin)
-                number = re.search(r'\(number\s+"((?:[^"\\]|\\.)*)"', pin)
-                if not header or not number:
-                    return None
-                role, num = header.group(1), _unescape(number.group(1))
-                if role not in VALID_ROLES or not re.fullmatch(r"[A-Za-z0-9_.-]{1,12}", num):
-                    return None
-                item = {"role": role}
-                if name:
-                    value = _unescape(name.group(1)).strip()
-                    if value and len(value) <= 64:
-                        item["name"] = value
-                if num in pins and pins[num] != item:
-                    return None
-                pins[num] = item
+            if not _add_pin_roles(body, pins):
+                return None
             parent = _EXTENDS.search(body)
             if not parent:
                 break
@@ -243,9 +248,28 @@ class Library:
             if len(parents) != 1:
                 return None
             symbol = parents[0]
-        if not pins or len(pins) > 256:
-            return None
-        return {"source": source, "library_symbol": library_symbol, "library_version": self.version, "pins": pins}
+        return pins
+
+
+def _add_pin_roles(body: str, pins: dict) -> bool:
+    for pin in _pin_expressions(body):
+        header = re.match(r'\(pin\s+(\S+)\s+\S+', pin)
+        name = _PIN.search(pin)
+        number = _PIN_NUMBER.search(pin)
+        if not header or not number:
+            return False
+        role, num = header.group(1), _unescape(number.group(1))
+        if role not in VALID_ROLES or not re.fullmatch(r"[A-Za-z0-9_.-]{1,12}", num):
+            return False
+        item = {"role": role}
+        if name:
+            value = _unescape(name.group(1)).strip()
+            if value and len(value) <= 64:
+                item["name"] = value
+        if num in pins and pins[num] != item:
+            return False
+        pins[num] = item
+    return True
 
 
 def _pin_expressions(body: str):

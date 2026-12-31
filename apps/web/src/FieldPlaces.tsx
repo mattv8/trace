@@ -38,7 +38,7 @@ export function FieldPlaces({ field, selectedNet, onNet, withHeading = true }: F
     requestAnimationFrame(() => row.scrollIntoView({ block: 'nearest' }))
   }
 
-  return <section className="field-places" aria-labelledby={withHeading ? heading : undefined}>
+  return <section className="field-places" data-field-places-section aria-labelledby={withHeading ? heading : undefined}>
     {withHeading && <h3 id={heading}>Places</h3>}
     {!places.length && <p className="muted">No places to show.</p>}
     <ol id="field-places">{rows.map(place => <li key={place.id}>

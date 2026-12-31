@@ -100,6 +100,19 @@ def test_validate_checks_without_writing_and_write_uses_it(assembled, trace, tmp
     assert len(calls) == 1
 
 
+def test_write_serializes_once_per_object(assembled, trace, tmp_path, monkeypatch):
+    calls = []
+    original = record._serialize
+
+    def spy(*args):
+        calls.append(args[0])
+        return original(*args)
+
+    monkeypatch.setattr(record, "_serialize", spy)
+    record.write(assembled, [trace], evidence_dir=tmp_path / "evidence", pin_trace_dir=tmp_path / "traces")
+    assert calls == [assembled, trace]
+
+
 def test_subject_hashes_and_validates(inputs, tmp_path):
     result = make_subject(inputs)
     for name in ("firmware", "elf", "bootloader", "partitions"):

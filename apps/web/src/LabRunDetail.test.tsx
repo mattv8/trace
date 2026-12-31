@@ -143,7 +143,7 @@ test.each([
 
 test('keeps responsive resize and sticky layout contracts', () => {
   const css = readFileSync(new URL('./LabRunDetail.css', import.meta.url), 'utf8') as string
-  const source = readFileSync(new URL('./LabRunDetail.tsx', import.meta.url), 'utf8') as string
+  const source = import.meta.glob<string>('./LabRunDetail.tsx', { query: '?raw', import: 'default', eager: true })['./LabRunDetail.tsx']
   for (const rule of ['@container (min-width: 720px)', '@container (min-width: 1040px)', '@container (min-width: 1360px)', '.lab-io-col', ':has(.lab-power-problem)', '--lab-sticky-top', 'calc(100cqh - var(--lab-sticky-top) - var(--gap-panel))', ':is(#lab-io, #firmware-serial)', "grid-template-areas: 'io' '.' 'serial' 'rowsplit' 'pins'", "[data-run-layout='sparse-io'] #firmware-serial[data-serial-mode='terminal'] .lab-serial-terminal", '55% - 290px', 'clamp(334px, 24%, 460px)', '#firmware-experiment-provenance .section-title']) expect(css).toContain(rule)
   expect(css).not.toContain('[data-power-allow]')
   expect(css).not.toContain(".lab-run-columns[data-run-layout='sparse-io'] .lab-serial-terminal { height: auto; }")

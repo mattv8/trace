@@ -260,7 +260,7 @@ function FirmwareVisual({ visual, captionId, onOpenFirmwareLab }: { visual: Firm
   return <figure className="release-decision-visual" data-risk-visual="firmware-checks" aria-labelledby={`${captionId}-title`} aria-describedby={captionId}>
     <Header titleId={`${captionId}-title`} label="Emulated qualification" refName={visual.ref} name={visual.scenario} monoName />
     <p className="release-decision-caption" id={captionId}>Emulated run: {checks.length} {checks.length === 1 ? 'check' : 'checks'}, {failed} failed.</p>
-    <ul className="release-decision-fw-checks" role="list">{(expanded ? checks : checks.slice(0, 6)).map(check => {
+    <ul data-release-firmware-checks className="release-decision-fw-checks" role="list">{(expanded ? checks : checks.slice(0, 6)).map(check => {
       const identity = JSON.stringify(check)
       const occurrence = occurrences.get(identity) ?? 0
       occurrences.set(identity, occurrence + 1)

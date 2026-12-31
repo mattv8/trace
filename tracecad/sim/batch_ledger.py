@@ -3,13 +3,12 @@
 import fcntl
 import hashlib
 import json
-import sqlite3
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
 from .batch_spec import MAX_CASES
-from .campaign_ledger import _checks_text, _json
+from .campaign_ledger import _checks_text, _json, _write_db
 
 MAX_CLOSED = 32
 DEFAULT_TIMEOUT = 5
@@ -57,19 +56,8 @@ class BatchLedger:
                 );
             """)
 
-    @contextmanager
     def _db(self):
-        db = sqlite3.connect(self.path, timeout=self.timeout)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
-        try:
-            yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
+        return _write_db(self.path, self.timeout)
 
     @staticmethod
     def _batch(db, id):

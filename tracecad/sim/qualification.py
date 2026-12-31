@@ -916,17 +916,28 @@ def _excluded_studies(spec: SimulationSpec) -> list[str]:
     return [study.id for study in spec.studies or []]
 
 
+def _bench_budget(bench):
+    issue = qualification_budget_issue(bench.model_dump(exclude_none=True))
+    if issue is None:
+        return None
+    corners = [corner.id for corner in bench.corners] or [NOMINAL]
+    names = [f"{bench.id}/{corner}" for corner in corners]
+    message = format_qualification_budget_issue(names, issue)
+    legacy = issue["legacy_reason"]
+    cause = f"bench {bench.id}: {legacy}" if legacy else message
+    return issue, corners, names, message, cause
+
+
 def _oversized_cases(spec: SimulationSpec) -> list[dict]:
     oversized = []
     keys = ("stage", "metric", "estimated", "cap", "unit", "estimated_points", "columns", "estimated_bytes", "cap_bytes")
     for bench in spec.testbenches:
-        issue = qualification_budget_issue(bench.model_dump(exclude_none=True))
-        if issue is None:
+        budget = _bench_budget(bench)
+        if budget is None:
             continue
-        corners = [corner.id for corner in bench.corners] or [NOMINAL]
-        message = format_qualification_budget_issue([f"{bench.id}/{corner}" for corner in corners], issue)
-        for corner in corners:
-            oversized.append({"bench": bench.id, "corner": corner, "case": f"{bench.id}/{corner}",
+        issue, corners, names, message, _ = budget
+        for corner, name in zip(corners, names, strict=True):
+            oversized.append({"bench": bench.id, "corner": corner, "case": name,
                               **{key: issue[key] for key in keys}, "message": message})
     return oversized
 
@@ -1115,12 +1126,9 @@ def _qualify(design: dict, revision: str, static_policy) -> dict:
             budget_cases = {}
             if isinstance(spec, SimulationSpec):
                 for bench in spec.testbenches:
-                    data = bench.model_dump(exclude_none=True)
-                    issue = qualification_budget_issue(data)
-                    if issue is not None:
-                        names = [f"{bench.id}/{corner.id}" for corner in bench.corners] or [f"{bench.id}/{NOMINAL}"]
-                        legacy = issue["legacy_reason"]
-                        cause = f"bench {bench.id}: {legacy}" if legacy else format_qualification_budget_issue(names, issue)
+                    budget = _bench_budget(bench)
+                    if budget is not None:
+                        _, _, names, _, cause = budget
                         budget_cases[cause] = names
             report["open"] = [{"message": f"{PREREQUISITE_NOT_RUN}: {cause}", "cause": cause,
                                "names": budget_cases.get(cause, case_names)}

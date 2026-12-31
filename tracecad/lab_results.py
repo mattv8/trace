@@ -11,8 +11,6 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import lab_runs
-
 _LOG = logging.getLogger(__name__)
 
 MAX_REPORT = 8 * 1024 * 1024
@@ -29,6 +27,10 @@ class ResultNotFound(FileNotFoundError):
 
 def _path(store, name):
     return store.evidence_dir(name).parent / "lab-results" / "results.sqlite3"
+
+
+def path(store, name: str) -> Path:
+    return _path(store, name)
 
 
 def summary_of(report):
@@ -112,6 +114,8 @@ def _prune_fields(store, name: str) -> None:
 
 def _make_room(db: sqlite3.Connection, newest: str, bulk: bool) -> int:
     """Remove the oldest results that are too many, those of long runs last, and return how many. The newest stays."""
+    from . import lab_runs
+
     rows = db.execute("""SELECT id, length(report) FROM results WHERE bulk = ?
                          ORDER BY id = ? DESC, coalesce(json_extract(summary, '$.run_seconds'), 0) > ? DESC, created DESC, rowid DESC""",
                       (bulk, newest, lab_runs.LONG_SECONDS)).fetchall()

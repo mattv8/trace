@@ -100,15 +100,15 @@ function CouplingAndVias({ answer }: { answer: ImpedanceAnswer }) {
         {pair.skew_ps !== null && <li><span>Skew</span><span className="num">{threeDigits(pair.skew_ps)}{'\u00a0'}ps</span></li>}
       </ul>
     </section>)}
-    {crosstalk.length > 0 && <section>
+    {crosstalk.length > 0 && <section data-field-coupling="crosstalk">
       <h4>Crosstalk onto <span className="mono">{net}</span></h4>
-      <table className="data-table num"><thead><tr><th scope="col">From</th><th scope="col">Near</th><th scope="col">Far</th></tr></thead>
+      <table id="field-crosstalk-table" className="data-table num"><thead><tr><th scope="col">From</th><th scope="col">Near</th><th scope="col">Far</th></tr></thead>
         <tbody>{crosstalk.map(neighbour => <tr key={neighbour.net}>
           <td><span className="mono">{neighbour.net}</span><br /><span className="muted">{threeDigits(neighbour.parallel_mm)}{'\u00a0'}mm beside it, {threeDigits(neighbour.gap_mm)}{'\u00a0'}mm apart</span></td>
           <td>{threeDigits(neighbour.near_pct)}{'\u00a0'}%</td><td>{threeDigits(neighbour.far_pct)}{'\u00a0'}%</td></tr>)}</tbody></table>
       <p className="muted">{crosstalkNote(crosstalk)}</p>
     </section>}
-    {vias.length > 0 && <section>
+    {vias.length > 0 && <section data-field-coupling="vias">
       <h4>Vias</h4>
       <ul>{viaRows(vias).map(({ text, count, ohm }) => <li key={text}><span>{text}{count > 1 && `, ${count} of them`}</span><span className="num">{ohms(ohm)}</span></li>)}</ul>
     </section>}

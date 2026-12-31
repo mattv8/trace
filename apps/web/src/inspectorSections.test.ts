@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { describe, expect, it, vi } from 'vitest'
 import { canShowFields, defaultInspectorOpen, escapeAction, inspectorSectionNames, readInspectorSections, showsSimulation, showsVisualization, takeRequest, useInspectorFolds } from './inspectorSections'
 import { testView } from './fieldTestView'
+import { someTasks } from './reactTestPage'
 import type { FieldRun } from './useFieldView'
 import { routeForTab } from './routedPathUi'
 import type { RoutedPathResult } from './types'
@@ -124,7 +125,7 @@ describe('inspector folds', () => {
     let hasSimulation = false
     let folds!: ReturnType<typeof useInspectorFolds>
     const Reader = () => { folds = useInspectorFolds('key', { hasSimulation, hasSelection: false }); return null }
-    const wait = () => new Promise(resolve => setTimeout(resolve, 40))
+    const wait = someTasks
     try {
       root.render(createElement(Reader))
       await wait()

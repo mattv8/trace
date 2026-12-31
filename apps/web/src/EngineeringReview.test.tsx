@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { EngineeringNotes, ReviewSummary, RunChecksButton } from './EngineeringReview.tsx'
 import type { PackageView } from './package'
 import type { ProjectReview, ReviewItem } from './engineeringReview'
-import { createTestPage } from './reactTestPage'
+import { createTestPage, installTestPage } from './reactTestPage'
 import type { EngineeringReviewState } from './useEngineeringReview'
 
 function item(overrides: Partial<ReviewItem> & Pick<ReviewItem, 'id'>): ReviewItem {
@@ -140,8 +140,7 @@ describe('ReviewSummary stage choice', () => {
   let page: ReturnType<typeof createTestPage>
   let root: Root
   beforeEach(() => {
-    page = createTestPage()
-    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    page = installTestPage()
     root = createRoot(page.place as unknown as Element)
   })
   afterEach(async () => { root.unmount(); await page.someTasks(); vi.unstubAllGlobals() })

@@ -4,7 +4,7 @@ import { flushSync } from 'react-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LabPins, sliderTarget } from './LabPins.tsx'
 import type { PinEvent } from './labPins'
-import { createTestPage, fakePage } from './reactTestPage'
+import { createTestPage, installTestPage, fakePage, someTasks } from './reactTestPage'
 
 const events: PinEvent[] = [
   { at_ns: 1, kind: 'gpio', gpio: 25, level: 1 },
@@ -150,11 +150,11 @@ describe('live pin clock', () => {
       return element
     }
     fakePage.removeEventListener = () => {}
-    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    installTestPage(page)
     return page
   }
   afterEach(async () => {
-    await new Promise(resolve => setTimeout(resolve, 40))
+    await someTasks()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
     fakePage.createElement = createElement

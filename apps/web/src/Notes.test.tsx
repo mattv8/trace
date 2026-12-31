@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
-import { isValidElement } from 'react'
 import type { ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { NotesView } from './Notes'
+import { findElement } from './reactTestPage'
 import { createNotesStore } from './projectNotes'
 import type { NotesApi, NotesState, NotesStore } from './projectNotes'
 import type { NoteWriter, ProjectNote } from './types'
@@ -24,24 +24,7 @@ function setup(notes: ProjectNote[] = [note]) {
 
 type Props = Record<string, unknown>
 function find(node: ReactNode, predicate: (props: Props, type: unknown) => boolean): Props | undefined {
-  if (Array.isArray(node)) {
-    for (const child of node) {
-      const result = find(child, predicate)
-      if (result) return result
-    }
-    return undefined
-  }
-  if (!isValidElement<Props>(node)) return undefined
-  if (predicate(node.props, node.type)) return node.props
-  const component: unknown = node.type
-  if (typeof component === 'object' && component && 'type' in component && typeof component.type === 'function') {
-    return find((component.type as (props: Props) => ReactNode)(node.props), predicate)
-  }
-  if (typeof node.type === 'function') {
-    if (['NoteBody', 'InlineConfirm'].includes(node.type.name)) return undefined
-    return find((node.type as (props: Props) => ReactNode)(node.props), predicate)
-  }
-  return find(node.props.children as ReactNode, predicate)
+  return findElement<Props>(node, element => predicate(element.props, element.type), { expand: true, skip: ['NoteBody', 'InlineConfirm'] })?.props
 }
 function fakeStore(): NotesStore {
   return {

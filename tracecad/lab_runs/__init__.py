@@ -8,8 +8,8 @@ import threading
 from pathlib import Path
 
 from . import rows
+from .limits import LONG_SECONDS as LONG_SECONDS
 
-LONG_SECONDS = 60.0  # A run that worked for longer than this is a long one.
 DEFAULT_SECONDS = 600.0
 LEAST_SECONDS = 10.0
 NOBODY = "local"  # Asked to stop without an account.

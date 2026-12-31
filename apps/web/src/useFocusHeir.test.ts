@@ -5,7 +5,9 @@ import { useFocusHeir } from './useFocusHeir'
 
 afterEach(() => { vi.unstubAllGlobals() })
 
-const someTasks = () => new Promise(done => { setTimeout(done, 30) })
+import { someTasks as waitForTasks } from './reactTestPage'
+
+const someTasks = () => waitForTasks(30)
 
 it.each([['had the focus', true], ['did not have it', false]])('hands the focus on only if the element that goes %s', async (_, isFocused) => {
   const [handle, line] = [{}, { focus: vi.fn() }]

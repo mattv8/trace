@@ -177,5 +177,5 @@ export function FieldFlow({ picture: { data }, view, clock, layers, tracks }: Fi
     }
   }, [flow, clock, resolved, data])
   useLayoutEffect(() => { wake.current() }, [view])
-  return <canvas ref={canvas} className="field-flow" aria-hidden="true" />
+  return <canvas ref={canvas} className="field-flow" aria-hidden="true" data-field-flow />
 }

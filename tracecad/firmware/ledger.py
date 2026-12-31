@@ -977,11 +977,11 @@ class Ledger:
         return pages * db.execute("PRAGMA page_size").fetchone()[0]
 
     @staticmethod
-    def _retained_usage(db, root: Path) -> tuple[int, dict[tuple[int, int], int]]:
+    def _retained_usage(db, root: Path, inodes: dict[tuple[int, int], int] | None = None) -> tuple[int, dict[tuple[int, int], int]]:
         """What the owner of the project pays for. The rest of a removed record is on its way out and counts no more."""
         has_work = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'work'").fetchone()
         left = db.execute(f"SELECT coalesce(sum(left_bytes),0) FROM work WHERE {IS_RUBBISH}").fetchone()[0] if has_work else 0
-        return Ledger._database_bytes(db) - left, Ledger._image_usage(root)
+        return Ledger._database_bytes(db) - left, Ledger._image_usage(root) if inodes is None else inodes
 
     @staticmethod
     def _image_usage(root: Path) -> dict[tuple[int, int], int]:
@@ -1069,7 +1069,9 @@ class Ledger:
         with self._db() as db:
             if needed <= 0:
                 return 0
-            before = self._retained_bytes(db)
+            before_db, inodes = self._retained_usage(db, self.root)
+            image_bytes = sum(inodes.values())
+            before = before_db + image_bytes
             images = self.root / "images"
             files = []
             if images.is_dir():
@@ -1085,7 +1087,8 @@ class Ledger:
             db.execute("SAVEPOINT reclaim")
             for row in rows:
                 self._delete_run(db, row["id"])
-                freed = before - self._retained_bytes(db)
+                database_bytes, _ = self._retained_usage(db, self.root, inodes)
+                freed = before - (database_bytes + image_bytes)
                 if freed >= needed:
                     break
             protected = _protected_images(db, revision)

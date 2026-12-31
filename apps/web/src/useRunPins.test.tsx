@@ -1,4 +1,5 @@
 import { createRoot, type Root } from 'react-dom/client'
+import { someTasks as waitForTasks } from './reactTestPage'
 import { flushSync } from 'react-dom'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -133,7 +134,7 @@ describe('a part of a long record', () => {
   const END = 1200 * S
   const PART = 100 * S
   const all = busyRecord(12_000, END)
-  const someTasks = () => new Promise(done => { setTimeout(done, 30) })
+  const someTasks = () => waitForTasks(30)
   type Shown = { reachedNs: number; status?: string; position?: number; partNs?: number }
   let root: Root
 

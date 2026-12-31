@@ -5,6 +5,7 @@ import pytest
 import shapely
 from shapely.geometry import LineString, Point, box
 
+from tracecad.fields import mesh as mesh_module
 from tracecad.fields.board import Track
 from tracecad.fields.mesh import Outline, mesh_of
 
@@ -38,3 +39,19 @@ def test_vertices_know_the_contacts_they_touch():
 def test_copper_that_leads_nowhere_is_drawn_without_refinement():
     mesh = mesh_of(Outline([], [Point(5, 5).buffer(0.3)], [], [Point(5, 5).buffer(0.15)], None), 3)
     assert not mesh.strips and len(mesh.triangles) < 200
+
+
+def test_diagonal_patch_bounds_candidate_batches(monkeypatch):
+    batches = []
+    original = shapely.box
+
+    def boxes(*args, **kwargs):
+        batches.append(np.size(args[0]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(shapely, "box", boxes)
+    patch = LineString([(0, 0), (30, 30)]).buffer(0.05)
+    squares = mesh_module._squares(patch, 0.1)
+    assert squares
+    assert len(batches) > 1
+    assert max(batches) <= mesh_module._BOX_BATCH

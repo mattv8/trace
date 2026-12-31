@@ -1,6 +1,6 @@
 // @ts-expect-error Node types are not installed in the web package.
 import { readFileSync } from 'node:fs'
-import { createElement } from 'react'
+import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { createApi } from './api'
@@ -31,7 +31,13 @@ beforeEach(() => {
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
   root = createRoot(place as unknown as Element)
 })
-afterEach(async () => { root.unmount(); await someTasks(); vi.unstubAllGlobals() })
+afterEach(async () => {
+  await act(async () => { root.unmount() })
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+  await someTasks()
+  vi.unstubAllGlobals()
+})
 
 const file = readFileSync(new URL('../../../tests/data/fields/plane-feed.trcf', import.meta.url)).buffer.slice(0) as ArrayBuffer
 function readFields(): FieldData {
@@ -187,34 +193,38 @@ describe('picking a run across views', () => {
   })
 
   it('refreshes only the list, preserves its identity, and stops off the board or while hidden', async () => {
-    const nativeTimeout = globalThis.setTimeout
-    const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, ms?: number) =>
-      nativeTimeout(callback, ms === 10_000 ? 60 : ms)) as typeof setTimeout)
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    vi.useFakeTimers()
+    const fakeTimeout = globalThis.setTimeout
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, ms?: number) =>
+      fakeTimeout(callback, ms === 10_000 ? 60 : ms)) as typeof setTimeout)
     const documentState = { ...page, hidden: true }
     vi.stubGlobal('document', documentState)
     const test = fixture()
-    try {
-      await test.render()
-      expect(test.labResults).toHaveBeenCalledTimes(1)
-      await new Promise(done => nativeTimeout(done, 150))
-      expect(test.labResults).toHaveBeenCalledTimes(1)
-      documentState.hidden = false
-      await new Promise(done => nativeTimeout(done, 100))
-      const before = test.view().runs
-      await new Promise(done => nativeTimeout(done, 100))
-      expect(test.view().runs).toBe(before)
-      test.labResults.mockResolvedValue([{ ...picked, id: 'new', fields: 'ready' }])
-      await new Promise(done => nativeTimeout(done, 100))
-      expect(test.view().runs.map(run => run.id)).toEqual(['new'])
-      expect(test.view().result).toBeNull()
-      test.options.tab = 'Lab'
-      await test.render()
-      const calls = test.labResults.mock.calls.length
-      await new Promise(done => nativeTimeout(done, 150))
-      expect(test.labResults).toHaveBeenCalledTimes(calls)
-    } finally {
-      timer.mockRestore()
-    }
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+    const render = () => act(async () => {
+      const rendering = test.render()
+      await vi.advanceTimersByTimeAsync(40)
+      await rendering
+    })
+    await render()
+    expect(test.labResults).toHaveBeenCalledTimes(1)
+    await advance(150)
+    expect(test.labResults).toHaveBeenCalledTimes(1)
+    documentState.hidden = false
+    await advance(100)
+    const before = test.view().runs
+    await advance(100)
+    expect(test.view().runs).toBe(before)
+    test.labResults.mockResolvedValue([{ ...picked, id: 'new', fields: 'ready' }])
+    await advance(100)
+    expect(test.view().runs.map(run => run.id)).toEqual(['new'])
+    expect(test.view().result).toBeNull()
+    test.options.tab = 'Lab'
+    await render()
+    const calls = test.labResults.mock.calls.length
+    await advance(150)
+    expect(test.labResults).toHaveBeenCalledTimes(calls)
   })
 })
 

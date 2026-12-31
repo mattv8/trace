@@ -181,7 +181,7 @@ function ChannelPopover({ setup, channel, offersFor, signal, units, onSetup, onR
       <option value="">Off</option>
       {BANDWIDTHS.map(hertz => <option key={hertz} value={hertz}>{formatSi(hertz, 'Hz')}</option>)}
     </select></label>}
-    <div className="toolbar">
+    <div className="toolbar" data-scope-channels-toolbar>
       <button type="button" className="btn" data-variant="secondary" onClick={() => onSetup(toggleChannel(setup, number))}>{channel.shown ? 'Hide' : 'Show'}</button>
       <button type="button" className="btn" data-variant="secondary" onClick={() => onRemove(number)}>Remove</button>
     </div>

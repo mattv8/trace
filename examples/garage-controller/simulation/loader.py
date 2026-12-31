@@ -28,6 +28,33 @@ PORTS = {"D1", "J1", "J2", "J3", "SW1", "SW2", "U1", "U4"}
 CHANNELS = {"door": ("GPIO25", "DOOR_A", "DOOR_B", "K1"),
             "light": ("GPIO27", "LIGHT_A", "LIGHT_B", "K2"),
             "lock": ("GPIO32", "LOCK_A", "LOCK_B", "K3")}
+# Relay benches: a command holds its channel for the pulse, which the lock channel stretches to 2.2 s.
+STEP_S = 5e-5
+RELAY_PULSE_S = 0.25
+LOCK_PULSE_S = 2.2
+RELAY_TAIL_S = 0.04
+OBSERVATION_S = 0.34
+PULSE_SAMPLE_S = 0.02
+PULSE_TOLERANCE_S = 0.003
+END_MARGIN_S = 0.005
+LED_ON_A = 0.003
+CONTACT_CURRENT_A = 0.001
+IDLE_CURRENT_A = 1e-6
+STUCK_LIMIT_S = 0.25
+GPIO_DRIVE_V = 3.3
+GPIO_DRIVE_OHM = 25.0
+WEAK_DRIVE_OHM = 33.0
+STRONG_DRIVE_OHM = 16.5
+# Power benches: the accessory and USB supplies, the cutoff event and the rail levels they are judged by.
+ACCESSORY_V = 20.0
+USB_V = 5.0
+RUN_S = 0.4
+EVENT_S = 0.25
+RAIL_CHECK_S = 0.24
+RAIL_MIN_V = 3.0
+RAIL_MAX_V = 3.6
+LOW_LEVEL_V = 0.6
+HIGH_LEVEL_V = 2.475
 
 
 # The input is up at 10 ms, U7 releases at 27 ms and U6 200 ms later, then EN charges. Every case starts its own event at 0.25 s.
@@ -62,8 +89,8 @@ def check_releases(releases: dict[str, str]) -> None:
 
 
 def bindings(components: list[dict], releases: dict[str, str] | None = None) -> dict:
-    check_releases(releases or {})
     releases = releases or {}
+    check_releases(releases)
     result = {}
     for part in components:
         ref = part["ref"]
@@ -132,68 +159,80 @@ def replace(sources: list[dict], replacement: dict) -> list[dict]:
     return [replacement if item["id"] == replacement["id"] else item for item in sources]
 
 
-def relay_bench(name: str, mode: str) -> dict:
+def _relay_sources(name: str, mode: str, width: float) -> list[dict]:
     sources = common_sources()
-    width = 2.2 if name == "lock" else 0.25
-    duration = width + 0.04 if mode == "command" else 0.34
     if mode == "command":
-        gpio = CHANNELS[name][0]
-        sources = replace(sources, pulse(name, gpio, width))
-    elif mode == "interrupted":
-        sources = replace(sources, ramp("gpio-door", "GPIO25", [
+        return replace(sources, pulse(name, CHANNELS[name][0], width))
+    if mode == "interrupted":
+        return replace(sources, ramp("gpio-door", "GPIO25", [
             [0, 0], [0.01, 0], [0.010001, 3.3], [0.11, 3.3],
             [0.110001, 0], [0.16, 0], [0.160001, 3.3], [0.26, 3.3],
-            [0.260001, 0], [0.34, 0]], 25.0))
-    elif mode == "stuck":
-        sources = replace(sources, source("gpio-door", "GPIO25", 3.3, 25.0))
+            [0.260001, 0], [0.34, 0]], GPIO_DRIVE_OHM))
+    if mode == "stuck":
+        return replace(sources, source("gpio-door", "GPIO25", GPIO_DRIVE_V, GPIO_DRIVE_OHM))
+    return sources
+
+
+def _relay_corners(name: str, mode: str) -> list[dict]:
     corners = [{"id": "nominal"}]
     if mode == "command":
-        corners += [{"id": "weak-drive", "source_resistance_ohm": {f"gpio-{name}": 33.0},
-                     "variations": {f"R{list(CHANNELS).index(name) + 1}": {"tolerance_pct": 1.0}}},
-                    {"id": "strong-drive", "source_resistance_ohm": {f"gpio-{name}": 16.5},
-                     "variations": {f"R{list(CHANNELS).index(name) + 1}": {"tolerance_pct": -1.0}}}]
+        index = list(CHANNELS).index(name) + 1
+        corners += [{"id": "weak-drive", "source_resistance_ohm": {f"gpio-{name}": WEAK_DRIVE_OHM},
+                     "variations": {f"R{index}": {"tolerance_pct": 1.0}}},
+                    {"id": "strong-drive", "source_resistance_ohm": {f"gpio-{name}": STRONG_DRIVE_OHM},
+                     "variations": {f"R{index}": {"tolerance_pct": -1.0}}}]
     elif mode == "stuck":
         corners += [{"id": fault.replace("_", "-"), "faults": {"K1": fault}}
                     for fault in ("led_open", "contact_open", "contact_short")]
         corners[-1]["sources"] = {"gpio-door": 0.0}
-    bench_id = f"{name}-command" if mode == "command" else f"relay-{mode}"
+    return corners
+
+
+def _relay_assertions(name: str, mode: str, width: float, duration: float) -> list[dict]:
     assertions = []
     if mode == "command":
         assertions = [
             {"id": "led-on", "requirement": "relay-drive", "probe": f"{name}-led",
-             "metric": "at", "at": 0.02, "minimum": 0.003},
+             "metric": "at", "at": PULSE_SAMPLE_S, "minimum": LED_ON_A},
             {"id": "contact-on", "requirement": "relay-contact", "probe": f"{name}-contact",
-             "metric": "at", "at": 0.02, "minimum": 0.001},
+             "metric": "at", "at": PULSE_SAMPLE_S, "minimum": CONTACT_CURRENT_A},
             {"id": "contact-release", "requirement": "relay-contact", "probe": f"{name}-contact",
-             "metric": "at", "at": duration - 0.005, "maximum": 1e-6},
+             "metric": "at", "at": duration - END_MARGIN_S, "maximum": IDLE_CURRENT_A},
             {"id": "command-duration", "requirement": "relay-contact", "probe": f"{name}-contact",
-             "metric": "longest_above", "threshold": 0.001, "minimum": width - 0.003,
-             "maximum": width + 0.003},
+             "metric": "longest_above", "threshold": CONTACT_CURRENT_A,
+             "minimum": width - PULSE_TOLERANCE_S, "maximum": width + PULSE_TOLERANCE_S},
             {"id": "one-closing", "requirement": "relay-contact", "probe": f"{name}-contact",
-             "metric": "pulse_count", "threshold": 0.001, "minimum": 1, "maximum": 1},
+             "metric": "pulse_count", "threshold": CONTACT_CURRENT_A, "minimum": 1, "maximum": 1},
         ]
     elif mode == "idle":
         assertions = [{"id": f"{channel}-idle", "requirement": "relay-idle",
-                       "probe": f"{channel}-contact", "metric": "peak_abs", "maximum": 1e-6}
+                       "probe": f"{channel}-contact", "metric": "peak_abs", "maximum": IDLE_CURRENT_A}
                       for channel in CHANNELS]
     elif mode == "interrupted":
         assertions = [{"id": "two-pulses", "requirement": "relay-contact", "probe": "door-contact",
-                       "metric": "pulse_count", "threshold": 0.001, "minimum": 2, "maximum": 2},
+                       "metric": "pulse_count", "threshold": CONTACT_CURRENT_A, "minimum": 2, "maximum": 2},
                       {"id": "contact-release", "requirement": "relay-contact", "probe": "door-contact",
-                       "metric": "at", "at": duration - 0.005, "maximum": 1e-6}]
+                       "metric": "at", "at": duration - END_MARGIN_S, "maximum": IDLE_CURRENT_A}]
     elif mode == "stuck":
         assertions = [{"id": "closure-duration", "requirement": "stuck-closure",
-                       "probe": "door-contact", "metric": "longest_above", "threshold": 0.001,
-                       "maximum": 0.25}]
+                       "probe": "door-contact", "metric": "longest_above", "threshold": CONTACT_CURRENT_A,
+                       "maximum": STUCK_LIMIT_S}]
     if mode != "idle":
         assertions += [
             {"id": f"{other}-stays-open", "requirement": "relay-idle", "probe": f"{other}-contact",
-             "metric": "peak_abs", "maximum": 1e-6}
+             "metric": "peak_abs", "maximum": IDLE_CURRENT_A}
             for other in CHANNELS if other != name
         ]
-    return {"id": bench_id, "analysis": "tran", "duration_s": duration, "step_s": 5e-5,
-            "sources": sources, "loads": common_loads(), "probes": relay_probes(), "corners": corners,
-            "assertions": assertions}
+    return assertions
+
+
+def relay_bench(name: str, mode: str) -> dict:
+    width = LOCK_PULSE_S if name == "lock" else RELAY_PULSE_S
+    duration = width + RELAY_TAIL_S if mode == "command" else OBSERVATION_S
+    bench_id = f"{name}-command" if mode == "command" else f"relay-{mode}"
+    return {"id": bench_id, "analysis": "tran", "duration_s": duration, "step_s": STEP_S,
+            "sources": _relay_sources(name, mode, width), "loads": common_loads(), "probes": relay_probes(),
+            "corners": _relay_corners(name, mode), "assertions": _relay_assertions(name, mode, width, duration)}
 
 
 def accessory_startup(voltage: float) -> list[list[float]]:
@@ -214,7 +253,7 @@ def power_bench(name: str, accessory: list[list[float]], usb: list[list[float]])
     sources = replace(sources, ramp("accessory", "ACC_IN", accessory, 0.1))
     sources = replace(sources, ramp("usb", "USB_5V", usb, 0.25))
     return {
-        "id": name, "analysis": "tran", "duration_s": 1.0 if name == "slow-decay" else 0.4, "step_s": 5e-5,
+        "id": name, "analysis": "tran", "duration_s": 1.0 if name == "slow-decay" else 0.4, "step_s": STEP_S,
         "sources": sources, "loads": [
             {**load, "resistance_ohm": 6.6} if name == "slow-decay" and load["net"] == "3V3" else load
             for load in common_loads()
@@ -272,86 +311,96 @@ def apply_winding_resistance(benches: list[dict]) -> None:
             variations["L1"] = {"esr_ohm": resistance.max if corner["id"] in {"derated", "low-threshold"} else resistance.typ}
 
 
-def load_design(releases: dict[str, str] | None = None) -> dict:
-    """Return the full example with an opt-in exploratory specification.
-
-    `releases` maps model names to released versions. Every other device uses its current model.
-    """
-    releases = releases or {}
-    design = example("garage-controller")
-    design["name"] = "garage-simulation-full"
-    steady = [*accessory_startup(20.0), [0.4, 20.0]]
-    off = [[0.0, 0.0], [0.4, 0.0]]
-    usb_on = [[0.0, 0.0], [0.002, 5.0], [0.4, 5.0]]
+def _base_benches() -> list[dict]:
+    """The relay and power benches, with the auto-reset bench last."""
+    steady = [*accessory_startup(ACCESSORY_V), [RUN_S, ACCESSORY_V]]
+    off = [[0.0, 0.0], [RUN_S, 0.0]]
+    usb_on = [[0.0, 0.0], [0.002, USB_V], [RUN_S, USB_V]]
     benches = [relay_bench(name, "command") for name in CHANNELS]
     benches += [relay_bench("door", mode) for mode in ("idle", "interrupted", "stuck")]
     benches += [
-        power_bench("input-reverse", [[0.0, -30.0], [0.4, -30.0]], off),
-        power_bench("input-inrush", [[0.0, 0.0], [0.001, 0.0], [0.001001, 20.0], [0.4, 20.0]], off),
-        power_bench("startup", [[0.0, 0.0], [0.001, 0.0], [0.011, 20.0], [0.4, 20.0]], off),
-        power_bench("usb-handover", [*accessory_startup(20.0), [0.25, 20.0], [0.250001, 0.0], [0.4, 0.0]], usb_on),
-        power_bench("brownout", [*accessory_startup(20.0), [0.25, 20.0], [0.250001, 0.0], [0.4, 0.0]], off),
-        power_bench("slow-decay", [*accessory_startup(20.0), [0.25, 20.0], [0.85, 0.0], [1.0, 0.0]],
+        power_bench("input-reverse", [[0.0, -30.0], [RUN_S, -30.0]], off),
+        power_bench("input-inrush", [[0.0, 0.0], [0.001, 0.0], [0.001001, ACCESSORY_V], [RUN_S, ACCESSORY_V]], off),
+        power_bench("startup", [[0.0, 0.0], [0.001, 0.0], [0.011, ACCESSORY_V], [RUN_S, ACCESSORY_V]], off),
+        power_bench("usb-handover", [*accessory_startup(ACCESSORY_V), [EVENT_S, ACCESSORY_V], [0.250001, 0.0], [RUN_S, 0.0]], usb_on),
+        power_bench("brownout", [*accessory_startup(ACCESSORY_V), [EVENT_S, ACCESSORY_V], [0.250001, 0.0], [RUN_S, 0.0]], off),
+        power_bench("slow-decay", [*accessory_startup(ACCESSORY_V), [EVENT_S, ACCESSORY_V], [0.85, 0.0], [1.0, 0.0]],
                     [[0.0, 0.0], [1.0, 0.0]]),
         power_bench("auto-reset", steady, usb_on),
     ]
-    reset = benches.pop()
-    by_name = {bench["id"]: bench for bench in benches}
-    by_name["slow-decay"]["corners"][1]["parameters"] = {
+    return benches
+
+
+def _set_slow_decay_parameters(bench: dict) -> None:
+    """The derated corner of the slow decay uses the converter, switch and supervisor minimums."""
+    bench["corners"][1]["parameters"] = {
         "U2": {"uvlo_falling": PARTS["LMR36510A"]["uvlo_falling"].min,
                "uvlo_rising": PARTS["LMR36510A"]["uvlo_rising"].min},
         "U3": {"on_resistance": PARTS["TPS2116"]["on_resistance"].max},
         "U6": {"threshold": PARTS["TLV803EA29"]["threshold"].min},
     }
+
+
+def _auto_reset_variants(reset: dict) -> list[dict]:
+    """The auto-reset bench under each state of the DTR and RTS lines."""
+    variants = []
     for mode, levels in (("idle", {}), ("both-low", {"dtr": 0.0, "rts": 0.0}),
                          ("boot-select", {"dtr": 0.0}), ("reset-request", {"rts": 0.0})):
         bench = deepcopy(reset)
         bench["id"] = "auto-reset" if mode == "idle" else f"auto-reset-{mode}"
         bench["corners"] = [{"id": "nominal", "sources": levels}]
         for probe, low in (("en", mode == "reset-request"), ("boot", mode == "boot-select")):
-            bound = {"maximum": 0.6} if low else {"minimum": 2.475}
+            bound = {"maximum": LOW_LEVEL_V} if low else {"minimum": HIGH_LEVEL_V}
             bench["assertions"].append({"id": f"{probe}-level", "requirement": "reset-levels",
                                         "probe": probe, "metric": "last", **bound})
         check_controller(bench)
         if mode == "reset-request":
             bench["assertions"] = [check for check in bench["assertions"] if check["id"] != "controller-released"]
             bench["assertions"].append({"id": "controller-held-in-reset", "requirement": "reset-levels", "probe": "en",
-                                        "metric": "max", "maximum": 0.6})
-        benches.append(bench)
+                                        "metric": "max", "maximum": LOW_LEVEL_V})
+        variants.append(bench)
+    return variants
+
+
+def _add_power_checks(by_name: dict[str, dict]) -> None:
+    """Add the reverse, controller, rail, reset and discharge checks to the power benches."""
     by_name["input-reverse"]["assertions"].append(
         {"id": "reverse-protection", "requirement": "reverse", "probe": "protected",
          "metric": "peak_abs", "maximum": 1.0})
     by_name["input-reverse"]["assertions"].append(
-        {"id": "controller-stays-off", "requirement": "supply", "probe": "rail", "metric": "peak_abs", "maximum": 0.6})
+        {"id": "controller-stays-off", "requirement": "supply", "probe": "rail", "metric": "peak_abs", "maximum": LOW_LEVEL_V})
     for name in ("startup", "input-inrush", "usb-handover", "brownout", "slow-decay"):
         check_controller(by_name[name], stays_on=name not in ("brownout", "slow-decay"))
     for name in ("startup", "input-inrush"):
         by_name[name]["assertions"].append(
             {"id": "nominal-rail", "requirement": "supply", "probe": "rail", "metric": "last",
-             "minimum": 3.0, "maximum": 3.6})
+             "minimum": RAIL_MIN_V, "maximum": RAIL_MAX_V})
     for name in ("brownout", "slow-decay"):
         by_name[name]["assertions"].extend([
             {"id": "rail-before-cutoff", "requirement": "supply", "probe": "rail", "metric": "at",
-             "at": 0.24, "minimum": 3.0, "maximum": 3.6},
-            {"id": "rail-off", "requirement": "discharge", "probe": "rail", "metric": "last", "maximum": 0.6},
-            {"id": "reset-asserted", "requirement": "reset-levels", "probe": "en", "metric": "last", "maximum": 0.6},
+             "at": RAIL_CHECK_S, "minimum": RAIL_MIN_V, "maximum": RAIL_MAX_V},
+            {"id": "rail-off", "requirement": "discharge", "probe": "rail", "metric": "last", "maximum": LOW_LEVEL_V},
+            {"id": "reset-asserted", "requirement": "reset-levels", "probe": "en", "metric": "last", "maximum": LOW_LEVEL_V},
         ])
     by_name["usb-handover"]["assertions"].extend([
         {"id": "handover-minimum", "requirement": "supply", "probe": "rail", "metric": "min",
-         "start": 0.24, "stop": 0.3, "minimum": 3.0},
+         "start": RAIL_CHECK_S, "stop": 0.3, "minimum": RAIL_MIN_V},
         {"id": "handover-before", "requirement": "supply", "probe": "rail", "metric": "at",
-         "at": 0.24, "minimum": 3.0, "maximum": 3.6},
+         "at": RAIL_CHECK_S, "minimum": RAIL_MIN_V, "maximum": RAIL_MAX_V},
         {"id": "handover-after", "requirement": "supply", "probe": "rail", "metric": "last",
-         "minimum": 3.0, "maximum": 3.6},
+         "minimum": RAIL_MIN_V, "maximum": RAIL_MAX_V},
         {"id": "usb-present", "requirement": "supply", "probe": "usb", "metric": "last",
          "minimum": 4.5, "maximum": 5.1},
         {"id": "buck-before", "requirement": "supply", "probe": "buck", "metric": "at",
-         "at": 0.24, "minimum": 3.0, "maximum": 3.6},
+         "at": RAIL_CHECK_S, "minimum": RAIL_MIN_V, "maximum": RAIL_MAX_V},
         {"id": "buck-after", "requirement": "discharge", "probe": "buck", "metric": "last",
          "maximum": 1.0},
     ])
-    apply_winding_resistance(benches)
-    requirements = {
+
+
+def _requirement_notes() -> dict[str, str]:
+    """What each requirement named by the benches means, and what it assumes."""
+    return {
         "relay-drive": "AQY212S maximum specified operate current is 3 mA; GPIO drive is assumed.",
         "relay-contact": "Illustrative 24 V, 2.4 kilohm wall-panel fixture; panel is unmeasured.",
         "relay-idle": "Illustrative 1 microampere off-current threshold; GPIOs are high impedance.",
@@ -363,6 +412,24 @@ def load_design(releases: dict[str, str] | None = None) -> dict:
         "reverse": "Assumed protection check under a steady -30 V accessory input.",
         "reset-levels": "EN and BOOT levels during cutoff or idealized DTR and RTS drive, and the release after a start.",
     }
+
+
+def load_design(releases: dict[str, str] | None = None) -> dict:
+    """Return the full example with an opt-in exploratory specification.
+
+    `releases` maps model names to released versions. Every other device uses its current model.
+    """
+    releases = releases or {}
+    design = example("garage-controller")
+    design["name"] = "garage-simulation-full"
+    benches = _base_benches()
+    reset = benches.pop()
+    by_name = {bench["id"]: bench for bench in benches}
+    _set_slow_decay_parameters(by_name["slow-decay"])
+    benches += _auto_reset_variants(reset)
+    _add_power_checks(by_name)
+    apply_winding_resistance(benches)
+    requirements = _requirement_notes()
     bound = bindings(design["components"], releases)
     if bound != bindings(design["components"], EARLIER_MODELS):
         # The current converter and multiplexer take 1.7 times as long per step, and holding a relay for 2.2 s

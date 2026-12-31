@@ -832,6 +832,56 @@ def test_prebuilt_graph_is_reused_and_left_unmodified():
     assert graph.polygon_contacts == {}
 
 
+def test_sparse_pad_via_and_fill_contacts_are_spatially_filtered(monkeypatch):
+    from tracecad import routed_path_graph as graph_module
+
+    board = copper(
+        pads=[pad("J1", "1", (0, 0)), pad("J1", "2", (2, 0))],
+        tracks=[track((0, 0), (2, 0))]
+        + [track((100 + i * 3, 0), (101 + i * 3, 0)) for i in range(100)],
+        vias=[via((1, 0))],
+    )
+    with monkeypatch.context() as baseline:
+        baseline.setattr(
+            graph_module._Builder,
+            "_near_tracks",
+            lambda self, layers, geometry, extra: [
+                i for i, candidate in enumerate(self.tracks) if candidate.layer in layers
+            ],
+        )
+        expected_path = find_supply_path(
+            board, ("J1", "1"), ("J1", "2"), max_length_mm=2, max_vias=0
+        )
+        expected_access = find_access_to_polygons(
+            board, "N", ("J1", "1"), "F.Cu", [box(1, -1, 1.2, 1)]
+        )
+    calls = []
+    candidates = []
+    original = graph_module._Builder._contacts
+    near_tracks = graph_module._Builder._near_tracks
+
+    def counted(self, index, geometry):
+        calls.append(index)
+        return original(self, index, geometry)
+
+    def counted_candidates(self, layers, geometry, extra):
+        found = near_tracks(self, layers, geometry, extra)
+        candidates.extend(found)
+        return found
+
+    monkeypatch.setattr(graph_module._Builder, "_contacts", counted)
+    monkeypatch.setattr(graph_module._Builder, "_near_tracks", counted_candidates)
+    path = find_supply_path(board, ("J1", "1"), ("J1", "2"), max_length_mm=2, max_vias=0)
+    access = find_access_to_polygons(board, "N", ("J1", "1"), "F.Cu", [box(1, -1, 1.2, 1)])
+
+    assert path == expected_path
+    assert access == expected_access
+    assert (path.status, path.length_mm) == ("pass", 1.5)
+    assert (access.status, access.length_mm) == ("found", 0.75)
+    assert len(calls) <= 10
+    assert len(candidates) <= 10
+
+
 def test_shared_via_reports_both_disjoint_fills_on_its_layer():
     board = copper(
         pads=[pad("J1", "1", (0, 0))],

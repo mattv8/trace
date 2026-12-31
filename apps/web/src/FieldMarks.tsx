@@ -54,7 +54,7 @@ export const FieldMarks = memo(function FieldMarks({ field, picture, view, layer
   const selectedPlaceAt = data?.header.places.find(item => item.id === place)?.at_mm ?? null
   const gaps = picture?.gaps ?? []
   const at = (point: Point) => toScreen(view, point)
-  return <svg className="field-marks" aria-hidden="true">
+  return <svg className="field-marks" aria-hidden="true" data-board-marks>
     {pads && connections && <>
       {display.probes && <g className={hasHint ? 'field-marks-dimmed' : undefined}>{rings.map(ring => <circle key={ring.key} className="field-pad-ring" data-field-pad={ring.key} cx={ring.at[0]} cy={ring.at[1]} r={ring.radius} />)}</g>}
       {display.probes && !isResultHint && connectionMarks(connections, pads, view, middle).map(mark => <g key={mark.id} data-field-connection={mark.id}>

@@ -13,12 +13,22 @@ from esp32_fixtures import initial_pads
 
 from tracecad.firmware.execution import RunFolder
 from tracecad.firmware.models import LONGEST_NS, Scenario, SerialCheck, evaluate
-from tracecad.firmware.recorder import Recorder, SerialMatches, _Tap
+from tracecad.firmware.recorder import Recorder, SerialMatches, _Lab, _Tap
 from tracecad.firmware.records import MAX_BATCH_EVENTS
 from tracecad.firmware.stream import Stream
 
 NAMES = ("tap.txt", "lab.events", "uart.log")
 END_NS = 1000
+
+
+def test_feedback_parser_keeps_source_internal():
+    from tracecad.firmware.adapter import _lab_records, lab_events
+
+    text = "trace-lab 1\nF 10 4 5 Z\nI 11 5 1\n"
+    events = [{"at_ns": 10, "kind": "feedback", "gpio": 5, "level": "Z"},
+              {"at_ns": 11, "kind": "input", "gpio": 5, "level": 1}]
+    assert _lab_records(text, 100) == [(events[0], 4), (events[1], None)]
+    assert lab_events(text, 100) == events
 
 
 class Stage(RunFolder):
@@ -45,6 +55,19 @@ def stage(tmp_path):
     result = Stage(tmp_path)
     yield result
     os.close(result.descriptor)
+
+
+def test_lab_rejects_cr_separated_records_in_one_line(stage):
+    stage.write("lab.events", b"trace-lab 1\nI 10 5 1\rI 11 5 0\n")
+    with pytest.raises(ValueError):
+        _Lab(stage, END_NS).read()
+
+
+def test_lab_accepts_crlf_line(stage):
+    stage.write("lab.events", b"trace-lab 1\nI 10 5 1\r\n")
+    lab = _Lab(stage, END_NS)
+    lab.read()
+    assert list(lab.waiting) == [(10, ({"at_ns": 10, "kind": "input", "gpio": 5, "level": 1}, None))]
 
 
 SCENARIO = {

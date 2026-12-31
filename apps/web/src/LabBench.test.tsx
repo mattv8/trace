@@ -15,7 +15,7 @@ vi.mock('./webGl', () => ({ hasWebGl: () => false }))
 const styles = readFileSync(new URL('./LabBench.css', import.meta.url), 'utf8') as string
 const boardStyles = readFileSync(new URL('./FieldBoard.css', import.meta.url), 'utf8') as string
 const scopeStyles = readFileSync(new URL('./LabScope.css', import.meta.url), 'utf8') as string
-const source = readFileSync(new URL('./LabBench.tsx', import.meta.url), 'utf8') as string
+const source = import.meta.glob<string>('./LabBench.tsx', { query: '?raw', import: 'default', eager: true })['./LabBench.tsx']
 const report = { revision: 'r', settings: { bench: 'a' }, status: 'simulated', axis: 's', x: [0, 1e-6], traces: [{ name: 'out', unit: 'V', values: [0, 1] }], checks: [], events: [], limitations: [] } as unknown as LabReport
 const project = { name: 'p', revision: 'r', history: [], jobs: [], design: { components: [], width: 50, height: 18 } } as unknown as Project
 function render(view: TestView, canHaveFields = true, visible = false, result = report) {

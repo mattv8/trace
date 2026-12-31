@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ProjectHome } from './ProjectHome.tsx'
-import { createTestPage, fakePage, FakeNode } from './reactTestPage'
+import { createTestPage, installTestPage, fakePage, FakeNode } from './reactTestPage'
 import type { ProjectSummary } from './types'
 
 const load = async () => new Blob()
@@ -97,7 +97,7 @@ describe('ProjectHome interactions', () => {
   const { globals, place, someTasks } = createTestPage()
   let root: Root
   beforeEach(() => {
-    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    installTestPage({ globals })
     fakePage.activeElement = null
     root = createRoot(place as unknown as Element)
   })

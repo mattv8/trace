@@ -19,6 +19,51 @@ def ready_ledger(tmp_path):
     return ledger
 
 
+def test_reclaim_scans_archive_once_and_keeps_eviction_order(tmp_path, monkeypatch):
+    ledger = ready_ledger(tmp_path)
+    images = ledger.root / "images"
+    images.mkdir()
+    (images / ("d" * 64)).write_bytes(b"unused")
+    runs = []
+    for _ in range(3):
+        run = ledger.enqueue(REV, DESIGN, "U1", "functional", "experiment", "local")
+        ledger.claim("local")
+        ledger.append(run["id"], [{"value": "x" * 20000}])
+        ledger.finish(run["id"], "unknown", [], "test")
+        runs.append(run["id"])
+    original = Ledger._image_usage
+    scans = []
+
+    def scan(root):
+        scans.append(root)
+        return original(root)
+
+    monkeypatch.setattr(Ledger, "_image_usage", staticmethod(scan))
+    before = ledger.retained_bytes()
+    scans.clear()
+    deleted = []
+    delete = ledger._delete_run
+
+    def track_delete(db, run_id):
+        deleted.append(run_id)
+        delete(db, run_id)
+
+    monkeypatch.setattr(ledger, "_delete_run", track_delete)
+    assert ledger.reclaim(REV, 100_000_000) == 0
+    assert deleted == runs and len(scans) == 1
+    assert all(ledger.get(run)["id"] == run for run in runs)
+    assert (images / ("d" * 64)).read_bytes() == b"unused"
+    scans.clear()
+    deleted.clear()
+    freed = ledger.reclaim(REV, 1)
+    assert len(scans) == 1
+    assert deleted == runs[:1]
+    assert freed == before - ledger.retained_bytes()
+    with pytest.raises(KeyError):
+        ledger.get(runs[0])
+    assert [ledger.get(run)["id"] for run in runs[1:]] == runs[1:]
+
+
 def test_trace_bytes_migrates_existing_running_runs(tmp_path):
     ledger = ready_ledger(tmp_path)
     run = ledger.enqueue(REV, DESIGN, "U1", "functional", "qualification", "local")

@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { testView } from './fieldTestView'
 import { createRunChoice, showRunIn, SimulationRuns, SimulationValue } from './SimulationRuns'
@@ -108,6 +108,12 @@ it('puts a missing displayed result first without reordering the list', () => {
   expect(html.indexOf('value="r2"')).toBeLessThan(html.indexOf('value="r3"'))
 })
 
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
+
 it('commits pointer choices at once, keyboard choices after rest or blur', () => {
   vi.useFakeTimers()
   const picked = vi.fn()
@@ -126,5 +132,4 @@ it('commits pointer choices at once, keyboard choices after rest or blur', () =>
   choice.commit()
   expect(picked).toHaveBeenLastCalledWith(first)
   choice.cancel()
-  vi.useRealTimers()
 })

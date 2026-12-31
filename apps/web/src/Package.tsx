@@ -161,7 +161,7 @@ function ActionItem({ action, onSelectRef }: { action: GateAction; onSelectRef: 
 }
 
 function ActionList({ actions, onSelectRef }: { actions: GateAction[]; onSelectRef: (ref: string) => void }) {
-  return <ul className="package-action-list" role="list">{actions.map(action =>
+  return <ul data-package-actions className="package-action-list" role="list">{actions.map(action =>
     <ActionItem key={JSON.stringify([action.evidence_id || action.code, action.responsible, action.step])} action={action} onSelectRef={onSelectRef} />)}</ul>
 }
 

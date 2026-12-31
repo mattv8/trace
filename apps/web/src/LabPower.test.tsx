@@ -32,7 +32,7 @@ describe('LabPower', () => {
 })
 
 describe('LabRecord', () => {
-  const record = (more: object = {}) => renderToStaticMarkup(<LabRecord mcuRef="U1" text="10" onText={() => {}} longestNs={2 ** 53 - 1} isBlocked={false} isBusy={false} isOn={false} places={7} refusal="" onRecord={() => {}} {...more} />)
+  const record = (more: object = {}) => renderToStaticMarkup(<LabRecord mcuRef="U1" text="10" onText={() => {}} longestNs={2 ** 53 - 1} isBlocked={false} isBusy={false} places={7} refusal="" onRecord={() => {}} {...more} />)
   it('ties the note to button and input', () => {
     expect(record().match(/aria-describedby="lab-record-note-U1"/g)).toHaveLength(2)
     expect(record()).toContain('id="lab-record-note-U1" class="muted">Runs the firmware from power-on for 10 s of')

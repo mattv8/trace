@@ -18,6 +18,25 @@ def call(server, tool, **args):
     return result[1] if isinstance(result, tuple) else json.loads(result[0].text)
 
 
+def test_uart_only_growth_does_not_reparse_traces(tmp_path, monkeypatch):
+    from tracecad.firmware.models import Scenario
+    from tracecad.firmware.stream import Stream
+
+    class Folder:
+        def open(self, name):
+            return (tmp_path / name).open("rb")
+
+    (tmp_path / "tap.txt").write_text("trace-tap 1\n" + initial_pads() + "R 0 f 1 1\n")
+    (tmp_path / "lab.events").write_text("trace-lab 1\n")
+    (tmp_path / "uart.log").write_bytes(b"")
+    stream = Stream(Folder(), Scenario(id="s", end_ns=1000), {4})
+    stream.poll()
+    monkeypatch.setattr(stream, "_tap", lambda *_: pytest.fail("tap reparsed"))
+    monkeypatch.setattr(stream, "_lab", lambda *_: pytest.fail("lab reparsed"))
+    (tmp_path / "uart.log").write_bytes(b"abc")
+    assert stream.poll() == [{"at_ns": 0, "kind": "uart", "detail": "3 bytes (untimed)"}]
+
+
 @pytest.fixture
 def guest(tmp_path, monkeypatch):
     store = Store(tmp_path)

@@ -308,7 +308,9 @@ def test_no_case_remembers_the_one_before_it(workers):
     warm = {"temperature_c": 75.0, "variations": {"R1": {"temperature": [[25.0, 1.0], [75.0, 0.6], [100.0, 0.5]]}}}
     change = parameter("change", 0.5, 0.0, 1.0, variation("R1", "temperature_change"), unit="")
     design = on_reference({"parameters": [change], "one_at_a_time": {"levels_per_side": 2}}, **warm)
-    for record in run_study(bench_problem(design, "study"), Execution(workers)).records:
+    records = run_study(bench_problem(design, "study"), Execution(workers)).records
+    assert len(records) == 6
+    for record in records:
         assert record.result.metrics["out"] == pytest.approx(5 / (2 - 0.4 * record.vector["change"]))
 
 

@@ -309,7 +309,9 @@ def test_garage_cannot_qualify_capture_with_declared_intervention(monkeypatch):
     })
     report = simulate(example("garage-controller"), "revision")
     assert not report["passed"]
-    assert all(not run["passed"] for run in report["runs"])
+    assert len(report["runs"]) == garage_run_count()
+    assert all(not run["passed"] and run["stimulus"]["status"] == "rejected" and run["blockers"]
+               for run in report["runs"])
 
 
 def test_capture_reference_is_read_once_per_garage_qualification(monkeypatch):
@@ -347,7 +349,9 @@ def test_refused_undigestible_trace_identity_is_summarized(monkeypatch):
     })
     report = simulate(example("garage-controller"), "revision")
     assert not report["passed"]
-    assert all(run["stimulus"]["kind"] == "pin-trace" and run["stimulus"]["status"] == "rejected"
+    assert len(report["runs"]) == garage_run_count()
+    assert all(not run["passed"] and run["blockers"] and run["stimulus"]["kind"] == "pin-trace"
+               and run["stimulus"]["status"] == "rejected"
                for run in report["runs"])
 
 

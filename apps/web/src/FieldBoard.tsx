@@ -92,7 +92,7 @@ export function FieldBoard(props: FieldBoardProps) {
     </div>
     {isOlder && <p className="banner field-board-note" data-tone="info">{olderNote(field.result!.revision, project, hidesKicad)}</p>}
     {!job && !isOlder && shownMode === 'traces' && <p className="banner field-board-note" data-tone="info">{NO_RENDERS}</p>}
-    <div className="field-board-canvas" style={{ '--board-aspect': width / height } as CSSProperties} data-resolved-theme={resolved}>
+    <div className="field-board-canvas" style={{ '--board-aspect': width / height } as CSSProperties} data-resolved-theme={resolved} data-field-board-canvas>
       {shownMode === 'model' ? <ModelCanvas {...props} {...state} /> : <TracesCanvas {...props} {...state} />}
     </div>
     {props.statusLine != null && <div id="lab-field-status">{props.statusLine}</div>}

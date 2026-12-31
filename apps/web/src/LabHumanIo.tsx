@@ -176,7 +176,7 @@ export function LabHumanIo({ readings, live, pressed, blocked, onPress, onReleas
     </div>
     {view === 'board' ? (board ?? <p>No board render for this revision. Update renders to see the parts on the board.</p>) : <>
       {readings.length ? <>
-        <ul className="lab-io-tiles">{readings.map(reading => {
+        <ul id="lab-io-tile-list" className="lab-io-tiles">{readings.map(reading => {
           const { part, state } = reading
           const noteId = `lab-io-restart-${part.ref}`
           return <li key={part.ref} className="lab-io-cell" data-io-ref={part.ref} data-io-kind={part.kind} data-io-state={state} data-linked={part.gpio !== null && linkedGpios?.has(part.gpio) ? 'true' : undefined}

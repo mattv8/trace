@@ -31,7 +31,8 @@ import { useReleaseDecisions } from './ReleaseDecisions'
 import { useEngineeringReview } from './useEngineeringReview'
 import { Onboarding } from './Onboarding.tsx'
 import { ProjectHome } from './ProjectHome.tsx'
-import { HOME_RENDER_OPTIMISTIC_MS, canWriteProject, homeRenderErrorMessage, pruneHomeRenderErrors, pruneQueuedHomeRenders, sortProjects, type QueuedHomeRender } from './projectHome'
+import { HOME_RENDER_OPTIMISTIC_MS, canWriteProject, homeRenderErrorMessage, pruneHomeRenderErrors, pruneQueuedHomeRenders, type QueuedHomeRender } from './projectHome'
+import { useProjectNavigation } from './useProjectNavigation'
 import { LogoMark } from './LogoMark'
 import type { OnboardingInfo } from './onboarding'
 import { hasRenderNotice, RenderNotice, UpdateRendersButton } from './RenderStatus.tsx'
@@ -39,7 +40,7 @@ import { needsRender, renderState, updateRendersTitle } from './renderStatus'
 import { canDisclosePackageBuild, errorFindingCount, hasFailedFirmware, packageView, releaseBlockerCount, revalidatePackageView } from './package'
 import { checksActionBadge, defaultChecksStage, type ChecksStage } from './checksBadge'
 import { kicadPart, packagePart } from './engineeringReview'
-import { ApiError, createApi, currentFindings, groupFindings, isProjectHomeHash, isUnreachable, matchesComponent, projectFromHash, viewerProject } from './api'
+import { ApiError, createApi, currentFindings, groupFindings, isUnreachable, matchesComponent, projectFromHash, viewerProject } from './api'
 import type { Job, Project, ProjectSummary, Release, RoutedPathResult } from './types'
 import { hiddenRouteLayers } from './LayoutCanvas'
 import type { User } from './accountApi'
@@ -95,15 +96,10 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const [authRequired, setAuthRequired] = useState(false)
   const [projects, setProjects] = useState<ProjectSummary[]>([])
   const [projectsStatus, setProjectsStatus] = useState<'loading' | 'ready' | 'unauthorized' | 'failed'>('loading')
-  const projectsReqSeq = useRef(0)
-  const projectsInFlight = useRef(false)
-  const projectsRefreshPending = useRef(false)
-  const hashLookup = useRef(0)
   const inaccessibleProject = useRef('')
   const shareClosedByPoll = useRef('')
   const systemNotesEscape = useRef<() => boolean>(() => false)
   const packageTargetEscape = useRef<() => boolean>(() => false)
-  const [checkingProjects, setCheckingProjects] = useState(false)
   const [onboardingOpen, setOnboardingOpen] = useState(false)
   const [autoWelcome, setAutoWelcome] = useState(false)
   const [onboardingInfo, setOnboardingInfo] = useState<OnboardingInfo | null>(null)
@@ -264,12 +260,6 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   useEffect(() => {
     if (accountPanel === 'archived') setAutoWelcome(false)
   }, [accountPanel, autoWelcome])
-  const accessibleProjects = (items: ProjectSummary[]) => {
-    const inaccessible = inaccessibleProject.current
-    if (!inaccessible) return items
-    if (!items.some(item => item.name === inaccessible)) inaccessibleProject.current = ''
-    return items.filter(item => item.name !== inaccessible)
-  }
   const applyProjectName = useCallback((nextName: string, updateHash = false) => {
     if (nextName) setAutoWelcome(false)
     if (nextName !== nameRef.current) {
@@ -295,47 +285,13 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   }, [])
   useEffect(() => { document.title = `${name || 'Projects'} – Trace` }, [name])
 
-  const checkProjectsSilentlyRef = useRef<(manual?: boolean) => Promise<void>>(async () => {})
-  const checkProjectsSilently = useCallback(async (manual = false) => {
-    if (hashLookup.current) return
-    if (projectsInFlight.current) { projectsRefreshPending.current = true; return }
-    projectsInFlight.current = true
-    if (manual) setCheckingProjects(true)
-    const seq = ++projectsReqSeq.current
-    try {
-      const response = await api.projects()
-      if (seq !== projectsReqSeq.current) return
-      const items = accessibleProjects(response)
-      if (autoOnboarding) {
-        const personal = items.filter(item => item.access_source !== 'workspace')
-        if (personal.length > 0) {
-          setFocusName(sortProjects(personal)[0].name)
-          setFocusHome(document.activeElement === document.body || !!document.activeElement?.closest('#onboarding-panel'))
-          setAutoWelcome(false)
-          setOnboardingOpen(false)
-        }
-      }
-      if (items.length === 0) setAutoWelcome(true)
-      setUnreachable(false); projectsRef.current = items; setProjects(current => JSON.stringify(current) === JSON.stringify(items) ? current : items)
-      if (items.length > 0) {
-        const requested = projectFromHash(window.location.hash)
-        if (requested && items.some(item => item.name === requested) && nameRef.current !== requested) {
-          applyProjectName(requested); setOnboardingOpen(false)
-        }
-      }
-    } catch (err) {
-      if (seq === projectsReqSeq.current && err instanceof ApiError && err.status === 401) { setProjectsStatus('unauthorized'); handleError(err) }
-      else if (seq === projectsReqSeq.current && isUnreachable(err)) setUnreachable(true)
-    } finally {
-      projectsInFlight.current = false
-      if (manual) setCheckingProjects(false)
-      if (projectsRefreshPending.current) {
-        projectsRefreshPending.current = false
-        void checkProjectsSilentlyRef.current()
-      }
-    }
-  }, [api, applyProjectName, handleError, autoOnboarding])
-  checkProjectsSilentlyRef.current = checkProjectsSilently
+  const { projectsReqSeq, checkingProjects, checkProjectsSilently, checkProjectsSilentlyRef, loadProjects, pollProjects,
+    listenForHashChanges, projectRestored, archiveProject, restoreArchivedProject } = useProjectNavigation({
+    api, autoOnboarding, projectsStatus, projectsRef, nameRef, inaccessibleProject, shareClosedByPoll,
+    accountPanelRef, archivedProjectRef, applyProjectName, missingProject, handleError, setProjects,
+    setProjectsStatus, setOnboardingOpen, setAutoWelcome, setFocusName, setFocusHome, setUnreachable,
+    setLoading, setError, setAuthRequired, setAccountPanel, setHomeNotice, setArchivedProject, setRefresh,
+  })
 
   function markHomeRendering(projectName: string, previousJobId: string | null) {
     const entry = { since: Date.now(), previousJobId }
@@ -388,33 +344,10 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     }
   }
 
-  useEffect(() => {
-    let active = true
-    const seq = ++projectsReqSeq.current
-    setLoading(true); setError(''); setProjectsStatus(current => current === 'ready' && projectsRef.current.length ? current : 'loading')
-    api.projects().then((response) => {
-      if (!active || seq !== projectsReqSeq.current) return
-      const items = accessibleProjects(response)
-      setUnreachable(false)
-      projectsRef.current = items
-      setProjects(items)
-      setAutoWelcome(items.length === 0)
-      setProjectsStatus('ready')
-      const requested = projectFromHash(window.location.hash)
-      if (isProjectHomeHash(window.location.hash)) applyProjectName('')
-      else if (requested && items.some(item => item.name === requested)) applyProjectName(requested)
-      else missingProject()
-      if (!items.length) setError('')
-      setAuthRequired(false)
-    }).catch((err) => { if (active && seq === projectsReqSeq.current) { setProjectsStatus(err instanceof ApiError && err.status === 401 ? 'unauthorized' : projectsRef.current.length ? 'ready' : 'failed'); handleError(err) } }).finally(() => { if (active && seq === projectsReqSeq.current) setLoading(false) })
-    return () => { active = false }
-  }, [api, applyProjectName, handleError, missingProject, refresh])
+  // Keep list effects around the project poll: it also updates the shared project refs.
+  useEffect(loadProjects, [api, applyProjectName, handleError, missingProject, refresh])
 
-  useEffect(() => {
-    if (projectsStatus !== 'ready' || (name && !user && projects.length > 0)) return
-    const timer = window.setInterval(() => { if (document.visibilityState === 'visible') void checkProjectsSilently() }, REFRESH_INTERVAL_MS)
-    return () => window.clearInterval(timer)
-  }, [projectsStatus, projects.length, checkProjectsSilently, user, name])
+  useEffect(() => pollProjects({ name, hasUser: !!user, projectCount: projects.length, intervalMs: REFRESH_INTERVAL_MS }), [projectsStatus, projects.length, checkProjectsSilently, user, name])
 
   useEffect(() => {
     if (!showOnboarding || projectsStatus !== 'ready') return
@@ -479,44 +412,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     return () => { active = false; window.clearInterval(timer); document.removeEventListener('visibilitychange', onVisibility) }
   }, [api, name, revision, refresh, handleError, applyProjectName, missingProject])
 
-  useEffect(() => {
-    const onHashChange = async () => {
-      setAccountPanel(null)
-      setHomeNotice('')
-      shareClosedByPoll.current = ''
-      const requested = projectFromHash(window.location.hash)
-      hashLookup.current = 0
-      if (requested) {
-        if (inaccessibleProject.current === requested) inaccessibleProject.current = ''
-        if (projectsRef.current.some(item => item.name === requested)) { if (projectsStatus !== 'loading') projectsReqSeq.current++; setOnboardingOpen(false); applyProjectName(requested); return }
-        if (projectsStatus === 'loading') return
-        const seq = ++projectsReqSeq.current
-        hashLookup.current = seq
-        try {
-          const response = await api.projects()
-          if (seq !== projectsReqSeq.current || projectFromHash(window.location.hash) !== requested) return
-          const items = accessibleProjects(response)
-          setUnreachable(false); projectsRef.current = items; setProjects(items)
-          if (items.some(item => item.name === requested)) { setOnboardingOpen(false); applyProjectName(requested) }
-          else missingProject()
-        } catch (err) {
-          if (seq !== projectsReqSeq.current || projectFromHash(window.location.hash) !== requested) return
-          if (isUnreachable(err)) {
-            applyProjectName(''); setOnboardingOpen(false)
-            history.replaceState(null, '', `${window.location.pathname}${window.location.search}#/projects`)
-          }
-          handleError(err)
-        } finally {
-          if (hashLookup.current === seq) hashLookup.current = 0
-        }
-      } else if (isProjectHomeHash(window.location.hash)) {
-        if (projectsStatus !== 'loading') projectsReqSeq.current++
-        setFocusHome(true); setOnboardingOpen(false); applyProjectName('')
-      } else missingProject()
-    }
-    window.addEventListener('hashchange', onHashChange)
-    return () => window.removeEventListener('hashchange', onHashChange)
-  }, [api, projectsStatus, applyProjectName, handleError, missingProject])
+  useEffect(listenForHashChanges, [api, projectsStatus, applyProjectName, handleError, missingProject])
 
   useEffect(() => {
     setComparison(null)
@@ -845,7 +741,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const priority = ['fail', 'warning', 'info', 'pass']
   const top = statusItems.slice(0, 3).map(item => item.badge).filter(badge => badge && priority.includes(badge.tone)).sort((a, b) => priority.indexOf(a!.tone) - priority.indexOf(b!.tone))[0]
   const statusSummary: ReactNode = top ? <span className="badge" data-status={top.tone}>{top.text}</span> : undefined
-  const badge = checksActionBadge({ review, blockerCount, groupedFindings })
+  const badge = checksActionBadge({ blockerCount, groupedFindings })
   const canBuildPackage = !!pkg && !pkg.decisionStatus && canDisclosePackageBuild({ view: pkg, review: review.review, firmware: firmware.qualification, groupedFindings, decisions: decisions.data })
   const currentRevision = project?.history[0]
   const historicalRevision = !!currentRevision && (!!revision && revision !== currentRevision || !!project && project.revision !== currentRevision)
@@ -867,34 +763,6 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       setAccountPanel(null); setHomeNoticeTone('info'); setHomeNotice(`You left ${projectName}.`)
     }
     refreshData()
-  }
-  const projectRestored = (projectName: string) => {
-    if (inaccessibleProject.current === projectName) inaccessibleProject.current = ''
-    refreshData()
-  }
-  const archiveProject = (projectName: string) => {
-    const sharing = accountPanelRef.current === 'share' && nameRef.current === projectName
-    const showArchived = sharing || (accountPanelRef.current === null && shareClosedByPoll.current === projectName)
-    shareClosedByPoll.current = ''
-    if (nameRef.current === projectName) {
-      applyProjectName('')
-      if (projectFromHash(window.location.hash) === projectName) history.replaceState(null, '', `${window.location.pathname}${window.location.search}#/projects`)
-    }
-    if (showArchived) {
-      setHomeNotice('')
-      setArchivedProject(projectName)
-      setAccountPanel('archived')
-    }
-    refreshData()
-  }
-  const restoreArchivedProject = (projectName: string) => {
-    if (accountPanelRef.current === 'archived' && archivedProjectRef.current === projectName) {
-      setAccountPanel(null)
-      // Drop any list requested before the restore. pushState fires no hashchange, so only the refresh below looks the project up.
-      projectsReqSeq.current++
-      history.pushState(null, '', `#/projects/${encodeURIComponent(projectName)}`)
-    }
-    projectRestored(projectName)
   }
   const dismissAuth = () => { setAuthRequired(false); document.getElementById('menu-trigger')?.focus() }
   async function startJob(kind: string, release?: Release) {
@@ -962,14 +830,22 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     if (tab !== 'Lab' && tab !== 'Notes') setProject(null)
   }
   const activeComparison = comparison?.name === name && comparison.revision === comparisonRevision && project?.revision !== comparisonRevision ? comparison : null
-  const compareParts = activeComparison?.design.components ?? []
   const comparisonTime = activeComparison?.revision_created_at?.[comparisonRevision]
   const inspectorProject = project && comparisonTime !== undefined && project.name === activeComparison?.name
     ? { ...project, revision_created_at: { [comparisonRevision]: comparisonTime, ...project.revision_created_at } }
     : project
-  const added = components.filter((item) => !compareParts.some((other) => other.ref === item.ref))
-  const removed = compareParts.filter((item) => !components.some((other) => other.ref === item.ref))
-  const changed = components.filter((item) => { const other = compareParts.find((p) => p.ref === item.ref); return other && JSON.stringify(item) !== JSON.stringify(other) })
+  const { added, removed, changed } = useMemo(() => {
+    if (!activeComparison) return { added: [], removed: [], changed: [] }
+    const compareParts = activeComparison.design.components
+    const comparisonByRef = new Map<string, typeof compareParts[number]>()
+    for (const part of compareParts) if (!comparisonByRef.has(part.ref)) comparisonByRef.set(part.ref, part)
+    const refs = new Set(components.map(item => item.ref))
+    return {
+      added: components.filter(item => !comparisonByRef.has(item.ref)),
+      removed: compareParts.filter(item => !refs.has(item.ref)),
+      changed: components.filter(item => { const other = comparisonByRef.get(item.ref); return other && JSON.stringify(item) !== JSON.stringify(other) }),
+    }
+  }, [activeComparison, components])
   const ownedProjects = projects.filter(item => item.role === 'owner')
   const sharedProjects = projects.filter(item => item.role !== 'owner' && item.access_source !== 'workspace')
   const workspaceProjects = projects.filter(item => item.role !== 'owner' && item.access_source === 'workspace')

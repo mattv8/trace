@@ -52,11 +52,6 @@ def _snapshot(summary: dict | str | None) -> tuple[int, float | None, str | None
     return int(bool(summary)), limits.get("mesh", {}).get("error_pct"), json.dumps(scope) if scope else None, error_state
 
 
-def _same_options(row: dict, options: dict) -> bool:
-    """The one way options are compared, for rows and for batches: a time limit is not an option of its own."""
-    return field_store._without_limit(row) == field_store._without_limit({"options": field_store._as_text(options)})
-
-
 def on_field_settled(db: sqlite3.Connection, result: str, token: str | None, state: str, code: str | None,
                      reason: str | None, summary: dict | str | None) -> None:
     """Record how one attempt of a calculation ended, for each item that follows it. It runs in the transaction that ends
@@ -100,7 +95,7 @@ def _queue(store, name: str, db: sqlite3.Connection, item: dict, entry: dict, op
         _attach(db, item, row)
         return 0
     if row is not None and (row["state"] in field_store.ACTIVE or (row["state"] == "waiting" and row["explicit"])):
-        if _same_options(row, options):
+        if field_store._same_options(row, options):
             _attach(db, item, row)
             return 1
         return 0  # The other calculation finishes first; then this batch calculates its own options.

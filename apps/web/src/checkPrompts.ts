@@ -1,8 +1,6 @@
 import { PROFILE_LABELS, SCOPE_ARIA_LABELS, displayVendor, legacyApprovalCause, statusWord, stepDetail, type DisplayStep } from './package'
 import type { GateAction, ReconciliationCaseStatus, ResolvedFabricationTarget, SimulationPrerequisite, SimulationReconciliation } from './types'
 
-const PROJECT_PLACEHOLDER = '[project]'
-
 /** Kept identical to REVIEW_PROMPT in tracecad/review_prompt.py by tests/test_review_prompt.py. */
 export const REVIEW_PROMPT_TEMPLATE = `Review the release checks for my Trace project [project].
 
@@ -18,10 +16,6 @@ function oneLine(text: string): string {
 function projectLabel(project: string, revisionLabel?: string): string {
   const name = oneLine(project)
   return revisionLabel ? `${name}, ${oneLine(revisionLabel)}` : name
-}
-
-export function buildReviewPrompt(project: string, revisionLabel?: string): string {
-  return REVIEW_PROMPT_TEMPLATE.replaceAll(PROJECT_PLACEHOLDER, () => projectLabel(project, revisionLabel))
 }
 
 function bullet(label: string, text: string): string[] {

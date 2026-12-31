@@ -2,7 +2,7 @@ import type { Terminal } from '@xterm/xterm'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { LabSerial, type SerialPages } from './LabSerial.tsx'
-import { createTestPage } from './reactTestPage'
+import { createTestPage, installTestPage } from './reactTestPage'
 
 const shown = vi.hoisted(() => ({ terminal: null as Terminal | null, cols: 80 }))
 /** The real terminal, but for its drawing. */
@@ -23,7 +23,7 @@ const { globals, place, someTasks, press } = createTestPage()
 let root: Root
 let resized: () => void
 beforeEach(() => {
-  for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+  installTestPage({ globals })
   vi.stubGlobal('ResizeObserver', class { constructor(changed: () => void) { resized = changed } observe() {} disconnect() {} })
   Object.assign(shown, { terminal: null, cols: 80 })
   root = createRoot(place as unknown as Element)

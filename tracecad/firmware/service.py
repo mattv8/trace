@@ -11,6 +11,7 @@ import stat
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -1188,11 +1189,11 @@ class Lab:
 
     def start(self, name: str, expected: str, ref: str, end_ns: int = START_NS) -> dict:
         return self._session(name, expected, ref, "start",
-                             lambda _design, _mcu: Scenario(id="power-on", end_ns=end_ns).model_dump(
+                             lambda _design, _mcu, _image: Scenario(id="power-on", end_ns=end_ns).model_dump(
                                  mode="json", exclude_none=True))
 
     def live(self, name: str, expected: str, ref: str) -> dict:
-        def scenario_for(design, mcu):
+        def scenario_for(design, mcu, _image):
             rows = [row for row in human_io.parts(design, inventory(design)) if row["traced"] and row["mcu"] == ref]
             buttons = [row for row in rows if row["kind"] == "button"]
             pulls = {str(row["gpio"]): row["released"] for row in buttons}
@@ -1212,7 +1213,8 @@ class Lab:
 
         return self._session(name, expected, ref, "live", scenario_for)
 
-    def _session(self, name: str, expected: str, ref: str, kind: str, scenario_for) -> dict:
+    def _session(self, name: str, expected: str, ref: str, kind: str,
+                 scenario_for: Callable[[dict, dict, str], dict]) -> dict:
         if not self.available():
             raise FirmwareUnavailable()
         with self._write(name, expected, "run") as (project, ledger):
@@ -1228,8 +1230,7 @@ class Lab:
                 raise Refusal("flash-size", "invalid ESP32 flash")
             if kind == "live" and ledger.active("live"):
                 raise Conflict("already-on", "a device is already on")
-            scenario = (scenario_for(design, mcu, assignment["image"]) if kind == "experiment"
-                        else scenario_for(design, mcu))
+            scenario = scenario_for(design, mcu, assignment["image"])
             account = project["account"]
             account.admit_run(ledger)
             with account.publishing(ledger):

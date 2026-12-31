@@ -64,7 +64,7 @@ export function ReviewSummary({ review, pkg, running, stage, onSelectStage, find
   const jobId = retryableJob(review.review?.kicad)
   const tabProps = (name: ChecksStage) => ({ name, selected: stage === name, onSelect: onSelectStage })
   return <section id="checks-summary" className="panel checks-summary" aria-label="Summary of the checks and the package">
-    <div className="checks-summary-parts" role="tablist" aria-label="Checks stages">
+    <div id="checks-stage-tabs" className="checks-summary-parts" role="tablist" aria-label="Checks stages">
       <StageTab {...tabProps('kicad')} title="KiCad checks" part={kicad}>
         {jobId && !readOnly && onRetryKicad && <button id="checks-kicad-retry" className="btn checks-stage-action" data-variant="link" type="button" disabled={running} onClick={() => onRetryKicad(jobId)}>Run checks again</button>}
       </StageTab>
@@ -110,7 +110,7 @@ export function EngineeringNotes({ review }: { review: EngineeringReviewState })
   return <details id="engineering-notes" className="details-panel engineering-notes">
     <summary>Engineering notes</summary>
     <div className="details-panel-body">
-      <ul className="engineering-notes-list">
+      <ul id="engineering-notes-list" className="engineering-notes-list">
         {items.map(item => <li key={item.id} data-engineering-note={item.id} data-note-state={item.state}>
           <strong>{item.label}</strong>{' '}
           <span>{item.state === 'open' ? 'Open' : 'Resolved'}</span>

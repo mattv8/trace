@@ -1,10 +1,10 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { ResizeHandle, type ResizeHandleProps } from './ResizeHandle';
+import { tokensCss as tokens } from './fieldTestColours';
 // @ts-expect-error Node types are not installed in the web package.
 import { readFileSync } from 'node:fs';
 
-const tokens = readFileSync(new URL('./styles/tokens.css', import.meta.url), 'utf8') as string;
 const primitives = readFileSync(new URL('./styles/primitives.css', import.meta.url), 'utf8') as string;
 
 const props: ResizeHandleProps = {

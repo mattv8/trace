@@ -467,6 +467,7 @@ def test_unreadable_return_endpoint_is_unsupported_not_missing():
         return_rule({"from_pad": "U17.4", "to_pad": "C33.2"}),
     )["rules"]
 
+    assert len(results) == 3
     for item in results:
         assert (item["return_path"]["status"], item["return_path"]["reason"]) == (
             "unknown",

@@ -65,18 +65,18 @@ def needed(run: Run, solution: Solution, pitch: float, divisions: int, refine: R
         more = currents.eddies.unknowns * (copper.grid.pitch / pitch) ** 2 - _plane_cells(run, copper.grid.pitch) * (copper.grid.pitch / pitch) ** 2
     else:
         eddies, more = min(currents.resistive, MOST_EDDY) if can_have_eddies(solution.analysis, solution.axis) else 0, 0.0
-    return _whole(run, memory_bytes, _for_samples(run, solution) + tracks + _for_planes(run, pitch, poured, eddies, max(more, 0.0)))
+    return _whole(memory_bytes, _for_samples(run, solution) + tracks + _for_planes(run, pitch, poured, eddies, max(more, 0.0)))
 
 
 def needed_first(run: Run, pitch: float, memory_bytes: float) -> float:
     """About what the first mesh will hold, from the board alone, without its tracks."""
     eddies = min(_FIRST_PATTERNS * len(run.amperes), MOST_EDDY) if can_have_eddies(run.record.analysis, run.record.x) else 0
-    return _whole(run, memory_bytes, _held([run.retained, run.record, run.amperes]) + _for_planes(run, pitch, dict.fromkeys(run.amperes, _FIRST_PATTERNS), eddies, 0.0))
+    return _whole(memory_bytes, _held([run.retained, run.record, run.amperes]) + _for_planes(run, pitch, dict.fromkeys(run.amperes, _FIRST_PATTERNS), eddies, 0.0))
 
 
-def estimate_scoped_second_mesh(full_record, run: Run, solution: Solution, second_pitch: float, second_divisions: int,
+def estimate_scoped_second_mesh(run: Run, solution: Solution, second_pitch: float, second_divisions: int,
                                 refine: Refine, room_bytes: float) -> float:
-    """Estimate a scoped mesh while retaining the original recording."""
+    """Estimate a scoped mesh; run.retained holds the original recording when needed."""
     nets = [net for net in solution.currents.nets if net.net in run.board.nets]
     copper, currents = solution.copper, solution.currents
     scale = second_divisions / copper.divisions
@@ -92,10 +92,10 @@ def estimate_scoped_second_mesh(full_record, run: Run, solution: Solution, secon
     pads = sum(len(net.pads) for net in run.board.nets.values())
     samples = (_held([run.retained, run.record, run.amperes])
                + (_COURSES * patterns + _PAD_COURSES * pads) * len(run.record.x) * solution.course.itemsize)
-    return float(_whole(run, room_bytes, samples + tracks + _for_planes(run, second_pitch, poured, eddies, max(more, 0.0))))
+    return float(_whole(room_bytes, samples + tracks + _for_planes(run, second_pitch, poured, eddies, max(more, 0.0))))
 
 
-def _whole(run: Run, memory_bytes: float, arrays: float) -> float:
+def _whole(memory_bytes: float, arrays: float) -> float:
     return _ALLOCATOR * (_LIBRARIES + for_parts(memory_bytes) + arrays)
 
 

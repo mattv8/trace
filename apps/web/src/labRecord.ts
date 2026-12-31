@@ -29,7 +29,7 @@ export const chipTimeRequest = (limits: FirmwareCapabilities['limits'], endNs: n
   longestChipTime(limits) === null ? {} : { end_ns: endNs }
 
 /** What Record does, beside its button. */
-export function recordNote(ns: number, { places }: { isOn: boolean; places: number | null }): string {
+export function recordNote(ns: number, { places }: { places: number | null }): string {
   const seconds = ns / NS_PER_SECOND
   return [
     `Runs the firmware from power-on for ${seconds} s${seconds >= MINUTES_FROM_S ? ` (${minutesText(seconds)})` : ''} of the chip's own time, as fast as the emulator can, to replay.`,

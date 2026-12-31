@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { NetworkError, type createApi } from './api'
 import type { FirmwareCapabilities, FirmwareLiveAnswer, FirmwareRun } from './firmwareLive'
 import { LabRunView } from './LabRunView.tsx'
-import { createTestPage, FakeNode } from './reactTestPage'
+import { createTestPage, installTestPage, FakeNode } from './reactTestPage'
 import { useLiveSession } from './useLiveSession'
 
 vi.mock('@xterm/xterm', () => { throw new Error('No terminal here, so the plain text is shown.') })
@@ -29,7 +29,7 @@ const { globals, place, someTasks } = createTestPage()
 let root: Root
 beforeEach(() => {
   Object.defineProperty(FakeNode.prototype, 'options', { configurable: true, get() { return this.childNodes } })
-  for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+  installTestPage({ globals })
   const document = globals.document as { createElement(name: string): FakeNode; createElementNS(namespace: string, name: string): FakeNode }
   const styled = (node: FakeNode) => { Object.assign(node.style, { setProperty: () => {} }); return node }
   vi.spyOn(document, 'createElement').mockImplementation(name => styled(new FakeNode(1, name.toUpperCase())))

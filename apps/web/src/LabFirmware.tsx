@@ -98,7 +98,7 @@ function FirmwareBody({ view, api, projectName, onError, openTrace, openCount, o
     {hiddenCount > 0 && <div id="lab-firmware-unreadable" className="banner" data-tone="warning">
       {view.unreadable.length > 0 && <span>{unreadableSentence(view.unreadable.length)}</span>}
       {view.unrecognized.length > 0 && <span>{unrecognizedSentence(view.unrecognized.length)}</span>}
-      <details><summary>Show files</summary>
+      <details data-firmware-unreadable-files><summary>Show files</summary>
         <ul>
           {view.unreadable.map((item) => <li key={`${item.file}|${item.reason}`}>{item.file}: {item.reason}</li>)}
           {view.unrecognized.map((item, index) => <li key={item.sha256 ?? `no-digest-${index}`}>

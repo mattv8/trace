@@ -5,6 +5,10 @@ from pydantic import Field
 from tracecad.engine import Record
 from tracecad.lab_models import LED_FIELDS, LED_PART, CircuitModel
 
+_LED_DROP_V = 2
+_SERIES_OHM = 330
+_SERIES_KOHM = 0.33
+
 
 class LedSettings(Record):
     voltage: float = Field(default=3.3, ge=0, le=12)
@@ -12,17 +16,17 @@ class LedSettings(Record):
 
 def _led(voltage: float) -> dict:
     x = [voltage * index / 100 for index in range(101)] if voltage else [0.0]
-    current = [max(0, v - 2) * 1000 / 330 for v in x]
+    current = [max(0, v - _LED_DROP_V) * 1000 / _SERIES_OHM for v in x]
     return {
         "status": "partial", "engine": "Fixed-drop LED sweep", "axis": "V", "x": x,
         "traces": [
-            {"name": "LED_A", "unit": "V", "values": [min(v, 2) for v in x]},
+            {"name": "LED_A", "unit": "V", "values": [min(v, _LED_DROP_V) for v in x]},
             {"name": "D1 current", "unit": "mA", "values": current},
-            {"name": "R1 power", "unit": "mW", "values": [i * i * 0.33 for i in current]},
+            {"name": "R1 power", "unit": "mW", "values": [i * i * _SERIES_KOHM for i in current]},
         ],
         "events": [], "checks": [{"name": "Part ratings", "status": "unknown",
                                   "detail": "No exact LED or resistor power rating specified."}],
-        "limitations": ["Assumes an ideal 2 V LED and 330 Ω resistor. No temperature or breakdown model."],
+        "limitations": [f"Assumes an ideal {_LED_DROP_V} V LED and {_SERIES_OHM} Ω resistor. No temperature or breakdown model."],
     }
 
 

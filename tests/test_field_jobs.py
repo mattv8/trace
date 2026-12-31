@@ -272,33 +272,65 @@ def test_a_preview_leaves_the_other_stages_alone(project, run, kicad, tmp_path, 
     if stage == "recording":
         board.write_text("(filled)")
     monkeypatch.setenv(gate, str(tmp_path / "gate"))
+    observed = threading.Event()
+    is_wanted = field_store.is_wanted
+
+    def observe_preview(*args):
+        if jobs.is_pending():
+            observed.set()
+        return is_wanted(*args)
+
+    monkeypatch.setattr(field_store, "is_wanted", observe_preview)
     thread = threading.Thread(target=lane.run_once, daemon=True)
     thread.start()
-    wait_for(lambda: field_store.state(project, NAME, result)["state"] == stage and board.is_file() and lane.child)
-    child = lane.child.pid
-    jobs.submit(NAME, project.revision, "preview")
-    time.sleep(4 * field_jobs.POLL_SECONDS)
-    assert thread.is_alive() and is_running(child)
-    (tmp_path / "gate").touch()
-    thread.join(30)
+    try:
+        wait_for(lambda: field_store.state(project, NAME, result)["state"] == stage and board.is_file() and lane.child)
+        child = lane.child.pid
+        jobs.submit(NAME, project.revision, "preview")
+        assert observed.wait(30)
+        assert thread.is_alive() and is_running(child)
+    finally:
+        (tmp_path / "gate").touch()
+        thread.join(30)
+        if thread.is_alive():
+            lane.stop()
+            thread.join(30)
+    assert not thread.is_alive()
     assert field_store.state(project, NAME, result)["state"] == "ready"
     assert lane.child.pid == child
 
 
-def test_a_preview_does_not_end_the_filling_of_the_command_line(project, run, kicad, tmp_path):
+def test_a_preview_does_not_end_the_filling_of_the_command_line(project, run, kicad, tmp_path, monkeypatch):
     started, gate = tmp_path / "started", tmp_path / "gate"
     kicad.write_text(f"#!/bin/sh\ntouch '{started}'\nwhile [ ! -e '{gate}' ]; do sleep 0.02; done\nexec '{tmp_path}/filling' \"$@\"\n")
     filling = tmp_path / "filling"
     filling.write_text(FILLING_KICAD)
     filling.chmod(0o755)
     result, lane = run(), field_jobs.FieldLane(project)
+    jobs = Jobs(project)
+    observed = threading.Event()
+    is_wanted = field_store.is_wanted
+
+    def observe_preview(*args):
+        if jobs.is_pending():
+            observed.set()
+        return is_wanted(*args)
+
+    monkeypatch.setattr(field_store, "is_wanted", observe_preview)
     thread = threading.Thread(target=lane.run_result, args=(NAME, result), daemon=True)
     thread.start()
-    wait_for(started.exists)
-    Jobs(project).submit(NAME, project.revision, "preview")
-    time.sleep(4 * field_jobs.POLL_SECONDS)
-    gate.touch()
-    thread.join(30)
+    try:
+        wait_for(started.exists)
+        jobs.submit(NAME, project.revision, "preview")
+        assert observed.wait(30)
+        assert thread.is_alive()
+    finally:
+        gate.touch()
+        thread.join(30)
+        if thread.is_alive():
+            lane.stop()
+            thread.join(30)
+    assert not thread.is_alive()
     assert field_store.state(project, NAME, result)["state"] == "ready"
 
 

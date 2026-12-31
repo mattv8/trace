@@ -238,7 +238,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     return <>
       <LabPower mcuRef={ref} namesDevice={namesDevice} power={powerView} problem={powerProblemOf(ref)} isOwnPress={!powered.isRestart} onPower={action => void power(ref, action)} onAllow={seconds => { if (liveSession) void session.raise(firmwareRunId(liveSession.runId), seconds) }} />
       {canWrite && <LabRecord mcuRef={ref} namesDevice={namesDevice} text={longestNs === null ? DEFAULT_CHIP_SECONDS : chipTimes[ref] ?? DEFAULT_CHIP_SECONDS} onText={text => editChipTime(ref, text)} longestNs={longestNs}
-        isBlocked={isBlocked} isBusy={!!note.busy} isOn={liveSession?.ref === ref && liveSession.phase !== 'off'} places={open.places} refusal={problemAt(note, 'record')} onRecord={endNs => record(ref, endNs)} />}
+        isBlocked={isBlocked} isBusy={!!note.busy} places={open.places} refusal={problemAt(note, 'record')} onRecord={endNs => record(ref, endNs)} />}
     </>
   }
 

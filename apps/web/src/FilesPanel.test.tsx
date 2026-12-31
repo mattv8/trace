@@ -1,7 +1,8 @@
-import type { ComponentProps, ReactElement, ReactNode } from 'react'
+import type { ComponentProps, ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { FilesPanel } from './FilesPanel'
+import { findElement } from './reactTestPage'
 import { packageView, retryAdvice, type PackageView } from './package'
 import type { Job, Project } from './types'
 
@@ -24,26 +25,12 @@ const panel = (options: CardOptions = {}) => <FilesPanel project={projectWith([j
 const renderCard = (options: CardOptions = {}) => renderToStaticMarkup(panel(options)).match(/<section id="files-package-card"[\s\S]*?<\/section>/)?.[0] ?? ''
 
 type ElementProps = { id?: string; children?: ReactNode; onClick?: () => void; 'data-package-file'?: string }
-/** Finds an element below the package card by expanding its hook-free components. */
-function findElement(node: ReactNode, matches: (props: ElementProps) => boolean): ReactElement<ElementProps> | undefined {
-  if (Array.isArray(node)) {
-    for (const child of node) {
-      const found = findElement(child, matches)
-      if (found) return found
-    }
-    return undefined
-  }
-  if (!node || typeof node !== 'object' || !('props' in node)) return undefined
-  const element = node as ReactElement<ElementProps>
-  if (typeof element.type === 'function') return findElement((element.type as (props: ElementProps) => ReactNode)(element.props), matches)
-  return matches(element.props) ? element : findElement(element.props.children, matches)
-}
 function click(options: CardOptions, matches: (props: ElementProps) => boolean) {
   let tree: ReactNode
   // FilesPanel holds state, so its own output is captured during a server render.
   const Capture = () => { tree = FilesPanel(panel(options).props); return null }
   renderToStaticMarkup(<Capture />)
-  const button = findElement(tree, matches)
+  const button = findElement<ElementProps>(tree, element => matches(element.props), { expand: true, matchComponents: false })
   expect(button).toBeDefined()
   button?.props.onClick?.()
 }

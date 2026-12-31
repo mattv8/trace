@@ -21,6 +21,7 @@ from starlette.concurrency import run_in_threadpool
 
 from . import fabrication, field_batch, lab, lab_evidence, lab_runs, review
 from .engine import FabricationProfile, FabricationScope
+from .http_body import read_limited_body
 from .identity.context import current
 from .lab_runs import answers
 from .lab_runs.rows import TooManyWaiting
@@ -322,11 +323,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     async def snapshot(request: Request):
         if not token and identity_db is None:
             raise HTTPException(status_code=404, detail="Not found")
-        body = bytearray()
-        async for chunk in request.stream():
-            if len(body) + len(chunk) > MAX_SNAPSHOT_BYTES:
-                raise HTTPException(status_code=413, detail="Request too large")
-            body.extend(chunk)
+        body = await limited_body(request, MAX_SNAPSHOT_BYTES)
         try:
             data = json.loads(body)
         except (ValueError, UnicodeDecodeError):
@@ -654,12 +651,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             raise HTTPException(status_code=400, detail=invalid_text(error)) from None
 
     async def limited_body(request: Request, most: int) -> bytes:
-        body = bytearray()
-        async for chunk in request.stream():
-            if len(body) + len(chunk) > most:
-                raise HTTPException(status_code=413, detail="Request too large")
-            body.extend(chunk)
-        return bytes(body)
+        return bytes(await read_limited_body(request, most))
 
     def readable(name: str) -> None:
         """Strangers and unknown projects get 404, as everywhere."""
@@ -729,11 +721,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     @app.post("/api/projects/{name}/jobs")
     async def submit_job(name: str, request: Request):
-        body = bytearray()
-        async for chunk in request.stream():
-            if len(body) + len(chunk) > MAX_BODY_BYTES:
-                raise HTTPException(status_code=413, detail="Request too large")
-            body.extend(chunk)
+        body = await limited_body(request, MAX_BODY_BYTES)
         try:
             data = json.loads(body)
         except (ValueError, UnicodeDecodeError):

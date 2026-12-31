@@ -4,7 +4,7 @@ import { act } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BoardCandidates, BoardCandidatesLoader } from './BoardCandidates'
 import { createApi } from './api'
-import { createTestPage } from './reactTestPage'
+import { createTestPage, installTestPage } from './reactTestPage'
 
 describe('BoardCandidates', () => {
   it('hides the disclosure when there are no proposals', () => {
@@ -48,7 +48,7 @@ describe('proposal loading', () => {
   afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
   it('ignores an older project response and refreshes pending proposals', async () => {
-    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    installTestPage({ globals })
     vi.stubGlobal('document', { ...globals.document, removeEventListener: () => {} })
     const timers: (() => void)[] = []
     const originalSetTimeout = globalThis.setTimeout
@@ -78,7 +78,7 @@ describe('proposal loading', () => {
   })
 
   it('retains proposals and reports a failed refresh, then retries', async () => {
-    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    installTestPage({ globals })
     vi.stubGlobal('document', { ...globals.document, removeEventListener: () => {} })
     const timers: (() => void)[] = []
     const originalSetTimeout = globalThis.setTimeout
@@ -105,7 +105,7 @@ describe('proposal loading', () => {
   })
 
   it('polls idle and active results and resumes after hiding', async () => {
-    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    installTestPage({ globals })
     const listeners = new Set<() => void>()
     const doc = { ...globals.document, hidden: false,
       addEventListener: (name: string, listener: () => void) => { if (name === 'visibilitychange') listeners.add(listener) },
@@ -139,7 +139,7 @@ describe('proposal loading', () => {
   })
 
   it('ignores hidden and unmounted answers after returning or remounting', async () => {
-    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    installTestPage({ globals })
     const listeners = new Set<() => void>()
     const doc = { ...globals.document, hidden: false,
       addEventListener: (name: string, listener: () => void) => { if (name === 'visibilitychange') listeners.add(listener) },

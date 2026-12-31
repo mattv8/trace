@@ -14,7 +14,7 @@ from .context import Principal
 
 _password_slots = BoundedSemaphore(4)
 _password_hasher = PasswordHasher()
-_idle_seconds = 7 * 24 * 60 * 60
+SESSION_IDLE_SECONDS = 7 * 24 * 60 * 60
 RESET_LIFETIME = 30 * 60
 
 
@@ -116,7 +116,7 @@ def lock_session(conn, principal: Principal) -> None:
     if not active or not conn.execute(
         """SELECT id FROM sessions WHERE user_id=%s AND id=%s AND revoked_at IS NULL
            AND expires_at>%s AND last_seen_at>%s FOR UPDATE""",
-        (principal.user_id, principal.session_id, timestamp, timestamp - _idle_seconds),
+        (principal.user_id, principal.session_id, timestamp, timestamp - SESSION_IDLE_SECONDS),
     ).fetchone():
         raise HTTPException(401, "Sign in required")
 
@@ -143,6 +143,6 @@ def authenticate(dsn: str, request: Request) -> Principal | None:
                WHERE s.user_id=u.id AND s.token_hash=%s AND s.revoked_at IS NULL
                  AND s.expires_at>%s AND s.last_seen_at>%s AND u.status='active'
                RETURNING u.id, u.site_role, s.id AS session_id""",
-            (timestamp, digest(token), timestamp, timestamp - _idle_seconds),
+            (timestamp, digest(token), timestamp, timestamp - SESSION_IDLE_SECONDS),
         ).fetchone()
     return Principal(dsn, row["id"], row["site_role"], "web", row["session_id"]) if row else None

@@ -271,10 +271,13 @@ def test_no_shown_moment_exceeds_the_highest_value(tmp_path):
     spike = np.exp(-(((AXIS - 5.13e-7) / 1.5e-8) ** 2))
     header, values = _drawn(tmp_path, _record(_pads(STEP + spike)), mesh_mm=0.2)
     course = values(header["bases"]["current"]["coefficients"])
-    for entry in header["copper"]:
-        if entry["form"] == "mesh" and entry["density"] and entry["highest"]:
-            sizes = np.linalg.norm(np.einsum("qvc,qt->vct", values(entry["density"]), course), axis=1)
-            assert sizes.max() <= 1.001 * entry["highest"]
+    meshes = [entry for entry in header["copper"] if entry["id"] in {"SIG:F.Cu:tracks", "LOOP:F.Cu:tracks"}]
+    assert {entry["id"] for entry in meshes} == {"SIG:F.Cu:tracks", "LOOP:F.Cu:tracks"}
+    assert all(entry["form"] == "mesh" for entry in meshes)
+    assert all(entry["density"] and entry["highest"] > 0 for entry in meshes)
+    for entry in meshes:
+        sizes = np.linalg.norm(np.einsum("qvc,qt->vct", values(entry["density"]), course), axis=1)
+        assert sizes.max() <= 1.001 * entry["highest"]
 
 
 def test_current_between_touching_pads_only_is_no_reason_to_refuse(tmp_path):

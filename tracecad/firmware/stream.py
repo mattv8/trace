@@ -3,7 +3,7 @@
 import os
 
 from tracecad.esp32.tap import TapCapacity, decode
-from tracecad.firmware.adapter import lab_events
+from tracecad.firmware.adapter import _lab_records
 from tracecad.firmware.execution import OUTPUTS, RunFolder
 from tracecad.firmware.models import Check, Scenario
 
@@ -105,12 +105,15 @@ class Stream:
         return events
 
     def _lab(self, final):
+        return [event for event, _ in self._lab_parsed(final)]
+
+    def _lab_parsed(self, final):
         raw = bytes(self._data["lab.events"])
         if not final:
             raw = raw[:raw.rfind(b"\n") + 1]
-        return lab_events(raw.decode("ascii"), self.scenario.end_ns)
+        return _lab_records(raw.decode("ascii"), self.scenario.end_ns)
 
-    def _validate(self, tap, lab, partial=False):
+    def _validate(self, tap, lab, feedback):
         pulls = sorted(map(int, self.scenario.pulls))
         for index, gpio in enumerate(pulls):
             if (index >= len(lab) or lab[index]["kind"] != "input"
@@ -135,15 +138,10 @@ class Stream:
         ):
             raise ValueError("missing or invalid analog input")
 
-        raw = bytes(self._data["lab.events"])
-        if partial:
-            raw = raw[:raw.rfind(b"\n") + 1]
-        lines = raw.decode("ascii").splitlines()[1:]
-        raw_feedback = [line.split(" ") for line in lines if line.startswith("F ")]
         inconclusive_feedback = False
         for link in self.scenario.feedback:
-            observed = [line for line in raw_feedback
-                        if int(line[2]) == link.output and int(line[3]) == link.input]
+            observed = [event for event, source in feedback
+                        if source == link.output and event["gpio"] == link.input]
             source = [event for event in tap if event["kind"] == "gpio" and event["gpio"] == link.output]
             if not source:
                 raise ValueError("missing feedback source")
@@ -163,17 +161,17 @@ class Stream:
                 expected.append((event["at_ns"] + link.delay_ns, str(value)))
             if len(observed) > len(expected):
                 raise ValueError("missing or unexpected feedback application")
-            if any(int(record[1]) < time or record[4] != value
+            if any(record["at_ns"] < time or str(record["level"]) != value
                    for record, (time, value) in zip(observed, expected)):
                 raise ValueError("invalid feedback application")
             missing = expected[len(observed):]
             if any(time < self.scenario.end_ns - _ICOUNT_ROUNDING_NS for time, _ in missing):
                 raise ValueError("missing or unexpected feedback application")
             inconclusive_feedback |= bool(missing)
-        if len(raw_feedback) != sum(e["kind"] == "feedback" for e in lab):
+        if len(feedback) != sum(e["kind"] == "feedback" for e in lab):
             raise ValueError("invalid feedback records")
-        if any(not any(int(line[2]) == link.output and int(line[3]) == link.input
-                       for link in self.scenario.feedback) for line in raw_feedback):
+        if any(not any(source == link.output and event["gpio"] == link.input
+                       for link in self.scenario.feedback) for event, source in feedback):
             raise ValueError("unexpected feedback link")
         self.inconclusive_feedback = inconclusive_feedback
 
@@ -183,9 +181,12 @@ class Stream:
         sizes = self.sizes()
         if sizes == self._polled_sizes:
             return []
+        previous_sizes = self._polled_sizes
         self._polled_sizes = sizes
         result = []
-        for name, parser in (("tap", self._tap), ("lab", self._lab)):
+        for name, filename, parser in (("tap", "tap.txt", self._tap), ("lab", "lab.events", self._lab)):
+            if previous_sizes is not None and previous_sizes[filename] == sizes[filename]:
+                continue
             try:
                 events = parser(False)
             except TapCapacity:
@@ -227,10 +228,13 @@ class Stream:
                     if source.read(_CHUNK) != self._data[name][offset:offset + _CHUNK]:
                         raise ValueError("trace file changed")
         try:
-            tap, lab = self._tap(not partial, partial=partial), self._lab(not partial)
+            tap = self._tap(not partial, partial=partial)
+            records = self._lab_parsed(not partial)
         except UnicodeError as error:
             raise ValueError("invalid trace encoding") from error
-        self._validate(tap, lab, partial=partial)
+        lab = [event for event, _ in records]
+        feedback = [(event, source) for event, source in records if event["kind"] == "feedback"]
+        self._validate(tap, lab, feedback)
         raw = bytes(self._data["tap.txt"])
         if partial:
             raw = raw[:raw.rfind(b"\n") + 1]

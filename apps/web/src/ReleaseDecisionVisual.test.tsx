@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { ReleaseDecisionVisual, canRenderReleaseDecisionVisual } from './ReleaseDecisionVisual'
-import { createTestPage } from './reactTestPage'
+import { installTestPage } from './reactTestPage'
 import type { ConverterSlopeVisual, FirmwareChecksVisual, ParameterRangeVisual, ReleaseDecisionVisual as Visual, SolverStepVisual } from './types'
 
 const range: ParameterRangeVisual = {
@@ -156,8 +156,7 @@ test('sorts and describes emulated firmware checks', () => {
 describe('visual interactions', () => {
   afterEach(() => vi.unstubAllGlobals())
   test('expands range points and opens Firmware Lab', async () => {
-    const page = createTestPage()
-    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    const page = installTestPage()
     const root = createRoot(page.place as unknown as Element)
     const points = Array.from({ length: 5 }, (_, value) => ({ value, position: 'inside' as const, origins: [{ kind: 'binding' as const }] }))
     root.render(<ReleaseDecisionVisual visual={{ ...range, points }} captionId="caption" />)
@@ -179,8 +178,7 @@ describe('visual interactions', () => {
     await page.someTasks()
   })
   test('expands solver benches', async () => {
-    const page = createTestPage()
-    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    const page = installTestPage()
     const root = createRoot(page.place as unknown as Element)
     const benches = Array.from({ length: 16 }, (_, index) => ({ bench: `bench${index}`, step_s: 0.01, max_step_s: null }))
     root.render(<ReleaseDecisionVisual visual={{ ...solver, benches }} captionId="caption" />)

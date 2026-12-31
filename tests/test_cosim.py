@@ -116,6 +116,14 @@ def test_watchdog_release_accepts_tapped_non_channel_reset_pad_in_order():
         (26, "reset-pad"), (25, "reset-pad")]
 
 
+def test_simultaneous_duplicate_resets_reject_ambiguous_order():
+    value = a6_watchdog_trace(releases=(26, 25), pins=(25, 26, 27, 32))
+    value.resets.append(value.resets[0].model_copy())
+    declared, scenario = fault_declaration(value)
+    with pytest.raises(ValueError, match="ordering is ambiguous"):
+        fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+
+
 def test_watchdog_release_rejects_only_non_channel_reset_pad():
     value = a6_watchdog_trace(releases=(26,), pins=(25, 26, 27, 32))
     declared, scenario = fault_declaration(value)

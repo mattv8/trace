@@ -15,14 +15,13 @@ type Props = {
   /** The power bar says why. */
   isBlocked: boolean
   isBusy: boolean
-  isOn: boolean
   places: number | null
   /** Why the server did not start it, or that this is not known yet. */
   refusal: string
   onRecord(endNs: number): void
 }
 
-export function LabRecord({ mcuRef, text, onText, longestNs: longestChoiceNs, isBlocked, isBusy, isOn, places, refusal, onRecord, namesDevice = true }: Props) {
+export function LabRecord({ mcuRef, text, onText, longestNs: longestChoiceNs, isBlocked, isBusy, places, refusal, onRecord, namesDevice = true }: Props) {
   const longestNs = longestChoiceNs ?? Infinity
   const input = useRef<HTMLInputElement>(null)
   const [problem, setProblem] = useState('')
@@ -60,6 +59,6 @@ export function LabRecord({ mcuRef, text, onText, longestNs: longestChoiceNs, is
         aria-describedby={hasNote ? noteId : undefined} onChange={event => edit(event.target.value)} /> s</span>}
     {namesDevice && <span className="mono lab-power-ref">{mcuRef}</span>}
     {wrong ? <p key="problem" ref={reason} id={noteId} role="alert" className="lab-field-error">{wrong}</p>
-      : !isBlocked && <p key="note" id={noteId} className="muted">{recordNote(notedNs, { isOn, places })}</p>}
+      : !isBlocked && <p key="note" id={noteId} className="muted">{recordNote(notedNs, { places })}</p>}
   </form>
 }

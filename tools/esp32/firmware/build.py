@@ -945,6 +945,12 @@ def write_profile_fixture_project(project: Path, source: Path, profile_path: str
                          acceptance_sha256=profile.sha256, acceptance_file_sha256=file_sha256)
 
 
+def _stage_trusted_pins(trusted: Path, pin_source: Path) -> None:
+    for name in ("platformio-ci.lock", "install_toolchain.py", "esptool-ci.txt"):
+        shutil.copyfile(trusted / name, pin_source / "tools" / name)
+    shutil.copyfile(trusted / "requirements-ci.txt", pin_source / "requirements-ci.txt")
+
+
 def run_custom_fixture(source: Path, out_dir: Path, options: Options, acceptance_profile: str) -> None:
     source, out_dir = absolute(source), absolute(out_dir)
     prepare_empty_dir(out_dir, OUTPUT_DIRECTORY)
@@ -964,9 +970,7 @@ def run_custom_fixture(source: Path, out_dir: Path, options: Options, acceptance
         trusted = TOOL_DIR / "native-rmt"
         pin_source = scratch / "trusted"
         (pin_source / "tools").mkdir(parents=True)
-        for name in ("platformio-ci.lock", "install_toolchain.py", "esptool-ci.txt"):
-            shutil.copyfile(trusted / name, pin_source / "tools" / name)
-        shutil.copyfile(trusted / "requirements-ci.txt", pin_source / "requirements-ci.txt")
+        _stage_trusted_pins(trusted, pin_source)
         arch = docker_arch()
         check_platform_pin((project / "platformio.ini").read_text(encoding="utf-8"),
                            (trusted / "platformio-ci.lock").read_text(encoding="utf-8"), "native-rmt")
@@ -1089,9 +1093,7 @@ def run_profile_build(source: Path, out_dir: Path, profile: dict | None, options
             pin_source = scratch / "trusted"
             (pin_source / "tools").mkdir(parents=True)
             try:
-                for name in ("platformio-ci.lock", "install_toolchain.py", "esptool-ci.txt"):
-                    shutil.copyfile(trusted / name, pin_source / "tools" / name)
-                shutil.copyfile(trusted / "requirements-ci.txt", pin_source / "requirements-ci.txt")
+                _stage_trusted_pins(trusted, pin_source)
             except OSError as error:
                 raise BuildError(f"cannot stage Trace's production build pins: {error}") from None
             validate_project_ini(firmware, data["pio_env"], pin_source / "tools" / "platformio-ci.lock")

@@ -179,6 +179,7 @@ def test_event_that_does_not_come_leaves_the_others_of_its_nanosecond():
 def test_every_run_starts_from_the_whole_history():
     guest = Inverter()
     close(guest, Delay(), LIMITS)
+    assert len(guest.histories) >= 2
     for earlier, later in pairwise(guest.histories):
         assert later[:len(earlier)] == earlier
 

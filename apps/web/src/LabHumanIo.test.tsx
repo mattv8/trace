@@ -5,7 +5,7 @@ import type { HumanIoPart } from './firmwareLive'
 import type { IoReading } from './labHumanIo'
 import { createRoot } from 'react-dom/client'
 import { flushSync } from 'react-dom'
-import { createTestPage, fakePage, FakeNode } from './reactTestPage'
+import { createTestPage, installTestPage, fakePage, FakeNode } from './reactTestPage'
 
 const part: HumanIoPart = { ref: 'SW1', kind: 'button', label: 'Boot', mcu: 'U1', gpio: 0, net: null, active: 0, released: 1, pull: null, via: null, strap: true, traced: true, reason: null }
 const reading: IoReading = { part, state: 'off', word: 'Released', line: 'Pulls GPIO0 low' }
@@ -41,7 +41,7 @@ describe('LabHumanIo', () => {
       Object.assign(node.style, { setProperty: () => {} })
       return node
     }
-    Object.entries(page.globals).forEach(([key, value]) => vi.stubGlobal(key, value))
+    installTestPage(page)
     const send = vi.fn()
     const drag = vi.fn()
     vi.useFakeTimers()

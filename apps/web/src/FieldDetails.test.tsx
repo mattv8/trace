@@ -1,5 +1,5 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { isValidElement, type ReactElement, type ReactNode } from 'react'
+import { type ReactElement, type ReactNode } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 import { createBoardHintStore, hintForConnection, hintForPin, hintForPlace } from './boardHint'
 import type { FieldOptions, ImpedanceVia } from './fieldApi'
@@ -9,6 +9,7 @@ import { FieldDetails } from './FieldDetails.tsx'
 import { crosstalkNote, impedanceQuality, segmentRows, viaRows } from './FieldImpedance.tsx'
 import { FieldPlaces } from './FieldPlaces.tsx'
 import { FieldStatus } from './FieldStatus.tsx'
+import { findElement as findTestElement } from './reactTestPage'
 import { testShown, testSummary, testView, type TestView } from './fieldTestView'
 import { detailNote, meshText, otherNotes, stackAsked, validityValue } from './FieldValidity.tsx'
 import type { InspectorFolds } from './inspectorSections'
@@ -32,17 +33,18 @@ vi.mock('react', async importOriginal => {
   }
 })
 
-function findElement(node: ReactNode, predicate: (element: ReactElement<Record<string, any>>) => boolean): ReactElement<Record<string, any>> | undefined {
-  if (Array.isArray(node)) {
-    for (const child of node) {
-      const found = findElement(child, predicate)
-      if (found) return found
-    }
-    return undefined
-  }
-  if (!isValidElement<Record<string, any>>(node)) return undefined
-  return predicate(node) ? node : findElement(node.props.children, predicate)
+type ElementProps = Record<string, unknown> & {
+  children: ReactNode[]
+  row: typeof testSummary.connections[number]
+  onPointerEnter: (event: unknown) => void
+  onPointerLeave: (event: unknown) => void
+  onFocus: (event: unknown) => void
+  onBlur: (event: unknown) => void
+  onClick: () => void
+  onChange: () => void
+  onCancel: () => void
 }
+const findElement = (node: ReactNode, predicate: (element: ReactElement<ElementProps>) => boolean) => findTestElement<ElementProps>(node, predicate)
 
 function withHooks<T>(run: () => T, choosing = false): T {
   hooks.active = true

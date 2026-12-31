@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { CSSProperties, FormEvent, MutableRefObject, PointerEvent } from 'react'
+import type { CSSProperties, FormEvent, MutableRefObject, PointerEvent, RefObject } from 'react'
 import { ApiError } from './api'
 import type { createApi } from './api'
 import { LabBench } from './LabBench'
@@ -146,6 +146,36 @@ function naturalContentHeight(container: Element | null): number {
   }, 0)
   const gaps = children.length > 1 ? gapY * (children.length - 1) : 0
   return Math.max(0, Math.round(padY + childrenHeight + gaps))
+}
+
+type NewSimulationFormProps = {
+  info: LabInfo
+  formOpen: boolean
+  onToggle: (open: boolean) => void
+  summaryRef: RefObject<HTMLElement | null>
+  settings: LabSettings
+  nets: string[]
+  onChange: (settings: LabSettings) => void
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void
+  signal: ReturnType<typeof useLabGenerator>
+  general: boolean
+  noBenches: boolean
+  notice: string
+  canWrite: boolean
+  staleRevision: boolean
+  canRunSettings: boolean
+  starting: LabRunSessionState['starting']
+  runDescribedBy: string | undefined
+  isOpenPart: boolean
+  limitS: number | null
+  isChangingLimit: boolean
+  onChangingLimit: (isChanging: boolean) => void
+  onSaveLimit: LabRunSession['saveLimit']
+}
+
+/** The new-simulation details and its form. The limit form stays beside the settings, so that Enter in the limit input starts no simulation. */
+function NewSimulationForm({ info, formOpen, onToggle, summaryRef, settings, nets, onChange, onSubmit, signal, general, noBenches, notice, canWrite, staleRevision, canRunSettings, starting, runDescribedBy, isOpenPart, limitS, isChangingLimit, onChangingLimit, onSaveLimit }: NewSimulationFormProps) {
+  return <details id="lab-new-simulation" className="details-panel" open={formOpen} onToggle={event => onToggle(event.currentTarget.open)}><summary ref={summaryRef}>New simulation</summary><form id="lab-settings" noValidate onSubmit={onSubmit}><fieldset><legend>Settings</legend><LabFields info={info} settings={settings} nets={nets} onChange={onChange} />{noBenches && <p className="empty-state" data-inline id="lab-no-benches">This design has no testbenches. Add one to the simulation spec to run the Lab.</p>}{general && <p className="muted" id="lab-settings-notice" aria-live="polite">{notice}</p>}{signal.generator && signal.bench && <LabGenerator generator={signal.generator} bench={signal.bench} refusal={signal.refusal} onChange={signal.change} />}</fieldset><div id="lab-settings-footer" className="lab-settings-footer"><button className="btn lab-run" data-variant="primary" type="submit" disabled={!canWrite || staleRevision || !canRunSettings} aria-disabled={!!starting || undefined} aria-describedby={runDescribedBy}>{starting && !starting.again ? 'Running…' : general ? 'Run bench' : info.fields.some((field) => field.key === 'scenario') ? 'Run scenario' : 'Run analysis'}</button>{!canWrite && <p id="lab-viewer-reason" className="muted">Viewers cannot run simulations.</p>}{staleRevision && <p id="lab-run-reason" className="muted">Lab runs only on the current revision. Switch to latest to run.</p>}{!signal.ready && <p id="lab-generator-reason" className="muted">{signal.blockedReason}</p>}{general && isOpenPart && <LabLimit limitS={limitS} canChange={canWrite} isChanging={isChangingLimit} onChanging={onChangingLimit} onSave={onSaveLimit} />}</div></form></details>
 }
 
 export function LabCircuitPart({ project, api, onError, revision, canWrite, firmware, onShowTrace, onCircuitRun, onOpenRunDetails, storageKey, onCount, generatorTarget, limitRequest, board, session, runs, whenShown, isOpenPart }: LabCircuitPartProps) {
@@ -406,7 +436,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
           data-sim-resizable={info.profile !== 'unsupported' && formOpen === true && simSplit.active ? 'true' : undefined}
           data-sim-resized={info.profile !== 'unsupported' && formOpen === true && simSplit.hasCustomSize ? 'true' : undefined}
           style={info.profile !== 'unsupported' && formOpen === true && simSplit.hasCustomSize ? { '--lab-settings-height': `${simSplit.value}px` } as CSSProperties : undefined}>
-        {info.profile !== 'unsupported' && formOpen !== null && <details id="lab-new-simulation" className="details-panel" open={formOpen} onToggle={event => setFormOpen(event.currentTarget.open)}><summary ref={simSummaryRef}>New simulation</summary><form id="lab-settings" noValidate onSubmit={run}><fieldset><legend>Settings</legend><LabFields info={info} settings={settings} nets={nets} onChange={updateSettings} />{noBenches && <p className="empty-state" data-inline id="lab-no-benches">This design has no testbenches. Add one to the simulation spec to run the Lab.</p>}{general && <p className="muted" id="lab-settings-notice" aria-live="polite">{notice}</p>}{signal.generator && signal.bench && <LabGenerator generator={signal.generator} bench={signal.bench} refusal={signal.refusal} onChange={signal.change} />}</fieldset><div id="lab-settings-footer" className="lab-settings-footer"><button className="btn lab-run" data-variant="primary" type="submit" disabled={!canWrite || staleRevision || !canRunSettings} aria-disabled={!!starting || undefined} aria-describedby={runDescribedBy}>{starting && !starting.again ? 'Running…' : general ? 'Run bench' : info.fields.some((field) => field.key === 'scenario') ? 'Run scenario' : 'Run analysis'}</button>{!canWrite && <p id="lab-viewer-reason" className="muted">Viewers cannot run simulations.</p>}{staleRevision && <p id="lab-run-reason" className="muted">Lab runs only on the current revision. Switch to latest to run.</p>}{!signal.ready && <p id="lab-generator-reason" className="muted">{signal.blockedReason}</p>}{general && isOpenPart && <LabLimit limitS={runs.limitS} canChange={canWrite} isChanging={isChangingLimit} onChanging={setChangingLimit} onSave={session.saveLimit} />}</div></form></details>}
+        {info.profile !== 'unsupported' && formOpen !== null && <NewSimulationForm info={info} formOpen={formOpen} onToggle={setFormOpen} summaryRef={simSummaryRef} settings={settings} nets={nets} onChange={updateSettings} onSubmit={run} signal={signal} general={general} noBenches={noBenches} notice={notice} canWrite={canWrite} staleRevision={staleRevision} canRunSettings={canRunSettings} starting={starting} runDescribedBy={runDescribedBy} isOpenPart={isOpenPart} limitS={runs.limitS} isChangingLimit={isChangingLimit} onChangingLimit={setChangingLimit} onSaveLimit={session.saveLimit} />}
         {info.profile !== 'unsupported' && formOpen === true && simSplit.active && <ResizeHandle id="lab-new-simulation-resize" controls="lab-new-simulation" direction="vertical" ariaLabel="Resize new simulation and result list" value={simSplit.value} defaultValue={simSplit.defaultValue} min={simSplit.min} max={simSplit.max} valueUnit="pixels" onResize={simSplit.onResize} onResizeTo={simSplit.onResizeTo} onResizeEnd={simSplit.onResizeEnd} onResizeCancel={simSplit.onResizeCancel} onResizeReset={simSplit.onResizeReset} />}
         <LabResultList revisionMeta={project} results={shownList} revision={revision} selected={expected ? expected.id : runs.selected} fresh={fresh} loading={!isListLoaded} error={listError} unsupported={noSidebar} showsFields={general}
           onSelect={chooseRun} rowHintProps={resultHints.rowHintProps} onRetry={session.retryList} hasRuns={entries.length > 0}>
@@ -436,7 +466,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
               {hasNarrowEvents && scopeEventsSplit.active && <ResizeHandle id="lab-events-stack-resize" controls="lab-events" direction="vertical" ariaLabel="Resize events and checks" value={scopeEventsSplit.value} defaultValue={scopeEventsSplit.defaultValue} min={scopeEventsSplit.min} max={scopeEventsSplit.max} valueUnit="pixels" onResize={scopeEventsSplit.onResize} onResizeTo={scopeEventsSplit.onResizeTo} onResizeEnd={scopeEventsSplit.onResizeEnd} onResizeCancel={scopeEventsSplit.onResizeCancel} onResizeReset={scopeEventsSplit.onResizeReset} flexGutter />}
               <LabChecks report={report} general={!!general} />
               <LabStressAdvisories report={report} />
-            </> : <div className="panel"><div className="empty-state" data-inline>{info.profile === 'unsupported' ? 'No circuit model for this revision.' : awaited ? awaitedText(awaited) : `Set inputs and run. Results apply to ${formatRevision(project, revision)}.`}</div></div>}
+            </> : <div id="lab-result-empty" className="panel"><div className="empty-state" data-inline>{info.profile === 'unsupported' ? 'No circuit model for this revision.' : awaited ? awaitedText(awaited) : `Set inputs and run. Results apply to ${formatRevision(project, revision)}.`}</div></div>}
             <LabCircuitModel info={info} coverage={report?.coverage ?? info.coverage} benchElements={report?.bench_elements ?? info.benches?.find(bench => bench.id === (report?.settings.bench ?? settings.bench))?.elements} />
           </div>
         </div>

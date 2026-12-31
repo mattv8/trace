@@ -8,6 +8,7 @@ from collections.abc import Hashable, Iterable, Iterator
 from dataclasses import dataclass
 from itertools import chain, combinations, pairwise
 
+import shapely
 from shapely.geometry import Point as Location
 from shapely.geometry.base import BaseGeometry
 
@@ -161,11 +162,41 @@ def join(tracks: list[Track], nodes: dict, holes: list[Via], stack: Stackup) -> 
     return edges
 
 
+class _TrackIndex:
+    def __init__(self, tracks: list[Track]):
+        layers: dict[str, list[int]] = {}
+        for index, track in enumerate(tracks):
+            layers.setdefault(track.layer, []).append(index)
+        self.layers = {
+            layer: (indices, shapely.STRtree([tracks[i].line for i in indices]),
+                    max(tracks[i].width for i in indices))
+            for layer, indices in layers.items()
+        }
+
+    def nearby(self, track: Track, reach: float) -> list[int]:
+        indices, tree, _ = self.layers[track.layer]
+        x1, y1, x2, y2 = track.line.bounds
+        reach = max(0.0, reach) + 1e-9
+        bounds = shapely.box(math.nextafter(x1 - reach, -math.inf), math.nextafter(y1 - reach, -math.inf),
+                             math.nextafter(x2 + reach, math.inf), math.nextafter(y2 + reach, math.inf))
+        return sorted(indices[int(hit)] for hit in tree.query(bounds))
+
+
+def _track_index(tracks: Iterable[Track], touching: float) -> _TrackIndex | None:
+    if not isinstance(tracks, list) or not math.isfinite(touching):
+        return None
+    if any(track.start == track.end or not all(math.isfinite(value) for value in (*track.start, *track.end, track.width))
+           for track in tracks):
+        return None
+    return _TrackIndex(tracks)
+
+
 def split_at_junctions(tracks: Iterable[Track], lands: list[Land],
                        touching: float = 0.0) -> tuple[list[Track], list[tuple[Track, Land]]]:
     """Cut tracks where they pass a pad or meet another track's end. Also list pads that a track only grazes, up to a gap of
     `touching` mm."""
     result, grazed = [], []
+    index = _track_index(tracks, touching)
     for track in tracks:
         a, b, layer, width = track.start, track.end, track.layer, track.width
         junctions = {a, b}
@@ -180,7 +211,8 @@ def split_at_junctions(tracks: Iterable[Track], lands: list[Land],
                 junctions.add((position.x, position.y))
             elif not _reached_by_branch(track, land, tracks):
                 grazed.append((track, land))
-        for other in tracks:
+        candidates = (tracks[i] for i in index.nearby(track, 1e-9)) if index else tracks
+        for other in candidates:
             if other.layer == layer:
                 junctions.update(point for point in (other.start, other.end)
                                  if point not in (a, b) and _distance(point, a, b) <= 1e-9)
@@ -201,7 +233,14 @@ def _reached_by_branch(track: Track, land: Land, tracks: Iterable[Track]) -> boo
 def unclear_tracks(tracks: list[Track], nodes: dict, touching: float = 0.0) -> Iterator[tuple[str, Track, Track]]:
     """Pairs of tracks whose copper touches away from a common end, with the reason to refuse them."""
     links = {(track.layer, frozenset((track.start, track.end))) for track in tracks}
-    for one, two in combinations(tracks, 2):
+    tracks = list(tracks)
+    index = _track_index(tracks, touching)
+    pairs = (
+        ((one, tracks[j]) for i, one in enumerate(tracks)
+         for j in index.nearby(one, (one.width + index.layers[one.layer][2]) / 2 + touching) if j > i)
+        if index else combinations(tracks, 2)
+    )
+    for one, two in pairs:
         if one.layer != two.layer:
             continue
         a, b, c, d = one.start, one.end, two.start, two.end

@@ -1,11 +1,10 @@
-// @ts-expect-error node types are not installed; vitest runs this in Node.
-import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import type { LabRun, LabRunReached, LabRunWaitsFor } from './lab'
 import { chipRun, openRun } from './labOpenRunsTestRuns'
 import { aboutText, clockText, endedRunLines, limitName, minutesText, nextLimit, openRunLines, originText, parseMinutes, placeText, reachedText } from './openRunTexts'
 
-const table = JSON.parse(readFileSync(new URL('../../../tests/lab_run_texts.json', import.meta.url), 'utf8') as string) as {
+const textFiles = import.meta.glob<string>('../../../tests/lab_run_texts.json', { query: '?raw', import: 'default', eager: true })
+const table = JSON.parse(textFiles['../../../tests/lab_run_texts.json']) as {
   about: [number, string][]; minutes: [number, string][]; limit: [number, string][]; clock: [number, string][]
   chip_time: [number, number, string][]; firmware_waiting: [{ waits_for: LabRunWaitsFor; ahead?: number; mine?: boolean; started?: string }, string][]
   next_limit: [number | null, number, number][]; reached: [LabRunReached, number | null, string][]

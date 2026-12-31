@@ -43,6 +43,7 @@ from tracecad.firmware.uploads import (
     receive_raw_upload,
     staging_root,
 )
+from tracecad.http_body import read_limited_body
 from tracecad.identity.context import current
 from tracecad.identity.policy import authorize
 from tracecad.links import SOURCE_URL_LIMIT
@@ -168,12 +169,7 @@ def _reviewer(name: str, hosted_identity: bool):
 
 
 async def _read_body(request: Request, maximum: int) -> bytearray:
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > maximum:
-            raise HTTPException(413, "Request too large")
-        body.extend(chunk)
-    return body
+    return await read_limited_body(request, maximum)
 
 
 def _parse_payload(body: bytearray, model: type[Payload]) -> dict:

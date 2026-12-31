@@ -58,10 +58,42 @@ def imported_modules(path, node):
     return names if module == GARAGE else {module, *names}
 
 
+def registry_garage_references(path, tree):
+    registry = "tracecad.circuits.registry"
+    aliases = set()
+    references = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and registry in imported_modules(path, node):
+            for alias in node.names:
+                if alias.name == "GARAGE":
+                    references.append(node.lineno)
+                if alias.name == "registry":
+                    aliases.add(alias.asname or alias.name)
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == registry:
+                    aliases.add(alias.asname or registry)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "GARAGE" and ast.unparse(node.value) in aliases:
+            references.append(node.lineno)
+    return references
+
+
+def test_registry_garage_import_guard_catches_aliases():
+    for source in ("from tracecad.circuits.registry import GARAGE as model",
+                   "from tracecad.circuits import registry as r\nr.GARAGE",
+                   "import tracecad.circuits.registry as r\nr.GARAGE"):
+        assert registry_garage_references("generic.py", ast.parse(source))
+    assert not registry_garage_references("generic.py", ast.parse("from tracecad.circuits import registry"))
+
+
 def test_imports_stay_behind_the_registry():
     errors = []
     seen = {}
     for path, tree, _ in sources():
+        if path != "circuits/registry.py":
+            errors.extend(f"{path}:{line} accesses GARAGE from the registry."
+                          for line in registry_garage_references(path, tree))
         garage_imports = sorted(
             (node.lineno, module)
             for node in ast.walk(tree)

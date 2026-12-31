@@ -150,6 +150,19 @@ class Runs:
 
     # Starting
 
+    def accept_reserved(self, name: str, run_id: str, load: Callable[[], Run | None]) -> None:
+        """Load and enter a worker reservation while marking its start in progress."""
+        key = name, run_id
+        with self._lock:
+            self._starting.add(key)
+        try:
+            run = load()
+            if run is not None:
+                self._enter(run)
+        finally:
+            with self._lock:
+                self._starting.discard(key)
+
     def start(self, order: Order) -> Run | None:
         """Accept a run for the member who asks. None if it is known already: an id starts one run only."""
         member = current()

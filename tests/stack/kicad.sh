@@ -17,6 +17,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
     set -eu
     uv run --frozen pytest -q -p no:cacheprovider "$@" -m kicad -rs --junitxml=/tmp/kicad.xml
     test -s /tmp/kicad.xml
+    python3 -c "import sys, xml.etree.ElementTree as ET; suites = ET.parse(sys.argv[1]).getroot().iter(\"testsuite\"); sys.exit(not any(int(s.get(\"tests\", 0)) >= 1 for s in suites))" /tmp/kicad.xml
     if grep -q "<skipped" /tmp/kicad.xml; then
       echo "A KiCad test was skipped." >&2
       exit 1

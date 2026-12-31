@@ -12,7 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from tracecad.esp32.flash import _write_image
+from tracecad.esp32.flash import write_image
 
 FLASH_SIZE = 4 * 1024 * 1024
 FLASH_PROFILES = {"esp32-default-4m": FLASH_SIZE, "esp32-issi-16m": 16 * 1024 * 1024}
@@ -55,7 +55,7 @@ def make_flash(
         if not content or len(content) > end - start:
             raise ValueError(f"Invalid image size: {path.name}")
         regions.append((start, end, content))
-    _write_image(destination, regions, FLASH_PROFILES[flash_profile])
+    write_image(destination, regions, FLASH_PROFILES[flash_profile])
 
 
 def _bootloader_entry_line(flash: Path) -> bytes | None:

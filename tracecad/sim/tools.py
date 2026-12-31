@@ -341,7 +341,6 @@ def submission(store, name: str, revision: str | None, settings, *, hosted: bool
 
 
 LOADING_KEEP = 32
-LOADING_KEYS = ("device_loading", "device_loading_omitted")
 
 
 def _bounded_loading(record: dict) -> dict:

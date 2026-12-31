@@ -30,7 +30,7 @@ def _value(raw: object, kind: str) -> float:
             raise ValueError("ambiguous M suffix; use Meg or m")
         raw = float(number) * _MULTIPLIERS[(suffix or "").lower()]
     limits = (1e-15, 1e3) if kind == "C" else (1e-3, 1e12)
-    return simulation._number(raw, "component value", *limits)
+    return simulation.number(raw, "component value", *limits)
 
 
 def _network(design: dict, settings: dict) -> tuple[list, list, dict]:
@@ -41,16 +41,16 @@ def _network(design: dict, settings: dict) -> tuple[list, list, dict]:
         components = [part for part in components if not isinstance(part, dict) or part.get("assembly") != "board-only"]
     if not isinstance(components, list) or not 1 <= len(components) <= 64:
         raise ValueError("expected 1 to 64 components")
-    supply = simulation._net(settings.get("supply"))
-    output = simulation._net(settings.get("output"))
+    supply = simulation.net(settings.get("supply"))
+    output = simulation.net(settings.get("output"))
     if supply == "GND":
         raise ValueError("supply cannot be ground")
     mode = settings.get("mode")
     if mode not in ("op", "dc", "tran"):
         raise ValueError("unsupported mode")
-    simulation._number(settings.get("voltage"), "voltage", 0.001, 1000)
+    simulation.number(settings.get("voltage"), "voltage", 0.001, 1000)
     if mode == "tran":
-        simulation._number(settings.get("duration_s"), "duration_s", 1e-9, 1000)
+        simulation.number(settings.get("duration_s"), "duration_s", 1e-9, 1000)
     refs = set()
     nodes = set()
     resistive = {}
@@ -67,7 +67,7 @@ def _network(design: dict, settings: dict) -> tuple[list, list, dict]:
         if not isinstance(pins, dict) or set(pins) != {"1", "2"}:
             raise ValueError(f"{ref}: component must have exactly pins 1 and 2")
         try:
-            a, b = (simulation._net(pins[pin]) for pin in ("1", "2"))
+            a, b = (simulation.net(pins[pin]) for pin in ("1", "2"))
         except ValueError as error:
             raise ValueError(f"{ref}: {error}") from error
         if a == b:

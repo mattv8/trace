@@ -1,10 +1,13 @@
 """Hosted firmware availability: refusal, capabilities, real worker locks and queue expiry."""
 
 import base64
+import os
+import select
 import sqlite3
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import anyio
@@ -39,7 +42,19 @@ def _worker(root: Path, shown_as: str = "hosted-2") -> subprocess.Popen:
     """)
     process = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, text=True)
-    assert process.stdout.readline().strip() == "ready"
+    try:
+        deadline = time.monotonic() + 10
+        ready = b""
+        while not ready.endswith(b"\n"):
+            remaining = deadline - time.monotonic()
+            assert remaining > 0 and select.select([process.stdout], [], [], remaining)[0], "worker did not become ready"
+            chunk = os.read(process.stdout.fileno(), 64)
+            assert chunk, "worker exited before becoming ready"
+            ready += chunk
+        assert ready.strip() == b"ready"
+    except BaseException:
+        _stop(process, kill=True)
+        raise
     return process
 
 
@@ -98,12 +113,17 @@ def test_a_worker_of_an_older_version_gets_no_runs(tmp_path):
 
 
 def test_two_workers_keep_availability_until_both_end(tmp_path):
-    first, second = _worker(tmp_path), _worker(tmp_path)
+    first = _worker(tmp_path)
     try:
-        _stop(first, kill=True)
-        assert presence.available(tmp_path, "hosted") is True
+        second = _worker(tmp_path)
+        try:
+            _stop(first, kill=True)
+            assert presence.available(tmp_path, "hosted") is True
+        finally:
+            _stop(second, kill=True)
     finally:
-        _stop(second, kill=True)
+        if first.poll() is None:
+            _stop(first, kill=True)
     assert presence.available(tmp_path, "hosted") is False
 
 

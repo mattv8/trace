@@ -8,7 +8,6 @@ import hashlib
 import json
 import math
 import os
-import re
 from array import array
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
@@ -67,8 +66,8 @@ _IGNORED = [{"gpio": 0, "reason": "BOOT has its own pull-up, and nothing in the 
             *({"gpio": gpio, "reason": "The UART only reaches the USB bridge, which the deck does not have"} for gpio in (1, 3))]
 _MOST_SAMPLES = 10_000
 SCHEMA = "trace.garage-coupling/2"
-_TRANSIENT = re.compile(r"(?m)^(tran \S+ \S+ 0 )(\S+)( uic)$")
-_RELTOL = re.compile(r"(options reltol=)(\S+)()")
+_TRANSIENT = model.TRANSIENT_PATTERN
+_RELTOL = model.RELTOL_PATTERN
 _VNTOL = 1e-6  # Of the deck.
 _LONGEST_SOLVE_S = 120.0
 _CACHE_BYTES = 16 * 1024 * 1024

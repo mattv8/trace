@@ -2,7 +2,6 @@
 
 import re
 from dataclasses import dataclass
-from functools import lru_cache
 
 from tracecad.parts.kicad import FIXED_FUNCTION_LIBRARIES, Library
 from tracecad.parts.models import processor_hint
@@ -30,7 +29,6 @@ def _supports(mpn: str, name: str) -> bool:
             and not any(mpn[match.start()].isdigit() for match in re.finditer(r"(?<=[0-9])x", name)))
 
 
-@lru_cache(maxsize=4096)
 def _fixed_function(library: Library, mpn: str) -> FixedFunction | None:
     matches = library.matches(mpn)
     if not matches or any(_unsafe(match) for match in matches):
@@ -51,10 +49,9 @@ def fixed_function(library: Library, mpn: str) -> FixedFunction | None:
     """Return catalog evidence for a clear part, or None when not established."""
     if any(char.isspace() for char in mpn):
         return None
-    return _fixed_function(library, mpn)
+    return library._cached_fixed_function(_fixed_function, mpn)
 
 
-@lru_cache(maxsize=4096)
 def _names_other_part(library: Library, value: str) -> bool:
     return any(_unsafe(match) for match in (*library.matches(value), *library.prefixes(value)))
 
@@ -70,6 +67,6 @@ def names_other_part(library: Library, value: str, part: FixedFunction) -> bool:
             continue
         if any(char.isdigit() for char in word) and not _QUANTITY.fullmatch(word):
             return True
-        if len(word) >= 3 and _names_other_part(library, word):
+        if len(word) >= 3 and library._cached_fixed_function(_names_other_part, word):
             return True
     return False

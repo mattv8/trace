@@ -147,6 +147,7 @@ function buttons(root: Element, label: string): Element[] {
 // The only success-tone badge in the section is a measured design item (design section 2.2).
 function assertOneSuccessTone(root: Element) {
   const passing = all(root, (item) => item.attrs['data-status'] === 'pass')
+  expect(passing.length).toBeLessThanOrEqual(1)
   for (const item of passing) {
     expect(hasAncestor(item, (node) => node.attrs['data-design-item'] !== undefined)).toBe(true)
     expect(textOf(item)).toBe('Measured')
@@ -399,7 +400,9 @@ describe('records', () => {
     expect(details.attrs.open).toBeUndefined()
     expect(buttons(details, 'Show pin trace')).toHaveLength(1)
     const row = all(root, (item) => item.attrs['data-scenario-id'] !== undefined)[0]
-    for (const span of row.children.filter((child) => child.tag === 'span')) {
+    const spans = row.children.filter((child) => child.tag === 'span')
+    expect(spans.length).toBeGreaterThan(0)
+    for (const span of spans) {
       expect(all(span, (item) => item.tag === 'p' || item.tag === 'button')).toHaveLength(0)
     }
   })

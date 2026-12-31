@@ -1,5 +1,4 @@
-// @ts-expect-error Node types are not installed in the web package.
-import { readFileSync } from 'node:fs'
+import { tokensCss } from './fieldTestColours'
 import { describe, expect, it } from 'vitest'
 import { fromBase64, plainText, serialNote, splitUnfinishedEscape, terminalTheme, TERMINAL_TOKENS } from './labSerial'
 
@@ -40,7 +39,7 @@ describe('serial text', () => {
 })
 
 it('terminal colours contrast with both canvas colours', () => {
-  const css = readFileSync(new URL('./styles/tokens.css', import.meta.url), 'utf8') as string
+  const css = tokensCss
   const colors = [...css.matchAll(/--term-([\w-]+): light-dark\((#[0-9a-f]{6}), (#[0-9a-f]{6})\)/g)]
   expect(colors).toHaveLength(10)
   const luminance = (hex: string) => {

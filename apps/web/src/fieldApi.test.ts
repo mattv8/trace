@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from './api'
 import { decodeTrace } from './fieldApi'
 
@@ -8,6 +8,11 @@ function traceBytes(axis: number[], values: number[]) {
   new Float32Array(buffer, axis.length * 8).set(values)
   return buffer
 }
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
 
 describe('a full trace', () => {
   it('has its axis and values, and both parts for ac', () => {

@@ -376,11 +376,11 @@ def test_toolchain_line_is_replaced_only_on_arm64():
 def test_wheel_digest_checks():
     firmware = {("bitarray", "3.13.0"): "a" * 64, ("cffi", "2.1.1"): "b" * 64}
     tool = {"cffi-2.1.1-cp312-cp312-manylinux_aarch64.whl": "c" * 64}
-    assert pins.check_wheel("bitarray-3.13.0-py3-none-any.whl", "a" * 64, firmware, "amd64", tool) is None
-    assert pins.check_wheel("cffi-2.1.1-cp312-cp312-manylinux_aarch64.whl", "c" * 64, firmware, "arm64", tool) is None
-    assert pins.check_wheel("cffi-2.1.1-cp312-cp312-manylinux_aarch64.whl", "c" * 64, firmware, "amd64", tool)
-    assert pins.check_wheel("bitarray-3.13.0-py3-none-any.whl", "f" * 64, firmware, "arm64", tool)
-    assert pins.check_wheel("unknown-1.0.0-py3-none-any.whl", "a" * 64, firmware, "arm64", tool)
+    assert pins.wheel_source("bitarray-3.13.0-py3-none-any.whl", "a" * 64, firmware, "amd64", tool) == "firmware"
+    assert pins.wheel_source("cffi-2.1.1-cp312-cp312-manylinux_aarch64.whl", "c" * 64, firmware, "arm64", tool) == "tool"
+    assert pins.wheel_source("cffi-2.1.1-cp312-cp312-manylinux_aarch64.whl", "c" * 64, firmware, "amd64", tool) is None
+    assert pins.wheel_source("bitarray-3.13.0-py3-none-any.whl", "f" * 64, firmware, "arm64", tool) is None
+    assert pins.wheel_source("unknown-1.0.0-py3-none-any.whl", "a" * 64, firmware, "arm64", tool) is None
 
 
 def test_test_key_header_substitution_changes_only_the_key_block():

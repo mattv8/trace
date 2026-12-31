@@ -47,8 +47,8 @@ export function AddChannel({ setup, offersFor, pads, onSetup, hintStore, hintOf 
     </> : <>
       {pads && <PadState pads={pads} />}
       <label className="field-label">Find a signal<input ref={searchField} className="field-control" type="search" value={search} onChange={event => setSearch(event.target.value)} /></label>
-      {offers.length ? <ul className="lab-scope-list">{offers.map(offer => <li key={offer.trace}>
-        <button type="button" className="list-row" {...boardHintProps(hintStore, () => hintOf?.(offer.trace) ?? null, { focusable: true, trackRef })} onClick={() => choose(offer)}><span>{offer.label}</span><span className="muted">{offer.unit}</span></button>
+      {offers.length ? <ul id="lab-scope-signal-list" className="lab-scope-list">{offers.map(offer => <li key={offer.trace}>
+        <button type="button" className="list-row" data-scope-signal={offer.trace} {...boardHintProps(hintStore, () => hintOf?.(offer.trace) ?? null, { focusable: true, trackRef })} onClick={() => choose(offer)}><span>{offer.label}</span><span className="muted">{offer.unit}</span></button>
       </li>)}</ul> : <p className="muted">{search ? 'No signal with this name.' : 'Every signal of this run has a channel.'}</p>}
       {pads?.shown?.data && <PointForm data={pads.shown.data} trace={pads.trace} onAdd={trace => { if (!isUsed(trace)) choose(channelFor(1, trace, [], [])) }} />}
     </>}
@@ -79,7 +79,7 @@ function PointForm({ data, trace, onAdd }: { data: FieldData; trace: FieldView['
     const id = `${kind.kind}:${[place.x, place.y, shownHeight].join(',')}`
     trace(id).then(() => onAdd(id), () => setProblem('The fields have no value at this place.'))
   }
-  return <form className="lab-scope-point" onSubmit={add} onChange={() => setProblem('')}>
+  return <form id="lab-scope-point-form" className="lab-scope-point" onSubmit={add} onChange={() => setProblem('')}>
     <strong>Field at a place on the board</strong>
     <label className="field-label">Field<select className="field-control" value={kind.kind} onChange={event => setChosen(event.target.value)}>
       {kinds.map(item => <option key={item.kind} value={item.kind}>{item.name}</option>)}</select></label>

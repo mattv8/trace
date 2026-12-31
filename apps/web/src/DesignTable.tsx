@@ -182,7 +182,7 @@ export function DesignTable({ kind, projectName, components, onSelect, onNet }: 
         <span className="design-table-count muted">{rows.length} {rows.length === 1 ? 'row' : 'rows'}</span>
       </div>
       <div ref={scrollRef} className="design-table-scroll" data-design-table-scroll tabIndex={0} aria-label={`${kind} table scroll area`}>
-        <table className="data-table">
+        <table className="data-table" data-design-table-grid={kind.toLowerCase()}>
           <thead><tr>{columns[kind].map((column, index) => (
             <th key={column} scope="col" aria-sort={state.sort?.column === index ? (state.sort.direction === 'asc' ? 'ascending' : 'descending') : 'none'}>
               <details className="design-table-sort" open={openColumn === index}>
@@ -199,7 +199,7 @@ export function DesignTable({ kind, projectName, components, onSelect, onNet }: 
             </th>
           ))}</tr></thead>
           <tbody>
-            {rows.map(row => <tr key={row.key}>
+            {rows.map(row => <tr data-design-row={row.key} key={row.key}>
               {row.cells.map((cell, index) => {
                 const refsCell = (kind === 'Components' && index === 0) || (kind === 'Nets' && index === 2) || (kind === 'BOM' && index === 4)
                 return <td key={index}>

@@ -118,11 +118,16 @@ def normalize_messages(messages: bytes, *, literal: bool) -> bytes:
     return b"".join(kept).rstrip(b"\r\n") + b"\n"
 
 
-def run_local(executable: str, case: CircuitCase) -> SolveOutput:
+def _solver_arguments(case: CircuitCase) -> tuple[str, list[str]]:
     output_name = "out.txt" if case.output_mode == "wrdata" else "result.raw"
     flags = ["-b", "circuit.cir"] if case.output_mode == "wrdata" else ["-b", "-r", "result.raw", "circuit.cir"]
     if not case.use_spinit:
         flags.insert(0, "-n")
+    return output_name, flags
+
+
+def run_local(executable: str, case: CircuitCase) -> SolveOutput:
+    output_name, flags = _solver_arguments(case)
     with tempfile.TemporaryDirectory(prefix="trace-ngspice-cmp-") as directory:
         work = Path(directory)
         (work / "circuit.cir").write_text(case.deck, encoding="ascii")
@@ -142,14 +147,12 @@ def run_local(executable: str, case: CircuitCase) -> SolveOutput:
 
 
 def run_docker(image: str, case: CircuitCase) -> SolveOutput:
-    spinit_flag = "" if case.use_spinit else "-n "
-    output_name = "out.txt" if case.output_mode == "wrdata" else "result.raw"
-    raw_flag = "" if case.output_mode == "wrdata" else "-r result.raw "
+    output_name, flags = _solver_arguments(case)
     script = (
         'set -eu; [ "$(command -v ngspice || true)" = "' + SOLVER_IN_IMAGE + '" ]; '
         'work="$(mktemp -d)"; trap \'rm -rf "$work"\' EXIT; cd "$work"; '
         "cat > circuit.cir; : > " + output_name + "; status=0; "
-        f'env -i PATH="$PATH" HOME="$work" LC_ALL=C ngspice {spinit_flag}-b {raw_flag}circuit.cir > messages 2>&1 || status=$?; '
+        f'env -i PATH="$PATH" HOME="$work" LC_ALL=C ngspice {" ".join(flags)} > messages 2>&1 || status=$?; '
         'printf "%s\\n" "$status" > exit_code; '
         f"tar -cf - exit_code messages {output_name}"
     )

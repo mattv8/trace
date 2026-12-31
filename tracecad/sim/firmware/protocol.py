@@ -17,12 +17,6 @@ class Inputs(TypedDict):
     reset: bool
 
 
-class DriveEvent(TypedDict):
-    pin: str
-    time_s: float
-    level: LogicLevel
-
-
 class Capabilities(TypedDict):
     firmware: list[str]
     electrical: list[str]

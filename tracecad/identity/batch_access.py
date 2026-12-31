@@ -1,6 +1,6 @@
 """Recheck the captured identity before admitting each batch case."""
 
-from .auth import _idle_seconds
+from .auth import SESSION_IDLE_SECONDS
 from .context import require
 from .db import connect, now
 from .policy import project_access
@@ -26,7 +26,7 @@ def check(store, name: str) -> None:
             credential = conn.execute(
                 """SELECT id FROM sessions WHERE id=%s AND user_id=%s AND revoked_at IS NULL
                    AND expires_at>%s AND last_seen_at>%s""",
-                (principal.session_id, principal.user_id, timestamp, timestamp - _idle_seconds),
+                (principal.session_id, principal.user_id, timestamp, timestamp - SESSION_IDLE_SECONDS),
             ).fetchone()
         else:
             credential = None

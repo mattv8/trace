@@ -672,15 +672,21 @@ def test_a_calculation_with_a_number_of_its_own_does_not_follow_the_project(proj
 
 def test_a_higher_number_of_its_own_reaches_a_calculation_that_runs(project, run, lane, limit, monkeypatch, tmp_path):
     monkeypatch.setenv("FIELD_GATE", str(tmp_path / "gate"))
+    monkeypatch.setenv("FIELD_BUDGET_OBSERVED", str(tmp_path / "observed"))
     result = run()
     thread = begin(lane)
-    wait_for(lambda: state_of(project, result)["state"] == "calculating")
-    token = field_store._row(project, NAME, result)["token"]
-    assert field_store.start(project, NAME, result, {"max_seconds": 1800})["limit_s"] == 1800
-    wait_for(lambda: field_store._row(project, NAME, result)["limit_s"] == 1800)
-    time.sleep(1.5 * field_jobs.ASK_SECONDS)  # Until the calculation itself has asked.
-    (tmp_path / "gate").touch()
-    thread.join(30)
+    try:
+        wait_for(lambda: state_of(project, result)["state"] == "calculating")
+        token = field_store._row(project, NAME, result)["token"]
+        assert field_store.start(project, NAME, result, {"max_seconds": 1800})["limit_s"] == 1800
+        wait_for((tmp_path / "observed").exists)
+    finally:
+        (tmp_path / "gate").touch()
+        thread.join(30)
+        if thread.is_alive():
+            lane.stop()
+            thread.join(30)
+    assert not thread.is_alive()
     assert field_store._row(project, NAME, result)["token"] == token
     assert state_of(project, result)["limit_s"] == 1800
 

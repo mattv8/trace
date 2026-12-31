@@ -16,14 +16,13 @@ describe('a typed chip time', () => {
 })
 
 describe('the note of Record', () => {
-  const note = (seconds: number, more: Partial<Parameters<typeof recordNote>[1]> = {}) => recordNote(seconds * 1e9, { isOn: false, places: 7, ...more })
+  const note = (seconds: number, more: Partial<Parameters<typeof recordNote>[1]> = {}) => recordNote(seconds * 1e9, { places: 7, ...more })
   it('names the chip time, from 120 s on in minutes too', () => {
     expect(note(10)).toBe("Runs the firmware from power-on for 10 s of the chip's own time, as fast as the emulator can, to replay. Not evidence.")
     expect(note(119)).toContain('for 119 s of')
     expect(note(1200)).toContain('for 1200 s (20 minutes) of')
   })
   it('says what else goes on', () => {
-    expect(note(10, { isOn: true })).toContain('to replay. Not evidence.')
     const alone = 'Everything else waits for it, because this server has one emulator.'
     expect(note(10.1, { places: 1 })).toContain(alone)
     for (const text of [note(10, { places: 1 }), note(1200), note(1200, { places: null })]) expect(text).not.toContain(alone)

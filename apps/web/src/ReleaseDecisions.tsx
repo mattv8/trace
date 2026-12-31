@@ -231,7 +231,7 @@ export function ReleaseDecisions({ state, project, readOnly, onChanged, primary 
           {hasVisual && <ReleaseDecisionVisual visual={rawVisual} captionId={captionId} onOpenFirmwareLab={onOpenFirmwareLab} />}
           </article>})}
       </div>
-      {formItem && !state.data.items.some(item => item.id === formItem && !item.decision) && <div className="release-decision-draft"><p>This finding changed or is no longer available. Your unsaved reason:</p><textarea className="field-control" data-multiline aria-label="Unsaved reason" value={reason} onChange={event => setReason(event.target.value)} /><button className="btn" data-variant="ghost" onClick={cancel}>Discard draft</button></div>}
+      {formItem && !state.data.items.some(item => item.id === formItem && !item.decision) && <div className="release-decision-draft" data-decision-fallback-form><p>This finding changed or is no longer available. Your unsaved reason:</p><textarea className="field-control" data-multiline aria-label="Unsaved reason" value={reason} onChange={event => setReason(event.target.value)} /><button className="btn" data-variant="ghost" onClick={cancel}>Discard draft</button></div>}
       {state.data.history.length > 0 && <details id="release-decision-history">
         <summary>Decision history ({state.data.history.length})</summary>
         <div>{state.data.history.map(decision => <article data-release-decision={decision.id} key={decision.id}>

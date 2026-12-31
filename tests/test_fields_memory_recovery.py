@@ -20,6 +20,7 @@ from test_fields_engine import EXAMPLES, LOAD_STEP, _example
 from tracecad.fields import Options, calculate, engine, memory
 from tracecad.fields.board import Board
 from tracecad.fields.recovery import (
+    ScopeInfo,
     build_availability,
     build_scope,
     scoped_inputs,
@@ -97,7 +98,8 @@ def test_clipped_window_reports_effective_and_requested_bounds():
 
 def test_no_recovery_option_for_a_known_mesh_error():
     known = {"error_pct": 2.0, "limited_by": "agreement"}
-    assert suggest_recovery_options({}, None, None, (), None, [], known, Options(), 1.0, 1.0, 1.0) == []
+    scope = ScopeInfo({}, None, None, (), 1.0, 1.0)
+    assert suggest_recovery_options(scope, solution=None, places=[], mesh=known, options=Options(), room_bytes=1.0) == []
 
 
 def test_time_scope_does_not_mutate_record():
@@ -246,9 +248,9 @@ def test_fine_refinement_estimates_all_mesh_transitions(feed, monkeypatch):
     estimates = []
     original = memory.estimate_scoped_second_mesh
 
-    def estimate(full_record, run, solution, pitch, divisions, refine, room_bytes):
+    def estimate(run, solution, pitch, divisions, refine, room_bytes):
         estimates.append((pitch, bool(refine), bool(solution.currents.eddies)))
-        return original(full_record, run, solution, pitch, divisions, refine, room_bytes)
+        return original(run, solution, pitch, divisions, refine, room_bytes)
 
     monkeypatch.setattr(memory, "estimate_scoped_second_mesh", estimate)
     options = Options.from_json({"heights_mm": [1.0], "refine": [{"net": "V5", "mesh_mm": 0.05}]})

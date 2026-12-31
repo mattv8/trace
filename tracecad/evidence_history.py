@@ -87,13 +87,18 @@ def resolutions(designs) -> tuple[dict[str, Resolution], bool]:
     pending = set(records)
     runs = {}
     found = {}
+    changes_by_revision = {}
     complete = len(records) == len(current_records)
 
     def finish(identifier):
         resolved_revision, design, old_digests, signature = runs.pop(identifier)
+        if resolved_revision not in changes_by_revision:
+            changes_by_revision[resolved_revision] = _changes(current, design, digests, old_digests)
+        changes = changes_by_revision[resolved_revision]
         found[identifier] = Resolution(
             resolved_revision, signature == _signature(records[identifier]),
-            _changes(current, design, digests, old_digests),
+            Changes(changes.added.copy(), changes.removed.copy(), changes.changed.copy(),
+                    changes.other.copy(), changes.generated),
         )
         pending.remove(identifier)
 
