@@ -13,8 +13,8 @@ from a known gap, and do not turn a gap into a convention.
 Resolve conflicts in this order: the implementation and its tests (`apps/web/src/**/*.test.ts`,
 `tests/browser_smoke.py`), then `styles/tokens.css`, then `styles/base.css` and
 `styles/primitives.css`, then this guide. The shell has one full-bleed 35px chrome `#app-bar` and a
-desk-row `#view-tabs` with a centred inset-chip `.tab-group` tray and right-aligned
-`#view-tabs-actions` tray. Rounded `#tool-rail`, separate `#objects-panel` and `#view-panel`, view
+desk-row `#view-tabs` with a centred inset-chip `.tab-group` tray, an optional standalone
+`#lab-part-switch` tray beside it on Lab, and a flat right-aligned `#inspector-toggle` on `--color-desk`. Rounded `#tool-rail`, separate `#objects-panel` and `#view-panel`, view
 pane and `#inspector` sit on `--color-desk` with 9px (`--gutter`) gutters. Copy no
 vendor's assets or branding, except the monochrome agent icons with their notice in
 `apps/web/public/licenses/agent-icons.txt`, and the 16px monochrome GitHub Octicon on the
@@ -52,7 +52,7 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#update-renders`, `#layer-list`, `#display-options`, `#layout-hint`, `#layout-status`,
   `#flip-board`, `#measure-distance`, the `#package-*` ids, `#account-panel`, `#share-panel`,
   `#admin-panel`, `#admin-views`, `#account-archived`, `#share-archived-state`,
-  `#view-tabs-actions`, `#inspector-toggle`, `#viewer-render-update`, `#share-access`, `#share-access-level`,
+  `#inspector-toggle`, `#viewer-render-update`, `#share-access`, `#share-access-level`,
   `#share-access-summary`, `#share-access-confirm`, `#share-copy-link`, `#share-member-picker`,
   `#share-member-options`, `#share-picker-status`, `#share-picked`, `#share-notify`, `#share-status`,
   `#share-transfer`, `#share-transfer-open`, `#share-transfer-form`, `#project-filter`,
@@ -283,7 +283,7 @@ Colour tokens use `light-dark(light, dark)`. `tokens.css` is the authority for v
 | `--color-chrome`, `--color-panel` | app bar and rail; docked panes, section panels, drawers and Inspect |
 | `--color-desk` | ground of `#trace-app`, `#workspace`, ProjectHome, Onboarding, Files, Checks, Notes, Lab and management pages |
 | `--color-editor` | DesignTable pages, `#checks-scroll` table surface and `--scope-lane` |
-| `--color-tray`, `--color-tray-hover`, `--color-tab-active` | tab rail and actions tray; hovered chip; active inset chip |
+| `--color-tray`, `--color-tray-hover`, `--color-tab-active` | `.tab-group` tray, `#lab-part-switch` tray; hovered chip and flat `#inspector-toggle` hover; active inset chip |
 | `--color-widget` | menus, zoom bar, inspector peek, overlays, records inside a panel |
 | `--color-canvas` | Schematic, Layout and 3D ground |
 | `--color-hover`, `--color-active` | hover fill; pressed or selected fill |
@@ -376,8 +376,9 @@ No fallback values inside `var()`.
 
 ## Shell patterns
 
-- `#app-bar` is the full-bleed chrome bar. `#view-tabs` is a desk row with separate inset tab and
-  actions trays. The brand is a link with a mark and text, not a heading.
+- `#app-bar` is the full-bleed chrome bar. `#view-tabs` is a desk row: the centred `.tab-group` inset
+  tray, an optional `#lab-part-switch.lab-part-tray` on Lab, and a flat right-aligned `#inspector-toggle`
+  on `--color-desk`. The brand is a link with a mark and text, not a heading.
 - Project home: empty hash is replaced by `#/projects`; `#/projects` and `#/projects/` show home,
   and `#/projects/<name>` opens a project. Cards are flat, with tonal status tags overlaid in the corner.
   For writers, actionable render status wraps the 18px tag in `.project-render-update`, built on the
@@ -400,12 +401,20 @@ No fallback values inside `var()`.
   `#onboarding-sign-in-steps` for every agent, with no configuration block and never the
   transport switch; other servers show `#onboarding-transport` and the configuration directly.
   "Copy prompt" is the first-login page's one primary button.
-- Tab strip: inset icon chips, centred in the row at 720px and wider (`1fr auto 1fr`).
-  `#view-tabs-actions` holds `#inspector-toggle` on every tab. On Lab it also holds
-  `#lab-part-switch.lab-part-tray`, with Firmware and Circuit `.tray-chip` buttons and count badges.
+- Tab strip: at 720px and wider `#view-tabs` is a 4-column grid (`1fr minmax(0, auto) 1fr auto`). The
+  inset icon chips `.tab-group` sit centred in column 2, the space left of Inspect. On Lab,
+  `#lab-part-switch.lab-part-tray` (Firmware and Circuit `.tray-chip` buttons with count badges) sits
+  directly to the right of `.tab-group` in column 3, with the same tray chrome and `min-width: max-content`,
+  so entering Lab does not shift the tabs while the space on each side fits the tray; in tighter rows
+  the tabs move left, then scroll, and never overlap. `#inspector-toggle` sits in column 4 on every
+  tab: flat and right-aligned on `--color-desk`, transparent at rest, `--color-tray-hover` on hover, and
+  `--color-active` with `--color-text-strong` and a `--color-link` icon when expanded. It has no border,
+  no shadow and no tray chip.
   Each count badge has `aria-hidden="true"` and accompanying `.sr-only` text, ", N runs" or ", N results".
-  `#lab-part-switch:empty` is hidden. At 720–1023px and at 719px and below,
-  `#view-tabs:has(#lab-part-switch)` adapts without clipping.
+  `#lab-part-switch:empty` is hidden. It is unmounted while an overlay is active (`overlayActive`), and
+  `#inspector-toggle` stays visible. At 719px and below, `.tab-group` takes row 1 at full width on Lab,
+  and `#lab-part-switch` shares row 2 with the flat icon-only `#inspector-toggle`, matching DOM and focus
+  order. On other tabs, the flat icon-only `#inspector-toggle` stays on row 1.
   The active tab is `--color-tab-active` with strong text
   and a link-coloured icon: neutral, not a solid accent, because the accent is kept for actions.
 - Tool rail: `.icon-btn[data-size='lg']` buttons, the first BOM. Objects and View drawers stack

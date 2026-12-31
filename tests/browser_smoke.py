@@ -14,6 +14,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from functools import partial
+from itertools import combinations
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -112,6 +113,42 @@ def open_inspector(page: Page) -> None:
 def close_inspector(page: Page) -> None:
     page.get_by_role("button", name="Close inspector", exact=True).click()
     expect(page.locator("#inspector")).to_have_count(0)
+
+
+def inspector_toggle_icon_color(page: Page) -> str:
+    """Return the computed colour of the Inspector toggle's icon."""
+    return page.locator("#inspector-toggle svg").evaluate("(icon) => getComputedStyle(icon).color")
+
+
+def expect_view_tabs_layout(page: Page) -> None:
+    """The view tabs, Lab part tray and inspector toggle fit the viewport without overlap."""
+    width = page.viewport_size["width"]
+    boxes = []
+    for selector in ("#view-tabs > .tab-group", "#lab-part-switch", "#inspector-toggle"):
+        box = page.locator(selector).bounding_box()
+        assert box is not None, f"{selector} has no box"
+        assert box["x"] >= -1 and box["x"] + box["width"] <= width + 1, f"{selector} leaves the viewport: {box}"
+        boxes.append(box)
+    for first, second in combinations(boxes, 2):
+        apart = (
+            first["x"] + first["width"] <= second["x"] + 1
+            or second["x"] + second["width"] <= first["x"] + 1
+            or first["y"] + first["height"] <= second["y"] + 1
+            or second["y"] + second["height"] <= first["y"] + 1
+        )
+        assert apart, f"view tabs overlap: {first} and {second}"
+    style = page.locator("#inspector-toggle").evaluate("""(toggle) => {
+        const style = getComputedStyle(toggle)
+        return {
+            expanded: toggle.getAttribute('aria-expanded') === 'true',
+            background: style.backgroundColor,
+            border: style.borderTopWidth,
+        }
+    }""")
+    if style["expanded"]:
+        assert style["background"] != "rgba(0, 0, 0, 0)", style
+    else:
+        assert style["background"] == "rgba(0, 0, 0, 0)" and style["border"] == "0px", style
 
 
 def set_fold(section: Locator, opened: bool) -> None:
@@ -860,9 +897,22 @@ def exercise_lab(page: Page, label: str) -> None:
     page.get_by_role("button", name="Add view").click()
     expect(page.locator("#add-view-menu").get_by_role("button", name="Lab", exact=True)).to_have_count(0)
     page.keyboard.press("Escape")
+    desktop = page.viewport_size["width"] >= 1360
+    lab_tab = page.locator("#tab-Lab")
+    before_box = lab_tab.bounding_box() if desktop else None
+    if desktop:
+        assert before_box is not None, "#tab-Lab has no box before entering Lab"
     open_view(page, "Lab")
+    expect(page.locator("#lab-part-switch .lab-part-button")).to_have_count(2)
+    if desktop:
+        expect(lab_tab).to_be_visible()
+        after_box = lab_tab.bounding_box()
+        assert after_box is not None, "#tab-Lab has no box after entering Lab"
+        assert abs(after_box["x"] - before_box["x"]) <= 1
     expect(page.locator("#inspector-toggle")).to_be_enabled()
     open_inspector(page)
+    expect_view_tabs_layout(page)
+    expanded_icon_color = inspector_toggle_icon_color(page)
     status = page.locator("#project-status")
     set_fold(status, True)
     for name in ("checks", "package", "lab", "notes", "files", "components", "nets", "bom"):
@@ -895,7 +945,12 @@ def exercise_lab(page: Page, label: str) -> None:
     page.locator("#lab-panel > .lab-serial-terminal").evaluate("(terminal) => terminal.remove()")
     close_inspector(page)
     parts = page.locator("#lab-part-switch")
-    expect(page.locator("#view-tabs-actions #lab-part-switch")).to_have_count(1)
+    expect(page.locator("#view-tabs-actions")).to_have_count(0)
+    expect(page.locator("#view-tabs > #lab-part-switch")).to_have_count(1)
+    expect(page.locator("#view-tabs > #inspector-toggle")).to_have_count(1)
+    expect_view_tabs_layout(page)
+    rest_icon_color = inspector_toggle_icon_color(page)
+    assert expanded_icon_color != rest_icon_color, (expanded_icon_color, rest_icon_color)
     expect(parts.locator(".tray-chip.lab-part-button")).to_have_count(2)
     expect(page.locator("#lab-panel")).not_to_contain_text(re.compile(r"Revision [a-f0-9]{12}"))
     circuit = parts.get_by_role("button", name=re.compile(r"^Circuit"))
