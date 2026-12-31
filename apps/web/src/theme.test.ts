@@ -1,7 +1,20 @@
 import { afterEach, expect, test, vi } from 'vitest'
-import { initTheme, readThemePreference, resolveTheme, setThemePreference, THEME_STORAGE_KEY } from './theme'
+import { createElement } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { createTestPage } from './reactTestPage'
+import { initTheme, readThemePreference, resolveTheme, setThemePreference, THEME_STORAGE_KEY, useTheme } from './theme'
 
-afterEach(() => vi.unstubAllGlobals())
+let root: Root | undefined
+afterEach(async () => {
+  root?.unmount()
+  root = undefined
+  await new Promise(resolve => setTimeout(resolve, 40))
+  vi.stubGlobal('localStorage', { getItem: () => null })
+  vi.stubGlobal('document', { documentElement: { dataset: {} } })
+  initTheme()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
 
 test.each([
   ['system', false, 'dark'], ['system', true, 'light'],
@@ -52,5 +65,31 @@ test('applies a preference even when storage writes fail', () => {
   vi.stubGlobal('localStorage', { setItem: () => { throw new Error('denied') } })
   vi.stubGlobal('document', { documentElement: { dataset } })
   expect(() => setThemePreference('light')).not.toThrow()
+  expect(dataset.theme).toBe('light')
+})
+
+test('mounted theme subscriber updates and persists a toggle', async () => {
+  const page = createTestPage()
+  for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+  const dataset: { theme?: string } = {}
+  Object.assign(page.globals.document, { documentElement: { dataset } })
+  const values = new Map<string, string>()
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+  })
+  initTheme()
+  function Toggle() {
+    const { preference, resolved } = useTheme()
+    return createElement('button', { onClick: () => setThemePreference('light') }, `${preference}:${resolved}`)
+  }
+  root = createRoot(page.place as unknown as Element)
+  root.render(createElement(Toggle))
+  await page.someTasks()
+  expect(page.place.text).toBe('system:dark')
+  page.press('system:dark')
+  await page.someTasks()
+  expect(page.place.text).toBe('light:light')
+  expect(values.get(THEME_STORAGE_KEY)).toBe('light')
   expect(dataset.theme).toBe('light')
 })

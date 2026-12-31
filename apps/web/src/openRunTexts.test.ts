@@ -22,7 +22,12 @@ describe('durations, shared with the server', () => {
 it.each(table.chip_time)('a chip time of %s of %s s is %s', (value, end, text) => {
   expect(placeText(chipRun({ progress: 0.5, reached: { axis: 's', value, end } }))).toBe(`Chip time ${text}`)
 })
-it.each(table.firmware_waiting.filter(([run]) => !run.started))('waiting as %j is %s', (run, text) => {
+const waitingCases = table.firmware_waiting.filter(([run]) => !run.started)
+it('has shared waiting cases', () => {
+  expect(table.firmware_waiting.length).toBeGreaterThan(0)
+  expect(waitingCases.length).toBeGreaterThan(0)
+})
+it.each(waitingCases)('waiting as %j is %s', (run, text) => {
   const { state, side } = openRunLines({ run: chipRun({ state: 'waiting', started: null, ...run }), projectLimitS: 600, needsS: null, isTooLong: false, isOffline: false, isStopping: false })
   expect([state, side].filter(Boolean).join(', ').startsWith(text)).toBe(true)
 })

@@ -1,13 +1,39 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
 import { testView } from './fieldTestView'
 import { createRunChoice, showRunIn, SimulationRuns, SimulationValue } from './SimulationRuns'
 import type { FieldRun } from './useFieldView'
+import { createTestPage, FakeNode } from './reactTestPage'
 
-afterEach(() => vi.useRealTimers())
+let mountedRoot: Root | undefined
+afterEach(async () => {
+  if (mountedRoot) await act(async () => { mountedRoot?.unmount() })
+  mountedRoot = undefined
+  Reflect.deleteProperty(FakeNode.prototype, 'options')
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
+})
 
 const run = (id: string, fields: FieldRun['fields'], fail = 0): FieldRun => ({
   id, revision: 'v1', created: '2026-01-01T12:00:00Z', settings: { bench: 'same' }, checks: { pass: 0, fail, unknown: 0 }, fields,
+})
+
+it('selects a run from the mounted picker', async () => {
+  const page = createTestPage()
+  for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  Object.defineProperty(FakeNode.prototype, 'options', { configurable: true, get() { return this.all().filter((node: FakeNode) => node.nodeName === 'OPTION') } })
+  const picked = run('r2', 'ready')
+  const pickRun = vi.fn()
+  const setShownIn = vi.fn()
+  mountedRoot = createRoot(page.place as unknown as Element)
+  await act(async () => { mountedRoot!.render(<SimulationRuns field={testView({ runs: [picked], pickRun, setShownIn })} revision="v1" tab="3D" canRun onOpenLab={() => {}} />) })
+  const select = page.place.all().find(node => node.nodeName === 'SELECT')!
+  await act(async () => { select.handlers.onPointerDown(); select.handlers.onChange({ target: { value: 'r2' } }) })
+  expect(pickRun).toHaveBeenCalledWith(picked)
+  expect(setShownIn).toHaveBeenCalledWith('3D', true)
 })
 
 it('identifies a diagnostic run in the picker and folded value', () => {

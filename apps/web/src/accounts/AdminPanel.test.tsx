@@ -1,22 +1,37 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { beforeEach, expect, test, vi } from 'vitest'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, expect, test, vi } from 'vitest'
+import { createTestPage } from '../reactTestPage'
 import { AdminPanel, formatBytes, formatDuration, invitationState } from './AdminPanel'
 import { AccountPanel } from './AccountPanel'
 import { SharePanel } from './SharePanel'
 import { AdminActivity } from './AdminActivity'
 
-const mockResources = vi.hoisted(() => ({} as Record<string, unknown>))
-vi.mock('./shared', async importOriginal => {
-  const shared = await importOriginal<typeof import('./shared')>()
-  return {
-    ...shared,
-    useResource: (path: string) => path in mockResources
-      ? { data: mockResources[path], error: null, loading: false, reload: () => {} }
-      : shared.useResource(path),
-  }
+let root: Root | undefined
+afterEach(async () => {
+  root?.unmount()
+  root = undefined
+  await new Promise(resolve => setTimeout(resolve, 40))
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
-beforeEach(() => { for (const path of Object.keys(mockResources)) delete mockResources[path] })
+
+async function mountAdmin(resources: Record<string, unknown>) {
+  const page = createTestPage()
+  Object.assign(page.globals.window, { location: { origin: 'https://trace.test', pathname: '/' } })
+  Object.assign(page.globals.document, { getElementById: () => null })
+  for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+  const fetchMock = vi.fn(async (path: string, init: RequestInit) => ({
+    ok: true,
+    json: async () => init.method === 'GET' ? resources[path] ?? [] : { token: 'invitation-token' },
+  }))
+  vi.stubGlobal('fetch', fetchMock)
+  root = createRoot(page.place as unknown as Element)
+  root.render(createElement(AdminPanel, { onClose: () => {} }))
+  await page.someTasks()
+  return { page, fetchMock }
+}
 
 const renderAdmin = () => renderToStaticMarkup(createElement(AdminPanel, { onClose: () => {} }))
 const renderAccount = () => renderToStaticMarkup(createElement(AccountPanel, { email: 'a@example.com', onClose: () => {}, onProjectRestored: () => {} }))
@@ -40,32 +55,54 @@ test('members view requests access applications and offers refresh', () => {
   expect(html).toContain('Refresh requests')
 })
 
-test('member sign-in methods and reset consequences reflect linked identities', () => {
+test('member sign-in methods and reset consequences reflect linked identities', async () => {
   const user = { id: 'u1', email: 'a@example.com', display_name: 'Alice', site_role: 'member', status: 'active', last_login_at: null }
-  mockResources['/api/admin/users'] = [
+  const { page } = await mountAdmin({ '/api/admin/users': [
     { ...user, github_login: 'octocat', has_password: true },
     { ...user, id: 'u2', email: 'b@example.com', display_name: 'Bob', github_login: 'hubot', has_password: false },
     { ...user, id: 'u3', email: 'c@example.com', display_name: 'Cara', github_login: null, has_password: true },
-  ]
-  const html = renderAdmin()
-  expect(html).toContain('@octocat')
-  expect(html).toContain('@hubot')
-  expect(html).toContain('Password and GitHub')
-  expect(html).toContain('GitHub only')
-  expect(html).toContain('Password only')
-  expect(html).toContain('unlinks GitHub')
-  expect(html).toContain('aria-label="Create reset link for a@example.com"')
+  ] })
+  expect(page.place.text).toContain('@octocat')
+  expect(page.place.text).toContain('@hubot')
+  expect(page.place.text).toContain('Password and GitHub')
+  expect(page.place.text).toContain('GitHub only')
+  expect(page.place.text).toContain('Password only')
+  expect(page.place.text).toContain('unlinks GitHub')
+  expect(page.place.all().some(node => (node.handlers as unknown as Record<string, unknown>)?.['aria-label'] === 'Create reset link for a@example.com')).toBe(true)
 })
 
-test('access request displays its identity and waiting state', () => {
-  mockResources['/api/admin/github-requests'] = [{ id: 'r1', github_id: '123', login: 'octocat', email: 'a@example.com', created_at: 1700000000 }]
-  const html = renderAdmin()
-  expect(html).toContain('@octocat')
-  expect(html).toContain('GitHub ID 123')
-  expect(html).toContain('Requested ')
-  expect(html).toContain('>Waiting</span>')
-  expect(html).toContain('aria-label="Approve as member octocat"')
-  expect(html).toContain('aria-label="Reject octocat"')
+test('access request displays its identity and waiting state', async () => {
+  const { page } = await mountAdmin({ '/api/admin/github-requests': [{ id: 'r1', github_id: '123', login: 'octocat', email: 'a@example.com', created_at: 1700000000 }] })
+  expect(page.place.text).toContain('@octocat')
+  expect(page.place.text).toContain('GitHub ID 123')
+  expect(page.place.text).toContain('Requested ')
+  expect(page.place.text).toContain('Waiting')
+  const labels = page.place.all().map(node => (node.handlers as unknown as Record<string, unknown>)?.['aria-label'])
+  expect(labels).toContain('Approve as member octocat')
+  expect(labels).toContain('Reject octocat')
+})
+
+test('creates invitations and disables then enables a member', async () => {
+  const user = { id: 'u1', email: 'a@example.com', display_name: 'Alice', site_role: 'member', status: 'active', last_login_at: null }
+  const { page, fetchMock } = await mountAdmin({ '/api/admin/users': [user] })
+  page.place.all().find(node => node.nodeName === 'INPUT')!.handlers.onChange({ target: { value: 'new@example.com' } })
+  await page.someTasks()
+  page.place.all().find(node => node.nodeName === 'FORM')!.handlers.onSubmit({ preventDefault() {} })
+  await page.someTasks()
+  expect(fetchMock).toHaveBeenCalledWith('/api/admin/invitations', expect.objectContaining({ method: 'POST', body: JSON.stringify({ email: 'new@example.com' }) }))
+  expect(page.place.text).toContain('Invitation for new@example.com')
+  page.press('Disable')
+  await page.someTasks()
+  page.press('Confirm disable')
+  await page.someTasks()
+  expect(fetchMock).toHaveBeenCalledWith('/api/admin/users/u1/status', expect.objectContaining({ method: 'POST', body: JSON.stringify({ status: 'disabled' }) }))
+  user.status = 'disabled'
+  // Reload members by remounting so the changed server state is returned.
+  root!.unmount()
+  const next = await mountAdmin({ '/api/admin/users': [user] })
+  next.page.press('Enable')
+  await next.page.someTasks()
+  expect(next.fetchMock).toHaveBeenCalledWith('/api/admin/users/u1/status', expect.objectContaining({ method: 'POST', body: JSON.stringify({ status: 'active' }) }))
 })
 
 test('helpers format usage and invitation state without separator glyphs', () => {

@@ -1,7 +1,7 @@
-import { act } from 'react'
+import { act, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Inspector } from './EditorShell'
 import type { InspectorChecksProps, InspectorBomProps } from './InspectorMiniPanels'
 import { formatRevisionDate } from './RevisionSelect'
@@ -9,11 +9,6 @@ import { testView } from './fieldTestView'
 import { createTestPage, FakeNode, installTestPage } from './reactTestPage'
 import type { Component, Job, Project } from './types'
 import type { FieldView } from './useFieldView'
-
-vi.mock('./RevisionSelect', async importOriginal => {
-  const actual = await importOriginal<typeof import('./RevisionSelect')>()
-  return { ...actual, RevisionSelect: () => null }
-})
 
 const revision = 'revision123456789'
 const labRunDetails = { title: 'Test run', models: [], notes: { corrections: [], unverified: [], parameterNotes: [], run: [] }, limitations: [], comparison: '' }
@@ -258,6 +253,38 @@ describe('Inspector sections', () => {
       expect((body as unknown as { scrollTop: number }).scrollTop).toBe(75)
     } finally {
       await act(async () => { root.unmount() })
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('routes component, net, comparison and revision interactions', async () => {
+    const page = createTestPage()
+    installTestPage(page)
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    Object.defineProperty(FakeNode.prototype, 'options', { configurable: true, get() { return this.all().filter((node: FakeNode) => node.nodeName === 'OPTION') } })
+    const onNet = vi.fn(), onSelect = vi.fn(), onRevision = vi.fn(), onCompare = vi.fn()
+    function View() {
+      const [comparison, setComparison] = useState('')
+      return <Inspector project={project([])} part={part} selected="R1" selectedNet="GND" nets={new Map([['GND', [{ ref: 'R1', pin: '1' }]]])}
+        comparisonRevision={comparison} onClose={() => {}} onClear={() => {}} onNet={onNet} onSelect={onSelect}
+        onRevision={onRevision} onCompare={value => { onCompare(value); setComparison(value) }} />
+    }
+    const root = createRoot(page.place as unknown as Element)
+    try {
+      await act(async () => { root.render(<View />) })
+      const byProp = (key: string, value: string) => page.place.all().find(node => (node.handlers as unknown as Record<string, unknown> | undefined)?.[key] === value)!
+      await act(async () => { byProp('aria-label', 'Trace net GND, pin 1').handlers.onClick() })
+      expect(onNet).toHaveBeenCalledWith('GND')
+      await act(async () => { page.press('R1.1GND') })
+      expect(onSelect).toHaveBeenCalledWith('R1')
+      await act(async () => { byProp('data-compare-revision', 'older').handlers.onClick() })
+      await act(async () => { byProp('data-compare-revision', 'older').handlers.onClick() })
+      expect(onCompare.mock.calls).toEqual([['older'], ['']])
+      await act(async () => { byProp('data-revision', 'older').handlers.onClick() })
+      expect(onRevision).toHaveBeenCalledWith('older')
+    } finally {
+      await act(async () => { root.unmount() })
+      Reflect.deleteProperty(FakeNode.prototype, 'options')
       vi.unstubAllGlobals()
     }
   })

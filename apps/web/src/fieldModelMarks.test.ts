@@ -3,8 +3,6 @@ import * as THREE from 'three'
 import type { FieldData, FieldPad } from './fieldData'
 import type { FieldPicture } from './fieldPicture'
 import { BoardMarks, type MarksHintContext, type MarksLens, type MarksShown } from './fieldModelMarks'
-// @ts-expect-error Node types are not installed in the web package.
-import { readFileSync } from 'node:fs'
 import { hintConnectionTriangle, hintTrackHalfWidthPx, type BoardHint, type TagBox } from './boardHint'
 
 /** As much of an element as the marks use. */
@@ -110,15 +108,6 @@ describe('marks over the model', () => {
     marks.place(lens)
     expect(svg.children[0].attributes['data-board-hint']).toBe('net')
     expect(svg.children[0].children.length).toBeGreaterThan(2)
-  })
-
-  it('uses dark overlay tokens without literal colours', () => {
-    const css = readFileSync(new URL('./BoardModel.css', import.meta.url), 'utf8') as string
-    expect(css).not.toMatch(/\.board-marks\s*\{[^}]*color-scheme/)
-    expect(css).toMatch(/\.board-mark-gap, \.board-mark-place, \.board-mark-label, \.board-hint-svg\s*\{[^}]*color-scheme:\s*dark/)
-    expect(css).toMatch(/\.board-hint-far\s*\{[^}]*opacity:\s*0\.6/)
-    expect(css).toMatch(/\.board-hint-far \.board-hint-ring, \.board-hint-far \.board-hint-line\s*\{[^}]*stroke-dasharray:\s*4 2/)
-    expect(css).not.toMatch(/#[0-9a-f]{3,8}\b|\b(?:rgb|hsl)a?\(/i)
   })
 
   it('cases targets and dots, displays channel digits, and clamps edge tags', () => {

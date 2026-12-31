@@ -1,6 +1,9 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { Drawers, Inspector, ViewTabs, orderedTabs } from './EditorShell'
+import { act, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import { createTestPage } from './reactTestPage'
 import type { Project } from './types'
 
 const tabProps = {
@@ -9,6 +12,28 @@ const tabProps = {
 }
 
 describe('project view tabs', () => {
+  it('activates a tab when selected', async () => {
+    const page = createTestPage()
+    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    Object.assign(page.globals.document, { getElementById: () => null })
+    const onActivate = vi.fn()
+    function Tabs() {
+      const [tab, setTab] = useState('Schematic')
+      return <ViewTabs {...tabProps} tab={tab} onActivate={next => { onActivate(next); setTab(next) }} />
+    }
+    const root = createRoot(page.place as unknown as Element)
+    try {
+      await act(async () => { root.render(<Tabs />) })
+      const checks = page.place.all().find(node => (node.handlers as unknown as { id?: string } | undefined)?.id === 'tab-Checks')!
+      await act(async () => { checks.handlers.onClick() })
+      expect(onActivate).toHaveBeenCalledWith('Checks')
+      expect((checks.handlers as unknown as { 'aria-selected': boolean })['aria-selected']).toBe(true)
+    } finally {
+      await act(async () => { root.unmount() })
+      vi.unstubAllGlobals()
+    }
+  })
   it('places the Lab switch between the tabs and the enabled Inspector', () => {
     const lab = renderToStaticMarkup(<ViewTabs {...tabProps} tab="Lab" />)
     expect(lab).not.toContain('id="view-tabs-actions"')

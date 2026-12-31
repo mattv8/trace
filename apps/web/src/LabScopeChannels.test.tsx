@@ -1,4 +1,6 @@
-import type { ComponentProps, FocusEvent, PointerEvent } from 'react'
+import type { ComponentProps } from 'react'
+import { flushSync } from 'react-dom'
+import { createRoot, type Root } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as boardHint from './boardHint'
@@ -14,19 +16,25 @@ import { ScopeReading } from './LabScopeReading'
 import { createReadingStore } from './scopeReading'
 import { scopeUnits } from './labScope'
 import type { LaneFrame } from './laneFrames'
+import { createTestPage } from './reactTestPage'
 
-afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() })
-
-const hooks = vi.hoisted(() => ({ active: false }))
-vi.mock('react', async importOriginal => {
-  const actual = await importOriginal<typeof import('react')>()
-  return {
-    ...actual,
-    useRef: (value: unknown) => hooks.active ? { current: value } : actual.useRef(value),
-    useState: (value: unknown) => hooks.active ? [value, () => {}] : actual.useState(value),
-    useEffect: (effect: () => void, deps: unknown[]) => { if (!hooks.active) actual.useEffect(effect, deps) },
+const page = createTestPage()
+let root: Root | undefined
+afterEach(async () => { root?.unmount(); root = undefined; page.place.childNodes = []; vi.useRealTimers(); await page.someTasks(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+function mount(element: React.ReactNode) {
+  for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+  const document = page.globals.document as { createElement: (...args: string[]) => { style: object }; createElementNS: (...args: string[]) => { style: object } }
+  for (const key of ['createElement', 'createElementNS'] as const) {
+    const create = document[key]
+    vi.spyOn(document, key).mockImplementation((...args) => {
+      const node = create(...args)
+      Object.assign(node.style, { setProperty: () => {} })
+      return node
+    })
   }
-})
+  root = createRoot(page.place as unknown as Element)
+  flushSync(() => root!.render(element))
+}
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -123,39 +131,33 @@ describe('scope signal visibility', () => {
 
 it('wires channel and offer pointer and keyboard hints', () => {
   vi.useFakeTimers()
-  const actual = boardHint.boardHintProps
-  const handlers: ReturnType<typeof actual>[] = []
-  vi.spyOn(boardHint, 'boardHintProps').mockImplementation((...args) => {
-    const result = actual(...args)
-    handlers.push(result)
-    return result
-  })
   const store = boardHint.createBoardHintStore()
   const hint = boardHint.hintForPin(['J1', '1'])
   const channel = { number: 1 as const, trace: 'v:J1.1', label: 'J1', unit: 'V', shown: true }
   const offer = { ...channel, trace: 'v:J2.1', label: 'J2' }
   const hintOf = vi.fn(() => hint)
-  renderToStaticMarkup(<ScopeChannels setup={{ channels: [channel], settings: {}, others: [] }} onSetup={() => {}} offersFor={() => [offer]}
+  mount(<ScopeChannels setup={{ channels: [channel], settings: {}, others: [] }} onSetup={() => {}} offersFor={() => [offer]}
     others={[]} onOther={() => {}} traces={[]} signals={[]} pads={null} isBesideBoard stateOf={() => 'ready'} onRetry={() => {}}
     hint="" clock={createFieldClock()} whole={[0, 1]} units={{} as ComponentProps<typeof ScopeChannels>['units']} hintStore={store} hintOf={hintOf} />)
   const currentTarget = { matches: () => true }
-  const pointer = (pointerType: string) => ({ pointerType, currentTarget }) as unknown as PointerEvent<HTMLElement>
-  handlers[1].onPointerEnter(pointer('touch'))
+  const pointer = (pointerType: string) => ({ pointerType, currentTarget })
+  const channelRow = page.place.all().find(node => node.handlers?.['data-lab-channel'] as unknown === 1)!
+  const channelButton = page.place.all().find(node => node.handlers?.['data-channel-trace'] as unknown === channel.trace)!
+  const offerButton = page.place.all().find(node => node.nodeName === 'BUTTON' && node.text === 'J2V')!
+  channelRow.handlers.onPointerEnter(pointer('touch'))
   expect(store.get()).toBeNull()
-  handlers[1].onPointerEnter(pointer('mouse'))
+  channelRow.handlers.onPointerEnter(pointer('mouse'))
   expect(hintOf).toHaveBeenLastCalledWith('v:J1.1', 1)
   expect(store.get()).toBe(hint)
-  handlers[1].onPointerLeave(pointer('mouse'))
+  channelRow.handlers.onPointerLeave(pointer('mouse'))
   vi.advanceTimersByTime(80)
   expect(store.get()).toBeNull()
-  const focusProps = handlers[0]
-  if (!('onFocus' in focusProps)) throw new Error('Missing focus handlers')
-  focusProps.onFocus({ currentTarget } as unknown as FocusEvent<HTMLElement>)
+  channelButton.handlers.onFocus({ currentTarget })
   expect(store.get()).toBe(hint)
-  focusProps.onBlur({ currentTarget } as unknown as FocusEvent<HTMLElement>)
+  channelButton.handlers.onBlur({ currentTarget })
   vi.advanceTimersByTime(80)
   expect(store.get()).toBeNull()
-  handlers[2].onPointerEnter(pointer('pen'))
+  offerButton.handlers.onPointerEnter(pointer('pen'))
   expect(hintOf).toHaveBeenLastCalledWith('v:J2.1')
   expect(store.get()).toBe(hint)
 })
@@ -164,16 +166,13 @@ it('clears the active offer hint when the popover closes', () => {
   const store = boardHint.createBoardHintStore()
   const hint = boardHint.hintForPin(['J2', '1'])
   const offer = { number: 1 as const, trace: 'v:J2.1', label: 'J2', unit: 'V', shown: true }
-  hooks.active = true
-  try {
-    const popover = AddChannel({ setup: { channels: [], settings: {}, others: [] }, offersFor: () => [offer], pads: null, onSetup: () => {}, hintStore: store, hintOf: () => hint })
-    const contents = popover.props.children.props.children
-    const button = contents[2].props.children[0].props.children
-    button.props.onPointerEnter({ pointerType: 'mouse', currentTarget: {} })
-    expect(store.get()).toBe(hint)
-    popover.props.onToggle({ newState: 'closed' })
-    expect(store.get()).toBeNull()
-  } finally { hooks.active = false }
+  mount(<AddChannel setup={{ channels: [], settings: {}, others: [] }} offersFor={() => [offer]} pads={null} onSetup={() => {}} hintStore={store} hintOf={() => hint} />)
+  const button = page.place.all().find(node => node.nodeName === 'BUTTON' && node.text === 'J2V')!
+  const popover = page.place.all().find(node => node.handlers?.id as unknown === 'lab-channel-list')!
+  button.handlers.onPointerEnter({ pointerType: 'mouse', currentTarget: {} })
+  expect(store.get()).toBe(hint)
+  popover.handlers.onToggle({ newState: 'closed' })
+  expect(store.get()).toBeNull()
 })
 
 describe('probe metadata', () => {
@@ -187,7 +186,8 @@ describe('probe metadata', () => {
     expect(html).toContain('class="lab-channel-reading"')
     expect(html).toContain('class="icon-btn lab-channel-settings"')
     expect(html).toContain('class="icon-btn lab-channel-remove"')
-    expect(html).toMatch(/data-channel-trace="i"[^>]*aria-describedby="([^"]+)"[^>]*><b[^>]*>1<\/b> <span>VOUT<\/span>/)
+    const directionId = /data-channel-trace="i"[^>]*aria-describedby="([^"]+)"/.exec(html)![1]
+    expect(html).toContain(`id="${directionId}" class="sr-only">Positive into U1</span>`)
     expect(html).not.toContain('aria-label="Hide VOUT')
     expect(html).toContain('class="sr-only">Positive into U1</span>')
   })
@@ -209,8 +209,9 @@ describe('probe metadata', () => {
     const html = renderToStaticMarkup(<ScopeChannels {...props} />)
     for (const direction of directions) {
       expect(html).toContain(`title="${traces[directions.indexOf(direction)].name}. ${direction}"`)
-      expect(html).toContain('aria-describedby=')
-      expect(html).toContain(`class="sr-only">${direction}</span>`)
+      const id = new RegExp(`title="${traces[directions.indexOf(direction)].name}\\. [^"]*"[^>]*aria-describedby="([^"]+)"`).exec(html)?.[1]
+      expect(id).toBeTruthy()
+      expect(html).toContain(`id="${id}" class="sr-only">${direction}</span>`)
     }
   })
 

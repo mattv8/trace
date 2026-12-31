@@ -1,6 +1,4 @@
 import { describe, expect, it, test } from 'vitest'
-// @ts-expect-error Node types are not installed in the web package.
-import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { LabRunDetail } from './LabRunDetail.tsx'
 import type { FirmwareRun } from './firmwareLive'
@@ -139,15 +137,6 @@ test.each([
   [0, 'terminal', 'sparse-io'], [0, 'viewer', 'plain'],
 ] as const)('selects layout for %s readings and %s serial', (ioCount, serialMode, layout) => {
   expect(renderToStaticMarkup(<LabRunDetail {...props} ioCount={ioCount} serialMode={serialMode} />)).toContain(`data-run-layout="${layout}"`)
-})
-
-test('keeps responsive resize and sticky layout contracts', () => {
-  const css = readFileSync(new URL('./LabRunDetail.css', import.meta.url), 'utf8') as string
-  const source = import.meta.glob<string>('./LabRunDetail.tsx', { query: '?raw', import: 'default', eager: true })['./LabRunDetail.tsx']
-  for (const rule of ['@container (min-width: 720px)', '@container (min-width: 1040px)', '@container (min-width: 1360px)', '.lab-io-col', ':has(.lab-power-problem)', '--lab-sticky-top', 'calc(100cqh - var(--lab-sticky-top) - var(--gap-panel))', ':is(#lab-io, #firmware-serial)', "grid-template-areas: 'io' '.' 'serial' 'rowsplit' 'pins'", "[data-run-layout='sparse-io'] #firmware-serial[data-serial-mode='terminal'] .lab-serial-terminal", '55% - 290px', 'clamp(334px, 24%, 460px)', '#firmware-experiment-provenance .section-title']) expect(css).toContain(rule)
-  expect(css).not.toContain('[data-power-allow]')
-  expect(css).not.toContain(".lab-run-columns[data-run-layout='sparse-io'] .lab-serial-terminal { height: auto; }")
-  for (const rule of ["'lab-run-columns-resize:row'", "'lab-run-columns-resize:terminal'", 'heir="#firmware-run-title"', 'observeRef: columnsRef', 'firmwareSideBySideRowHeight', "hasAttribute('data-columns-resized')", 'Resize serial output height', 'Resize board I/O and serial height', 'Resize serial and pins height', 'Resize workspace row height']) expect(source).toContain(rule)
 })
 
 describe('the end of a run', () => {

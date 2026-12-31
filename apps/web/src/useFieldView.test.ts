@@ -4,8 +4,6 @@ import type { FieldPlace } from './fieldData'
 import { boardResult, channelFor, choosePlace, firstChannels, firstMoment, followedResult, hasResults, placeBeside, putChannel, statesBesideList, viewedSlice, withProbe, type FieldResult } from './useFieldView'
 import { testPlace } from './fieldTestView'
 
-vi.mock('./fieldPicture', () => ({ fieldTrace: () => null }))
-
 const chosen: FieldResult = { id: 'lab', label: 'load-step, nominal', revision: 'r1', bench: 'load-step', axis: null }
 const listed = (id: string, revision: string, fields?: 'ready' | 'none' | 'calculating') => ({ id, revision, fields, settings: { bench: 'ripple', corner: 'hot' } })
 const trace = (id: string, more: Partial<FieldTrace> = {}): FieldTrace =>

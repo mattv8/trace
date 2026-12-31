@@ -1,5 +1,7 @@
 // @ts-expect-error Node types are not installed in the web package.
 import { readFileSync } from 'node:fs'
+import { act, type ReactNode } from 'react'
+import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { parseFieldData } from './fieldData'
@@ -11,6 +13,7 @@ import type { Project } from './types'
 import type { Assets } from './useLayerAssets'
 import Viewer, { overlayInsets, routeAnnouncement } from './Viewer'
 import type { RoutedPathResult } from './types'
+import { createTestPage } from './reactTestPage'
 
 vi.mock('./webGl', () => ({ hasWebGl: () => true }))
 
@@ -45,6 +48,24 @@ it('uses a compact model hidden note instead of an empty state', () => {
   const source = readFileSync(new URL('./Viewer.tsx', import.meta.url), 'utf8') as string
   expect(source).toContain('id="model-hidden-note" className="model-hidden-note"')
   expect(source).not.toContain('id="model-hidden-note" className="empty-state"')
+})
+
+it('forwards mounted board control clicks', async () => {
+  const page = createTestPage()
+  for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  Object.assign(page.globals.document, { getElementById: () => null })
+  const startMeasure = vi.fn(), setFlipped = vi.fn()
+  const root = createRoot(page.place as unknown as Element)
+  try {
+    await act(async () => { root.render(<Viewer {...shared} tab="PCB" latest layout={testLayout({ startMeasure, setFlipped })} />) })
+    await act(async () => { page.press('Measure'); page.press('Bottom') })
+    expect(startMeasure).toHaveBeenCalledOnce()
+    expect(setFlipped).toHaveBeenCalledWith(true)
+  } finally {
+    await act(async () => { root.unmount() })
+    vi.unstubAllGlobals()
+  }
 })
 
 it('keeps the phone route badge outside the metadata row', () => {

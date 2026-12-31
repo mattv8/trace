@@ -1,0 +1,95 @@
+{
+  "firmware_view_keys": [
+    "current_firmware",
+    "physical_items",
+    "record_command",
+    "records",
+    "revision",
+    "unreadable"
+  ],
+  "physical_item_keys": [
+    "category",
+    "id",
+    "status",
+    "summary"
+  ],
+  "record_view_keys": [
+    "created_at",
+    "emulator",
+    "faults",
+    "gates",
+    "interventions",
+    "method",
+    "models",
+    "not_evidence_for",
+    "scenarios",
+    "sha256",
+    "subject"
+  ],
+  "record_subject_keys": [
+    "controller_sources_sha256",
+    "firmware_sha256",
+    "kind",
+    "source_commit",
+    "source_commit_verified",
+    "target",
+    "toolchain"
+  ],
+  "record_emulator_keys": [
+    "base_commit",
+    "patch_series_sha256",
+    "seed"
+  ],
+  "record_scenario_keys": [
+    "checks",
+    "id",
+    "observations_sha256",
+    "passed",
+    "pin_trace_available",
+    "pin_trace_sha256",
+    "reproducibility",
+    "runs",
+    "title"
+  ],
+  "record_gate_keys": [
+    "blockers",
+    "claim",
+    "gate",
+    "passed",
+    "reproducibility",
+    "runs",
+    "steered"
+  ],
+  "pin_trace_view_keys": [
+    "audits",
+    "duration_ns",
+    "events",
+    "initial",
+    "limitations",
+    "pins",
+    "resets",
+    "schema",
+    "sha256",
+    "time_base"
+  ],
+  "field_heights_mm": [
+    0.5,
+    1.0,
+    2.0,
+    5.0,
+    -0.5,
+    -1.0,
+    -2.0,
+    -5.0
+  ],
+  "field_summary_required_keys": [
+    "analysis",
+    "bytes",
+    "connections",
+    "impedance",
+    "limits",
+    "nets",
+    "places",
+    "stack"
+  ]
+}

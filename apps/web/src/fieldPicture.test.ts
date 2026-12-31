@@ -121,14 +121,14 @@ describe('a sweep beyond the highest valid frequency', () => {
     return Math.max(...shown.surfaces[0].values)
   }
   it('has its peak only where the fields hold', () => {
-    expect(peakOf(sweep(2e7))).toBeCloseTo(200)
-    expect(peakOf(sweep(2e6))).toBeCloseTo(0)
+    expect(peakOf(sweep(2e7))).toBeCloseTo(200, 3)
+    expect(peakOf(sweep(2e6))).toBeCloseTo(0, 5)
     expect(peakRange(sweep(2e7))).toBe('up to 20\u00a0MHz')
     expect(spaced(pictureSummary(picture('voltage-drop', {}, sweep(2e7)), null))).toContain('Voltage drop up to 20 MHz')
   })
   it('covers the whole run where the limit cuts off nothing, or everything', () => {
     for (const highest of [1e9, 1e5]) {
-      expect(peakOf(sweep(highest))).toBeCloseTo(200)
+      expect(peakOf(sweep(highest))).toBeCloseTo(200, 3)
       expect(peakRange(sweep(highest))).toBe('over the run')
     }
   })

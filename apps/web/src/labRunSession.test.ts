@@ -950,14 +950,14 @@ describe('Run again', () => {
     expect(limitsAtStart).toEqual([1800])
     expect(test.state()).toMatchObject({ limitS: 1800, dismissed: [stopped.id], error: '' })
   })
-  it.each([['the server refuses it', refused], ['there is no connection', lost]] as const)('starts nothing when the limit cannot be raised because %s', async (_, answer) => {
+  it.each([['the server refuses it', refused, 'Refused.'], ['there is no connection', lost, 'Failed to fetch']] as const)('starts nothing when the limit cannot be raised because %s', async (_, answer, error) => {
     const test = await openedWithEnded()
     test.api.labLimit.mockImplementationOnce(() => answer())
     await test.session.again(stopped.id, 1800)
     await settle()
     expect(test.api.labRunStart).not.toHaveBeenCalled()
     expect(test.state()).toMatchObject({ starting: null, limitS: 600, dismissed: [], runs: [{ id: stopped.id }] })
-    expect(test.state().error).not.toBe('')
+    expect(test.state().error).toBe(error)
   })
   it('keeps the raised limit when its start is refused', async () => {
     const test = await openedWithEnded()
@@ -1153,7 +1153,7 @@ describe('runs of the emulated chip', () => {
     expect(test.state().shown?.id).toBe('one')
   })
   const ended = (more: Parameters<typeof chipRun>[0]) => chipRun({ ...progress, ended: '2026-12-25T12:10:00Z', ...more })
-  it('stays an entry until its own detail is there, and then has its row in the same step', async () => {
+  async function firmwareAwaitingDetail() {
     const test = setup({ showsResults: false })
     test.server.firmware = [chipRun(progress)]
     await settle()
@@ -1163,14 +1163,25 @@ describe('runs of the emulated chip', () => {
     test.server.details.set('fw-one', { run: done })
     const seen: boolean[] = []
     test.session.subscribe(() => { const { firmware, endedFirmware } = test.state(); seen.push(firmware.some(run => run.state === 'running') !== endedFirmware.has('one')) })
+    return { test, seen }
+  }
+  it('keeps the running entry while the detail cannot be retrieved', async () => {
+    const { test } = await firmwareAwaitingDetail()
     await wait(10_500)
     expect(test.state().firmware).toMatchObject([{ id: 'fw-one', state: 'running' }])
-    await wait(4000)
+    expect(test.state().endedFirmware.has('one')).toBe(false)
+  })
+  it('replaces the running entry with its ended row in one step', async () => {
+    const { test, seen } = await firmwareAwaitingDetail()
+    await wait(14_500)
     expect(test.state().endedFirmware.get('one')).toMatchObject({ status: 'unknown', work: { state: 'done' } })
     expect(test.state().becameResult.get('fw-one')).toBe('one')
     expect(test.spoken.at(-1)).toBe('Recorded start, 1200 s, is done.')
     expect(seen).not.toContain(false)
-    await wait(3000)
+  })
+  it('retains the ended row after the running entry leaves the list', async () => {
+    const { test } = await firmwareAwaitingDetail()
+    await wait(17_500)
     expect(test.state().firmware).toEqual([])
     expect(test.state().endedFirmware.has('one')).toBe(true)
   })

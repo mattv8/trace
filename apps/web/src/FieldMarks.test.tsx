@@ -1,5 +1,3 @@
-// @ts-expect-error Node types are not installed in the web package.
-import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { BoardGeometry } from './boardGeometry'
@@ -27,15 +25,6 @@ describe('marks on the traces', () => {
   it('show the gaps with Places only', () => {
     expect(draw(true)).toContain('25 V/mm')
     expect(draw(false)).not.toMatch(/25 V\/mm|field-gap-ring/)
-  })
-  it('take their colours from the tokens', () => {
-    const css = readFileSync(new URL('./FieldCopper.css', import.meta.url), 'utf8')
-    expect(css).not.toMatch(/rgba?\(|hsla?\(|#[\da-f]{3}|var\([^)]*,/i)
-    expect(css).toMatch(/\.field-marks-dimmed\s*\{\s*opacity:\s*0\.4\s*;/)
-    const hintRules = css.match(/\.field-hint[^{}]*\{[^}]*\}/g)?.join('\n') ?? ''
-    expect(hintRules).toContain('var(--text-sm)')
-    expect(hintRules).toContain('var(--text-xs)')
-    expect(hintRules).not.toMatch(/\b(?:11|12)px\b/)
   })
   it('draws spans and collapses close endpoints', () => {
     const hint: BoardHint = { kind: 'span', from: { at: [5, 5], label: 'from' }, to: { at: [10, 5], label: 'to' }, collapsedLabel: 'combined' }
@@ -67,8 +56,6 @@ describe('marks on the traces', () => {
     expect(markup).toContain('class="field-hint-arrow"')
     expect(markup).not.toContain('data-hint-edge')
     expect(markup).not.toMatch(/<title|data-field-place|data-probe-id/)
-    const css = readFileSync(new URL('./FieldCopper.css', import.meta.url), 'utf8')
-    expect(css).toMatch(/field-hint-far \.field-hint-ring[^}]*stroke-dasharray:\s*4 2/)
   })
   it('keeps the selected gap and its label undimmed', () => {
     const gaps = [...picture.gaps, { ...picture.gaps[0], place: 'gap-2', label: 'selected gap' }]

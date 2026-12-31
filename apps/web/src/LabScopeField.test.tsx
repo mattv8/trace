@@ -1,5 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { createElement, type PointerEvent } from 'react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { ReactNode } from 'react'
+import { flushSync } from 'react-dom'
+import { createRoot, type Root } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import * as boardHint from './boardHint'
 import { createFieldClock } from './fieldClock'
@@ -8,28 +10,32 @@ import type { LabReport } from './lab'
 import { LabScope } from './LabScope.tsx'
 import { clockInUnit, isFieldOf, scopeRecord } from './LabScopeField'
 import { channelOf, initialSetup, shownSignals } from './labChannels'
-import { signalButtons } from './LabScopeChannels'
 import { ScopeMeasurements, ScopeReadout } from './LabScopeReadout'
 import { ScopeSpectrum } from './LabScopeSpectrum'
 import { scopeUnits } from './labScope'
+import { createTestPage } from './reactTestPage'
 
-let scopeChannels: Parameters<typeof import('./LabScopeChannels').ScopeChannels>[0]
-vi.mock('./LabScopeChannels', async importOriginal => {
-  const actual = await importOriginal<typeof import('./LabScopeChannels')>()
-  return { ...actual, ScopeChannels: (props: typeof scopeChannels) => {
-    scopeChannels = props
-    return createElement(actual.ScopeChannels, props)
-  } }
-})
+const page = createTestPage()
+let root: Root | undefined
+function mount(element: ReactNode) {
+  for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+  vi.stubGlobal('document', { ...page.globals.document, removeEventListener: () => {} })
+  const document = page.globals.document as { createElement: (...args: string[]) => { style: object; all(): { nodeName: string }[] }; createElementNS: (...args: string[]) => { style: object; all(): { nodeName: string }[] } }
+  for (const key of ['createElement', 'createElementNS'] as const) {
+    const create = document[key]
+    vi.spyOn(document, key).mockImplementation((...args) => {
+      const node = create(...args)
+      Object.assign(node.style, { setProperty: () => {} })
+      if (args[0] === 'select') Object.defineProperty(node, 'options', { get: () => node.all().filter(child => child.nodeName === 'OPTION') })
+      return node
+    })
+  }
+  root = createRoot(page.place as unknown as Element)
+  flushSync(() => root!.render(element))
+}
+afterEach(async () => { root?.unmount(); root = undefined; page.place.childNodes = []; await page.someTasks(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 it('connects readout, measurements and spectrum rows to their signal hints', () => {
-  const actual = boardHint.boardHintProps
-  const handlers: ReturnType<typeof actual>[] = []
-  const spy = vi.spyOn(boardHint, 'boardHintProps').mockImplementation((...args) => {
-    const result = actual(...args)
-    handlers.push(result)
-    return result
-  })
   const channel = channelOf({ name: 'v:J1.1', unit: 'V', values: [0, 1, 0] }, 1)
   const signals = shownSignals({ ...initialSetup([], []), channels: [channel] }, {
     x: [0, 1, 2], traces: [{ name: channel.trace, unit: 'V', values: [0, 1, 0] }], axis: 's',
@@ -41,22 +47,20 @@ it('connects readout, measurements and spectrum rows to their signal hints', () 
   const view = { window: [0, 2] as [number, number], whole: [0, 2] as [number, number], shortest: 1, isZoomed: false }
   const common = { signals, hintStore: store, hintOf, units }
   const readout = { ...common, clock: createFieldClock(), view, hint: '', waiting: [] }
-  renderToStaticMarkup(<ScopeReadout {...readout} cursorB={null} />)
-  renderToStaticMarkup(<ScopeReadout {...readout} cursorB={1} />)
-  renderToStaticMarkup(<ScopeMeasurements {...common} window={[0, 2]} />)
-  renderToStaticMarkup(<ScopeSpectrum {...common} window={[0, 2]} width={800} />)
-  expect(handlers).toHaveLength(4)
-  for (const handler of handlers) {
+  mount(<><ScopeReadout {...readout} cursorB={null} /><ScopeReadout {...readout} cursorB={1} />
+    <ScopeMeasurements {...common} window={[0, 2]} /><ScopeSpectrum {...common} window={[0, 2]} width={800} /></>)
+  const rows = page.place.all().filter(node => node.text.includes('v:J1.1') && !!node.handlers?.onPointerEnter && ['DIV', 'TR'].includes(node.nodeName))
+  expect(rows).toHaveLength(4)
+  for (const row of rows) {
     const currentTarget = {}
-    handler.onPointerEnter({ pointerType: 'touch', currentTarget } as PointerEvent<HTMLElement>)
+    row.handlers.onPointerEnter({ pointerType: 'touch', currentTarget })
     expect(store.get()).toBeNull()
-    handler.onPointerEnter({ pointerType: 'pen', currentTarget } as PointerEvent<HTMLElement>)
+    row.handlers.onPointerEnter({ pointerType: 'pen', currentTarget })
     expect(store.get()).toBe(hint)
     expect(hintOf).toHaveBeenLastCalledWith('v:J1.1', 1)
-    handler.onPointerCancel({ currentTarget } as PointerEvent<HTMLElement>)
+    row.handlers.onPointerCancel({ currentTarget })
     expect(store.get()).toBeNull()
   }
-  spy.mockRestore()
 })
 
 it('marks only linked readout rows, including waiting rows', () => {
@@ -85,26 +89,19 @@ const trace = (id: string, report_name: string | null) => ({ id, label: `V5 at $
 const plain = (html: string) => html.replaceAll('\u00a0', ' ')
 
 it('links operating point rows by unique report name, leaving unlinked traces alone', () => {
-  const actual = boardHint.boardHintProps
-  const rows: ReturnType<typeof actual>[] = []
-  const spy = vi.spyOn(boardHint, 'boardHintProps').mockImplementation((...args) => {
-    const result = actual(...args)
-    rows.push(result)
-    return result
-  })
-  try {
-    const base = testView({ traces: [trace('v:J2.1', 'load')], channels: [] })
-    const field = { ...base, result: { ...base.result!, axis: { unit: 's', from: 0, to: 0 } } }
-    const op = { ...report, x: [0], traces: report.traces.map(item => ({ ...item, values: [item.values[0]] })) }
-    const html = renderToStaticMarkup(<LabScope report={op} field={field} general />)
-    expect(html).toContain('id="lab-op-values"')
-    const event = { pointerType: 'mouse', currentTarget: {} } as PointerEvent<HTMLElement>
-    rows[0].onPointerEnter(event)
-    expect(field.hint.get()).toMatchObject({ kind: 'pads', pins: [['J2', '1']] })
-    field.hint.clear()
-    rows[1].onPointerEnter(event)
-    expect(field.hint.get()).toBeNull()
-  } finally { spy.mockRestore() }
+  const base = testView({ traces: [trace('v:J2.1', 'load')], channels: [] })
+  const field = { ...base, result: { ...base.result!, axis: { unit: 's', from: 0, to: 0 } } }
+  const op = { ...report, x: [0], traces: report.traces.map(item => ({ ...item, values: [item.values[0]] })) }
+  mount(<LabScope report={op} field={field} general />)
+  const rows = page.place.all().filter(node => node.nodeName === 'TR' && node.handlers?.onPointerEnter)
+  const event = { pointerType: 'mouse', currentTarget: {} }
+  const linked = rows.find(row => row.text.includes('load'))!
+  const unlinked = rows.find(row => row.text.includes('inner'))!
+  linked.handlers.onPointerEnter(event)
+  expect(field.hint.get()).toMatchObject({ kind: 'pads', pins: [['J2', '1']] })
+  field.hint.clear()
+  unlinked.handlers.onPointerEnter(event)
+  expect(field.hint.get()).toBeNull()
 })
 
 describe('the shared clock', () => {
@@ -168,10 +165,12 @@ describe('LabScope beside a board', () => {
 
   it('keeps traces of the report that no pad shows', () => {
     expect(html).toContain('1 more signal')
-    expect(signalButtons(scopeChannels.others, scopeChannels.setup.others, true).traces.map(item => item.name)).toEqual(['inner'])
     expect(html).not.toMatch(/<\/svg>(?:<span[^>]*>)?load</)
-    expect(scopeChannels.hintOf?.('load')).toMatchObject({ kind: 'pads', pins: [['J2', '1']] })
-    expect(scopeChannels.hintOf?.('inner')).toBeNull()
+    mount(<LabScope report={report} field={field} general />)
+    const more = page.place.all().find(node => node.handlers?.id as unknown === 'lab-more-signals')!
+    flushSync(() => more.handlers.onClick())
+    expect(page.place.text).toContain('inner')
+    expect(page.place.all().some(node => node.handlers?.['data-channel-trace'] as unknown === 'load')).toBe(false)
   })
 
   it('shows the visible part of the field view', () => {

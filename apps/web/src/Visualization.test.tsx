@@ -1,21 +1,23 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import type { FieldData } from './fieldData'
 import { testSummary, testView } from './fieldTestView'
 import type { FieldView } from './useFieldView'
 import { Visualization, visualizationValue } from './Visualization'
+import { availableQuantities } from './useFieldView'
 
-vi.mock('./fieldPicture', async original => ({ ...await original<object>(), fieldHeights: () => [-1, -0.5, 0, 0.5, 1] }))
-vi.mock('./useFieldView', async original => ({ ...await original<object>(), availableQuantities: () => ['voltage-drop', 'current-density'] }))
-
-const data = { header: testSummary } as unknown as FieldData
+const data = {
+  header: { ...testSummary, nets: {}, impedance: [], places: [] },
+  copper: [{ potential: [1], density: [1] }],
+  magnetic: [{ heights_mm: [-1, -0.5, 0, 0.5, 1] }],
+} as unknown as FieldData
 const html = (field: FieldView, tab: 'PCB' | '3D' = 'PCB', hasKicad = true) => renderToStaticMarkup(<Visualization field={field} tab={tab} hasKicad={hasKicad} />)
 const row = (markup: string, name: string) => markup.match(new RegExp(`<label[^>]*data-field-layer="${name}".*?</label>`))![0]
 
 describe('the visualization', () => {
   it('says that memory left out the electric stress, and keeps the plain reason for the rest', () => {
     const omitted = { ...testSummary, limits: { ...testSummary.limits, availability: { electric_field: { state: 'omitted' as const, reason: 'memory' } } } }
-    const markup = html(testView({ summary: omitted, data }))
+    const markup = html(testView({ summary: omitted, data: { ...data, magnetic: [] } }))
     expect(row(markup, 'electric-stress')).toContain('Not calculated: not enough memory.')
     expect(row(markup, 'magnetic-field')).toContain('Not in this result.')
   })
@@ -30,7 +32,7 @@ describe('the visualization', () => {
     expect(markup).toContain('role="radiogroup" aria-label="Visualization"')
   })
   it('says which quantities are not in this result', () => {
-    const markup = html(testView({ data }))
+    const markup = html(testView({ data: { ...data, magnetic: [] } }))
     expect(row(markup, 'magnetic-field')).toContain('Not in this result.')
     expect(row(markup, 'magnetic-field')).toContain('disabled=""')
     expect(row(markup, 'voltage-drop')).not.toContain('disabled=""')
@@ -60,6 +62,12 @@ describe('the visualization', () => {
     expect(off).not.toContain('field-slice')
     expect(off).not.toContain('field-scale')
   })
+})
+
+it('derives available quantities from actual result data', () => {
+  const empty = { ...data, copper: [], magnetic: [] }
+  expect(availableQuantities(empty)).toEqual([])
+  expect(availableQuantities(data)).toEqual(['voltage-drop', 'current-density', 'magnetic-field'])
 })
 
 describe('the settings of a result', () => {

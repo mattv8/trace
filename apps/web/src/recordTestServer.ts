@@ -1,5 +1,5 @@
 import type { FirmwareEvent, FirmwareMark } from './firmwareLive'
-import { lastEvents, type RecordSource } from './pinRecord'
+import type { RecordSource } from './pinRecord'
 
 const EVENTS_PER_PAGE = 512
 const EVENTS_PER_MARK = 4096
@@ -15,12 +15,20 @@ export function recordServer(events: FirmwareEvent[]): RecordSource & { requests
     const index = events.findIndex(event => event.at_ns >= ns)
     return index < 0 ? events.length : index
   }
+  const stateBefore = (end: number): FirmwareEvent[] => {
+    const state: FirmwareEvent[] = []
+    for (const event of events.slice(0, end)) {
+      const index = state.findIndex(previous =>
+        previous.kind === event.kind && (previous.gpio ?? previous.pin) === (event.gpio ?? event.pin))
+      if (index < 0) state.push(event)
+      else state[index] = event
+    }
+    return state
+  }
   const marks = (): FirmwareMark[] => {
     const result: FirmwareMark[] = []
-    let state: FirmwareEvent[] = []
     for (let seq = EVENTS_PER_MARK; seq <= events.length; seq += EVENTS_PER_MARK) {
-      state = lastEvents(events.slice(seq - EVENTS_PER_MARK, seq), state)
-      result.push({ seq, at_ns: events[seq - 1].at_ns, state })
+      result.push({ seq, at_ns: events[seq - 1].at_ns, state: stateBefore(seq) })
     }
     return result
   }
@@ -30,7 +38,7 @@ export function recordServer(events: FirmwareEvent[]): RecordSource & { requests
     from: async ns => {
       requests.push(`from ${ns}`)
       const start = firstAt(ns)
-      return { ...page(start), state: lastEvents(events.slice(0, start)) }
+      return { ...page(start), state: stateBefore(start) }
     },
     marks: async ({ fromNs, toNs }) => {
       requests.push(`marks ${fromNs} ${toNs}`)

@@ -53,14 +53,24 @@ describe('layout canvas decisions', () => {
     expect(layerOpacity('F.Cu', 'B.Cu', false)).toBe(0.2)
     expect(layerOpacity('Edge.Cuts', 'B.Cu', false)).toBe(1)
     expect(layerOpacity('B.Cu', 'B.Cu', true)).toBe(0.18)
+    expect(layerOpacity('F.Paste', null, false)).toBe(0.6)
+    expect(layerOpacity('F.Cu', null, false)).toBe(1)
+    expect(layerOpacity('B.Cu', 'B.Cu', false)).toBe(1)
+    expect(layerOpacity('Edge.Cuts', null, true)).toBe(0.18)
   })
   it('snaps only within the screen-space threshold', () => {
     expect(snapPoint({ x: 1, y: 1 }, [{ x: 2, y: 1 }], 4)).toEqual({ x: 2, y: 1 })
     expect(snapPoint({ x: 1, y: 1 }, [{ x: 4, y: 1 }], 4)).toEqual({ x: 1, y: 1 })
+    expect(snapPoint({ x: 1, y: 1 }, [{ x: 3, y: 1 }], 4)).toEqual({ x: 3, y: 1 })
+    expect(snapPoint({ x: 1, y: 1 }, [{ x: 2, y: 1 }, { x: 1.5, y: 1 }], 4)).toEqual({ x: 1.5, y: 1 })
+    expect(snapPoint({ x: 1, y: 1 }, [], 4)).toEqual({ x: 1, y: 1 })
   })
   it('keeps selected labels and hides oversized others', () => {
     expect(labelVisible(false, true, 100, 1)).toBe(true)
     expect(labelVisible(true, false, 100, 1)).toBe(false)
+    expect(labelVisible(false, false, 1, 100)).toBe(false)
+    expect(labelVisible(true, false, 1, 1)).toBe(true)
+    expect(labelVisible(true, false, 2, 1)).toBe(false)
   })
 })
 
@@ -107,6 +117,9 @@ describe('layout canvas rendering', () => {
   })
   it('uses all net tracks when every track layer is hidden', () => {
     expect(netShapes(board, 'GND', makeView()).tracks).toEqual(board.tracks)
+    const mixed = { ...board, tracks: [...board.tracks, { net: 'GND', layer: 'F.Cu', width: 0.2, d: 'visible' }, { net: 'VCC', layer: 'F.Cu', width: 0.2, d: 'other' }] }
+    expect(netShapes(mixed, 'GND', makeView()).tracks.map(track => track.d)).toEqual(['visible'])
+    expect(netShapes(mixed, 'GND', makeView({ focus: 'B.Cu' })).tracks).toEqual(mixed.tracks.slice(0, 2))
   })
 })
 

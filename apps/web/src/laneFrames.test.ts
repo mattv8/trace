@@ -12,8 +12,12 @@ describe('lane frames', () => {
   it('matches automatic, limited, manual and mixed lane ranges', () => {
     const a = signal('a', [0, 2, 8, 10])
     const b = signal('b', [-1, 1, 3, 4])
-    expect(frames([lane([a])])[0].range).toEqual([-0.15999999999999992, 2.16])
-    expect(frames([lane([a])], [0, 1], [{ trace: 'a', value: 4 }, { trace: 'a', value: 50 }])[0].range).toEqual([-0.31999999999999984, 4.32])
+    const automatic = frames([lane([a])])[0].range
+    expect(automatic[0]).toBeCloseTo(-0.16)
+    expect(automatic[1]).toBeCloseTo(2.16)
+    const limited = frames([lane([a])], [0, 1], [{ trace: 'a', value: 4 }, { trace: 'a', value: 50 }])[0].range
+    expect(limited[0]).toBeCloseTo(-0.32)
+    expect(limited[1]).toBeCloseTo(4.32)
     expect(frames([lane([a], { ...AUTOMATIC, perDivision: 1 })])[0].range).toEqual([-1, 3])
     const mixed = frames([lane([a, b])])[0]
     expect(mixed.range[0]).toBeCloseTo(-1.24)

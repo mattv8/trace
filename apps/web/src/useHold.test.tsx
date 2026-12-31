@@ -1,75 +1,82 @@
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { PointerEvent } from 'react'
 import type { HumanIoPart } from './firmwareLive'
+import { createTestPage } from './reactTestPage'
 import { useHold } from './useHold'
 
-vi.mock('react', () => ({
-  useRef: (value: unknown) => ({ current: value }),
-  useEffect: () => {},
-}))
-
 const part: HumanIoPart = { ref: 'SW1', kind: 'button', label: 'Boot', mcu: 'U1', gpio: 0, net: null, active: 0, released: 1, pull: null, via: null, strap: false, traced: true, reason: null }
+let root: Root | undefined
+afterEach(() => {
+  if (root) act(() => root?.unmount())
+  root = undefined
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
 
-function pointer(pointerType: string) {
-  return { pointerType, button: 0, pointerId: 1, preventDefault: vi.fn(), currentTarget: { focus: vi.fn(), setPointerCapture: vi.fn() } } as unknown as PointerEvent<HTMLElement>
+function mount() {
+  const page = createTestPage()
+  Object.assign(page.globals.document, { removeEventListener: () => {} })
+  for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const onPress = vi.fn()
+  const onRelease = vi.fn()
+  function Button() {
+    return <button {...useHold({ part, reason: '', onPress, onRelease })}>Boot</button>
+  }
+  root = createRoot(page.place as unknown as Element)
+  act(() => root!.render(<Button />))
+  const button = page.place.all().find(node => node.nodeName === 'BUTTON')!
+  const event = { pointerType: 'touch', button: 0, pointerId: 1, preventDefault: vi.fn(), currentTarget: { focus: vi.fn(), setPointerCapture: vi.fn() } }
+  return { button, event, onPress, onRelease }
 }
 
-afterEach(() => vi.useRealTimers())
-
 describe('useHold', () => {
-  it('cancels a touch before the hold delay without sending anything', () => {
+  it('waits for a touch hold and releases on pointer up', () => {
     vi.useFakeTimers()
-    const onPress = vi.fn()
-    const onRelease = vi.fn()
-    const handlers = useHold({ part, reason: '', onPress, onRelease })
-    const event = pointer('touch')
-    handlers.onPointerDown?.(event)
-    vi.advanceTimersByTime(40)
-    handlers.onPointerCancel?.(event)
-    vi.advanceTimersByTime(80)
+    const { button, event, onPress, onRelease } = mount()
+    act(() => button.handlers.onPointerDown(event))
+    act(() => vi.advanceTimersByTime(79))
     expect(onPress).not.toHaveBeenCalled()
-    expect(onRelease).not.toHaveBeenCalled()
-    expect(event.preventDefault).not.toHaveBeenCalled()
-    expect(event.currentTarget.setPointerCapture).not.toHaveBeenCalled()
+    act(() => vi.advanceTimersByTime(1))
+    expect(onPress).toHaveBeenCalledWith(part)
+    act(() => button.handlers.onPointerUp(event))
+    expect(onRelease).toHaveBeenCalledWith('SW1')
+  })
+
+  it('cancels a pending hold and releases an active hold on unmount', () => {
+    vi.useFakeTimers()
+    const { button, event, onPress, onRelease } = mount()
+    act(() => button.handlers.onPointerDown(event))
+    act(() => button.handlers.onPointerCancel(event))
+    act(() => vi.advanceTimersByTime(80))
+    expect(onPress).not.toHaveBeenCalled()
+    act(() => button.handlers.onPointerDown(event))
+    act(() => vi.advanceTimersByTime(80))
+    act(() => root!.unmount())
+    root = undefined
+    expect(onRelease).toHaveBeenCalledOnce()
+    expect(onRelease).toHaveBeenCalledWith('SW1')
   })
 
   it('presses and releases a short touch tap', () => {
     vi.useFakeTimers()
-    const onPress = vi.fn()
-    const onRelease = vi.fn()
-    const handlers = useHold({ part, reason: '', onPress, onRelease })
-    const event = pointer('touch')
-    handlers.onPointerDown?.(event)
-    vi.advanceTimersByTime(40)
-    handlers.onPointerUp?.(event)
+    const { button, event, onPress, onRelease } = mount()
+    act(() => button.handlers.onPointerDown(event))
+    act(() => button.handlers.onPointerUp(event))
     expect(onPress).toHaveBeenCalledOnce()
     expect(onRelease).toHaveBeenCalledOnce()
-    vi.advanceTimersByTime(80)
+    act(() => vi.advanceTimersByTime(80))
     expect(onPress).toHaveBeenCalledOnce()
   })
 
-  it('presses a held touch after the delay and releases it', () => {
-    vi.useFakeTimers()
-    const onPress = vi.fn()
-    const onRelease = vi.fn()
-    const handlers = useHold({ part, reason: '', onPress, onRelease })
-    const event = pointer('touch')
-    handlers.onPointerDown?.(event)
-    vi.advanceTimersByTime(79)
-    expect(onPress).not.toHaveBeenCalled()
-    vi.advanceTimersByTime(1)
+  it('presses a mouse immediately and captures its pointer', () => {
+    const { button, event, onPress, onRelease } = mount()
+    const mouse = { ...event, pointerType: 'mouse' }
+    act(() => button.handlers.onPointerDown(mouse))
     expect(onPress).toHaveBeenCalledWith(part)
-    handlers.onPointerUp?.(event)
+    expect(mouse.currentTarget.setPointerCapture).toHaveBeenCalledWith(1)
+    act(() => button.handlers.onPointerUp(mouse))
     expect(onRelease).toHaveBeenCalledWith('SW1')
-  })
-
-  it('presses mouse input immediately and captures the pointer', () => {
-    const onPress = vi.fn()
-    const handlers = useHold({ part, reason: '', onPress, onRelease: vi.fn() })
-    const event = pointer('mouse')
-    handlers.onPointerDown?.(event)
-    expect(onPress).toHaveBeenCalledWith(part)
-    expect(event.preventDefault).toHaveBeenCalled()
-    expect(event.currentTarget.setPointerCapture).toHaveBeenCalledWith(1)
   })
 })
