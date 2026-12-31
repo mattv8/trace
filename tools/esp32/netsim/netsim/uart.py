@@ -16,7 +16,6 @@ from typing import Any
 MAX_PENDING = 65536
 # The ROM reset banner starts a boot episode; the other boot lines do not.
 BOOT_PREFIXES = (b"rst:0x", b"ets ", b"boot:0x")
-BOOT_MARKERS = frozenset({"reset-banner", "boot-banner"})
 CLASS_BOOT = "boot"
 Classifier = Callable[[bytes], tuple[str, dict[str, Any]]]
 
@@ -137,8 +136,10 @@ class UartLink:
                     self._ended = True
                 break  # the end of file: the emulator closed its serial socket
             pending += chunk
-            while b"\n" in pending:
-                raw, pending = pending.split(b"\n", 1)
+            pos = 0
+            while (end := pending.find(b"\n", pos)) != -1:
+                raw = pending[pos:end]
+                pos = end + 1
                 if discarding:
                     discarding = False
                 elif raw.strip() and len(raw) <= MAX_PENDING:
@@ -147,6 +148,7 @@ class UartLink:
                     # with an earlier stamp than its own cutoff.
                     with self._lock:
                         self._lines.append(UartLine(cls, virtual_ms, fields, len(raw), time.monotonic()))
+            pending = pending[pos:]
             if len(pending) > MAX_PENDING:
                 pending = b""
                 discarding = True

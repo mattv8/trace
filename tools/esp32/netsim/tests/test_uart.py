@@ -114,6 +114,21 @@ def test_the_reader_keeps_classified_lines_in_order():
         link.close()
 
 
+def test_dense_short_lines_keep_classification_order():
+    near, far = socket.socketpair()
+    link = UartLink(near, lambda raw: ("reply", {"value": raw.decode()}))
+    raw_lines = [b"x", b"rst:0x1", b"y", b"ets boot"] * 1000
+    try:
+        far.sendall(b"\n".join(raw_lines) + b"\n")
+        lines = _collect(link, len(raw_lines))
+        assert [(line.cls, line.virtual_ms, line.fields) for line in lines] == [
+            classify_line(raw, lambda value: ("reply", {"value": value.decode()})) for raw in raw_lines
+        ]
+    finally:
+        far.close()
+        link.close()
+
+
 def test_a_line_longer_than_the_limit_is_dropped_whole():
     near, far = socket.socketpair()
     link = UartLink(near, _classifier)

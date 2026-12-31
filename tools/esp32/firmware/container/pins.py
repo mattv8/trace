@@ -130,16 +130,3 @@ def wheel_source(
     if arch == "arm64" and tool_wheels.get(file_name) == digest:
         return "tool"
     return None
-
-
-def check_wheel(
-    file_name: str,
-    digest: str,
-    firmware_pins: dict[tuple[str, str], str],
-    arch: str,
-    tool_wheels: dict[str, str],
-) -> str | None:
-    """None when the wheel is pinned; otherwise the reason it is refused."""
-    if wheel_source(file_name, digest, firmware_pins, arch, tool_wheels) is None:
-        return f"{file_name}: sha256 {digest} is not pinned"
-    return None

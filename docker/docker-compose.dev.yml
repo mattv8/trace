@@ -29,12 +29,12 @@ services:
       retries: 12
 
   web:
-    build:
+    build: &trace-build
       context: ..
       dockerfile: docker/Dockerfile
       args:
         TRACE_RELEASE: local
-    image: trace:local
+    image: &trace-image trace:local
     restart: unless-stopped
     command: ["sh", "-c", "tracecad accounts migrate && exec tracecad serve --sim-worker --host 0.0.0.0 --port 8300"]
     environment:
@@ -79,12 +79,8 @@ services:
           path: ../uv.lock
 
   worker:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-      args:
-        TRACE_RELEASE: local
-    image: trace:local
+    build: *trace-build
+    image: *trace-image
     restart: unless-stopped
     command: ["tracecad", "cad-worker"]
     environment:
@@ -118,12 +114,8 @@ services:
           path: ../uv.lock
 
   sim-worker:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-      args:
-        TRACE_RELEASE: local
-    image: trace:local
+    build: *trace-build
+    image: *trace-image
     restart: unless-stopped
     command: ["tracecad", "sim-worker"]
     environment:
@@ -157,12 +149,8 @@ services:
           path: ../uv.lock
 
   firmware-worker:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-      args:
-        TRACE_RELEASE: local
-    image: trace:local
+    build: *trace-build
+    image: *trace-image
     restart: unless-stopped
     command: ["tracecad", "firmware-worker"]
     environment:
@@ -201,12 +189,8 @@ services:
 
   # Runs firmware. For more or fewer emulators, set TRACE_EMULATORS in docker/.env and repeat the command at the top.
   emulator:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-      args:
-        TRACE_RELEASE: local
-    image: trace:local
+    build: *trace-build
+    image: *trace-image
     # The service ends after each run on purpose, so every run gets a fresh container.
     restart: unless-stopped
     deploy:
