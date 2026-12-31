@@ -26,7 +26,7 @@ Open **3D View**. In **Inspect**, choose a run under **Simulation** and **Voltag
 
 If memory runs short, a quantity that cannot fit says "Not calculated: not enough memory." Other quantities without data still say "Not in this result." A check of one net or one time window uses less memory. When a picture expires, its places and checks stay readable. For many results at once, ask your agent to use `lab_fields_batch`.
 
-Hover or focus a row in **Places** or **Connections** to highlight it on the board. The view does not move. Select **Play** to follow current in **Lab**, **Layout** or **3D View**. Turn off **Peak over run** to play.
+Hover or focus a row in **Places** or **Connections** to highlight it on the board. The view does not move. Select **Play** to follow current in **Lab**, **Layout** or **3D View**. Turn off **Peak over run** to play. Playback and scrubbing appear only when the selected visualization varies over time or along a sweep. Impedance uses board geometry and does not vary as playback advances, so it has no time controls.
 
 ![The example board showing voltage-drop results in 3D View, with Inspect open at Simulation, Visualization and Places and the 3V3 drop highlighted from U3.2 to U1.3](shot:results)
 
