@@ -147,6 +147,12 @@ export function BoardModel({
 
   const { clock, display, channels, place = null, peak: isPeak = false } = field ?? {}
   useEffect(() => {
+    scene?.setModelVisibility(tab === '3D'
+      ? { board: display?.board ?? true, components: display?.components ?? true }
+      : { board: true, components: true })
+  }, [scene, tab, display?.board, display?.components])
+
+  useEffect(() => {
     if (!scene) return
     const isDrawn = picture && clock && display && !picture.missing
     scene.show(isDrawn ? {

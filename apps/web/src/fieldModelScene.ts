@@ -12,13 +12,13 @@ import { besideTrack, facingLayer, layerStrength, sliceHeight, type BoardSide } 
 import { ResultLayers, type LayerColours } from './fieldModelLayers'
 import { BoardMarks, type MarksHintContext, type MarksLens, type MarksShown } from './fieldModelMarks'
 import { flowMotion, framesInView, type Frames } from './flowMarks'
+import { DRAG_THRESHOLD_PX } from './geometry'
 
 const MM = 1000
 const MOVE_MS = 250
 /** Dashes alone do not need every frame of the screen. */
 const DASH_FRAME_MS = 30
 const LONGEST_STEP_S = 0.1
-const CLICK_PIXELS = 4
 const REACH_PIXELS = { fine: 12, coarse: 22 }
 const TRACK_REACH_PIXELS = 5
 const LEAST_PART_OPACITY = 0.45
@@ -30,6 +30,7 @@ const directions = { top: [0, 1, 1e-4], bottom: [0, -1, -1e-4], corner: [0.35, 1
 /** A chosen place closer than this to the edge of the canvas is moved to its middle. */
 const PLACE_MARGIN_PIXELS = 40
 export type LookFrom = keyof typeof directions
+export interface PartsShown { board: boolean; components: boolean }
 
 /** Everything that decides how results lie on the model. Null shows KiCad's model alone. */
 export interface ResultsShown extends MarksShown {
@@ -65,6 +66,7 @@ export class BoardScene {
   private readonly radius: number
   private readonly lens = { uPixelRatio: { value: 1 }, uCanvasHeight: { value: 1 }, uMmPerPixel: { value: 1 } }
   private shown: ResultsShown | null = null
+  private modelVisibility: PartsShown = { board: true, components: true }
   private layers: ResultLayers | null = null
   private stopClock: (() => void) | null = null
   private readonly frames: Frames
@@ -148,6 +150,12 @@ export class BoardScene {
 
   // --- What is shown -------------------------------------------------------------------------------------------------------------------
 
+  setModelVisibility(next: PartsShown): void {
+    if (next.board === this.modelVisibility.board && next.components === this.modelVisibility.components) return
+    this.modelVisibility = { ...next }
+    this.invalidate()
+  }
+
   show(next: ResultsShown | null): void {
     const before = this.shown
     this.shown = next
@@ -212,7 +220,7 @@ export class BoardScene {
     const isMoved = this.isCameraMoved || this.side === null
     this.drawnFrom.copy(this.camera.matrixWorld)
     if (!this.shown || !this.layers) {
-      this.model.useOriginal()
+      this.model.useOriginal(this.modelVisibility)
       this.renderer.autoClear = true
       this.renderer.render(this.scene, this.camera)
       this.side = this.sideInView
@@ -393,7 +401,7 @@ export class BoardScene {
   private readonly release = (event: PointerEvent) => {
     const { pressed } = this
     this.leave(event)
-    const isClick = pressed?.id === event.pointerId && Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) < CLICK_PIXELS
+    const isClick = pressed?.id === event.pointerId && Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) < DRAG_THRESHOLD_PX
     this.clickedWith = isClick ? event.pointerType : null
   }
 
@@ -494,8 +502,6 @@ function createRenderer(): THREE.WebGLRenderer {
   }
 }
 
-interface PartsShown { board: boolean; components: boolean }
-
 /** KiCad's model: as it is, or as board and parts with few draw calls that can be translucent. */
 class ModelParts {
   private merged: { board: THREE.Group; components: THREE.Group; materials: THREE.Material[] } | null = null
@@ -559,8 +565,9 @@ class ModelParts {
     return this.merged
   }
 
-  useOriginal(): void {
-    this.original.visible = true
+  useOriginal(shown: PartsShown = { board: true, components: true }): void {
+    this.original.visible = shown.board || shown.components
+    for (const node of this.nodes) node.visible = this.isBoard(node) ? shown.board : shown.components
     if (this.merged) this.merged.board.visible = this.merged.components.visible = false
   }
 
