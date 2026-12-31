@@ -82,3 +82,53 @@ test('rejects raw HTML and non-shot images', () => {
     assert.throws(() => build(root), /shot/i)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
+
+function renderConnect(source) {
+  const root = fixture()
+  try {
+    writeFileSync(join(root, 'content/connect.md'), source)
+    build(root)
+    return readFileSync(join(root, 'dist/docs/connect/index.html'), 'utf8')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+}
+
+test('gives each fenced block under one heading a unique code hook', () => {
+  const page = renderConnect('# Connect\n\n## Step\n\n```text\none\n```\n\n```text\ntwo\n```\n\n![Guide](shot:connect)\n')
+  const hooks = [...page.matchAll(/data-code-block="([^"]+)"/g)].map(match => match[1])
+  assert.equal(hooks.length, 2)
+  assert.equal(new Set(hooks).size, 2)
+})
+
+test('marks each screenshot link with its shot id', () => {
+  const page = renderConnect('# Connect\n\n![Connection guide](shot:connect)\n')
+  assert.equal([...page.matchAll(/<a class="docs-shot" data-shot="connect"/g)].length, 2)
+})
+
+test('wraps the Next list in a docs-next section', () => {
+  const page = renderConnect('# Connect\n\n![Guide](shot:connect)\n\n## Next\n\n- [Connect](/docs/connect/)\n')
+  assert.match(page, /<section id="docs-next">\s*<h2 id="next">Next<\/h2>\s*<ul>/)
+})
+
+test('rejects duplicate headings', () => {
+  assert.throws(() => renderConnect('# Connect\n\n## Step\n\n## Step\n\n![Guide](shot:connect)\n'), /duplicate or empty heading/i)
+})
+
+test('escapes alt text', () => {
+  const page = renderConnect('# Connect\n\n![Say "hi" <b>](shot:connect)\n')
+  assert.match(page, /alt="Say &quot;hi&quot; &lt;b&gt;"/)
+  assert.doesNotMatch(page, /alt="Say "hi"/)
+})
+
+test('rejects screenshot ids outside the slug pattern', () => {
+  assert.throws(() => renderConnect('# Connect\n\n![Guide](shot:Bad_Slug)\n'), /invalid shot/i)
+})
+
+test('requires a page title', () => {
+  assert.throws(() => renderConnect('Start here.\n\n![Guide](shot:connect)\n'), /missing title/i)
+})
+
+test('escapes script tags inside fenced code blocks', () => {
+  const page = renderConnect('# Connect\n\n```html\n<script>alert(1)</script>\n```\n\n![Guide](shot:connect)\n')
+  assert.match(page, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/)
+  assert.doesNotMatch(page, /<script>alert/)
+})
