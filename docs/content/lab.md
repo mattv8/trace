@@ -22,6 +22,8 @@ The **Testbench** picker groups release and diagnostic benches. Diagnostic runs 
 
 Open the completed run under **Simulation results**. The line above the board counts its checks. In this example, all seven passed, but the models are still unverified. **Lab checks**, below the board, shows the value, allowed range and margin of each check. Select **Run details** to open the engine, model corrections, neutral parameter notes and limitations in **Inspect**. Warnings and notices about the run stay above the board. The copper overlay requires a routed board and a general circuit simulation. Hover or focus a channel, readout row, measurement, spectrum row, or place in **Scope** or **Places** to highlight the probed pad, field point, or difference span on the board beside it (**Traces** or **3D model**). Hovering or focusing a row under **Simulation results** previews that run's Scope places, connections, and one Place with its calculated value, or its declared probes before fields are calculated. The preview switches no result, moves no board and starts no calculation.
 
+On a wide screen, a waveform puts **Board** beside **Scope**, with **Places** below them; on a very wide screen all three sit side by side. A compact operating-point result puts **Places** below **Scope**, beside **Board**. On a narrower screen the panels stack.
+
 In **Run details**, check **Packaged device models** and the **Models** table for provenance.
 Each packaged device lists its **Pins**. A terminal can cover several pads on one net, and
 **Control pins** names the pins that set its behavior. Some behavioral models are unverified;
@@ -31,7 +33,7 @@ Open **About this circuit model** to inspect **Ports without device behavior**.
 **Boundary** and **Pin map only** identify connections, not simulated loads or
 switches. **Bench loads and sources** lists the selected bench's declared inputs.
 
-![Circuit Lab showing the door-command run at the nominal corner, with hovering its row in Simulation results highlighting Scope places, connections and the 3V3 drop on the board beside the scope](shot:lab)
+![The door-command result with Board beside Scope and calculated copper Places below](shot:lab)
 
 The result summary line shows an `N above rating` badge when a steady load is above a published continuous rating, and **Exploratory** when a signal generator drives the run. An exploratory run is not a qualification pass. A delay check names its crossing, with the threshold and direction for each signal. An override outside a part's published range is flagged above the board, and a neutral parameter note sits in **Run details**. A device whose calculated current is above its continuous rating gets a loading advisory, which is a calculation, not a failure. Protection parts include the Taiwan Semiconductor SMF6.0A, `smf6_0a_tsc`. Ask your agent to read a model's limitations at a pinned release with `model_inspect`.
 
