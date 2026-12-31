@@ -362,10 +362,6 @@ def test_control_command_validation(command, valid):
     assert execution.valid_command(command) is valid
 
 
-def test_guard_forwards_analog_commands():
-    assert "[IA]*)" in (ROOT / "tracecad/firmware/guard.sh").read_text()
-
-
 def test_realtime_enables_live_analog():
     expected = ['-machine', 'esp32,trace-end-ns=100', '-smp', '2', '-display', 'none', '-monitor', 'none',
                 '-accel', 'tcg,tb-size=128', '-icount', 'shift=3,align=off,sleep=off', '-seed', '1', '-rtc',
@@ -759,9 +755,9 @@ def test_the_guard_confirms_no_pause_of_an_emulator_that_works(tmp_path):
 
 
 def test_the_guard_hands_on_inputs_and_the_exit_status(guarded):
-    say(guarded, b"I 4 1\nK\nI 9 1\n")
+    say(guarded, b"I 4 1\nK\nA 32 3300\nI 9 1\n")
     assert guarded.wait(timeout=10) == 3
-    assert (guarded.work / "lines").read_text() == "I 4 1\nI 9 1\n"
+    assert (guarded.work / "lines").read_text() == "I 4 1\nA 32 3300\nI 9 1\n"
     last = (guarded.work.parent / "tmp" / "lab.clock").read_bytes()
     assert (guarded.work / "lab.clock").read_bytes() == last
 

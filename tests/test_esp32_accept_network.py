@@ -353,9 +353,22 @@ def test_a_run_is_launched_with_the_plan_the_manifest_gives(world, monkeypatch):
                and plan.ntp_silent is False for plan in plans)
 
 
-def test_observation_files_store_the_canonical_form_in_their_own_directory(world):
-    configure(world, observations=loose(world["config"]["observations"].encode("utf-8")).decode("utf-8"))
-    result = accept(world)
+@pytest.fixture(scope="module")
+def loose_observation_run(tmp_path_factory):
+    root = tmp_path_factory.mktemp("loose-observation-run")
+    runs_root = root / "runs-root"
+    runs_root.mkdir()
+    shared_world = build_world(root)
+    configure(shared_world, observations=loose(shared_world["config"]["observations"].encode("utf-8")).decode("utf-8"))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv(runs.RUNS_ENVIRONMENT, raising=False)
+        patch.setattr(runs, "RUNS_ROOT", runs_root)
+        result = accept(shared_world)
+    return shared_world, result
+
+
+def test_observation_files_store_the_canonical_form_in_their_own_directory(loose_observation_run):
+    world, result = loose_observation_run
     canonical = observation_bytes(suite_digest_of_world(world))
     digest = hashlib.sha256(canonical).hexdigest()
     observations = world["home"] / "projects" / PROJECT / "firmware-observations"
@@ -370,9 +383,8 @@ def suite_digest_of_world(world):
     return suite_digest(world["build"].parent)
 
 
-def test_each_scenario_lists_one_observation_digest_per_run(world):
-    configure(world, observations=loose(world["config"]["observations"].encode("utf-8")).decode("utf-8"))
-    result = accept(world)
+def test_each_scenario_lists_one_observation_digest_per_run(loose_observation_run):
+    world, result = loose_observation_run
     digest = hashlib.sha256(observation_bytes(suite_digest_of_world(world))).hexdigest()
     assert stored_record(world, result)["scenarios"][0]["observations_sha256"] == [digest] * 3
 

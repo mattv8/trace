@@ -422,7 +422,10 @@ def test_refresh_rotates_and_is_audited(client, identity_db):
     assert len(rows) == 1 and rows[0]["target_type"] == "grant"
 
 
-def test_lost_response_retry_replays_same_rotation_within_grace(client, identity_db):
+def test_lost_response_retry_replays_same_rotation_within_grace(client, identity_db, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(oauth, "time", SimpleNamespace(monotonic=lambda: 100.0))
     issued = _issue_tokens(client, identity_db)
     client_id = issued["client_id"]
     first = issued["tokens"]["refresh_token"]
@@ -449,12 +452,18 @@ def test_retry_after_successor_used_revokes_strictly(client, identity_db):
     assert _refresh(client, client_id, third["refresh_token"]).status_code == 400
 
 
-def test_retry_after_grace_expiry_revokes(client, identity_db):
+def test_retry_after_grace_expiry_revokes(client, identity_db, monkeypatch):
+    from types import SimpleNamespace
+
+    clock = [100.0]
+    monkeypatch.setattr(oauth, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     issued = _issue_tokens(client, identity_db)
     client_id = issued["client_id"]
     first = issued["tokens"]["refresh_token"]
     rotated = _refresh(client, client_id, first).json()
-    oauth._rotations.clear()  # grace window elapsed
+    clock[0] = 100.0 + oauth.RETRY_GRACE_SECONDS - 0.001
+    assert _refresh(client, client_id, first).json() == rotated
+    clock[0] = 100.0 + oauth.RETRY_GRACE_SECONDS
     late = _refresh(client, client_id, first)
     assert late.status_code == 400 and late.json()["error"] == "invalid_grant"
     assert oauth.authenticate(identity_db, _mcp_request(rotated["access_token"])) is None

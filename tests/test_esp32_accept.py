@@ -244,6 +244,13 @@ def read_record(world, digest):
     return evidence.parse((world.evidence_dir() / f"{digest}.json").read_text(encoding="utf-8"))
 
 
+@pytest.fixture(scope="module")
+def default_pulse_run(tmp_path_factory):
+    shared_world = build_world(tmp_path_factory.mktemp("default-pulse-run"))
+    before = shared_world.store.inspect(PROJECT)
+    return shared_world, run_accept(shared_world), before
+
+
 def test_pulse_command_refuses_a_build_without_a_record(world):
     (world.build / "build.json").unlink(missing_ok=True)
     with pytest.raises(ValueError, match="build record"):
@@ -392,9 +399,8 @@ def assembled_image_sha(build, tmp_path):
     return hashlib.sha256((tmp_path / "expected.bin").read_bytes()).hexdigest()
 
 
-def test_three_good_runs_store_a_passing_record(world):
-    before = world.store.inspect(PROJECT)
-    result = run_accept(world)
+def test_three_good_runs_store_a_passing_record(default_pulse_run):
+    world, result, before = default_pulse_run
     assert result.gate.passed and result.gate.blockers == []
     assert result.gate.gate == "firmware-pulses"
     assert result.stored and result.outcomes == ["ended"] * 3
@@ -412,8 +418,8 @@ def test_three_good_runs_store_a_passing_record(world):
     assert all(scenario["pin_trace_available"] for scenario in item["scenarios"])
 
 
-def test_interventions_are_the_environment_declarations_and_name_the_image(world):
-    result = run_accept(world)
+def test_interventions_are_the_environment_declarations_and_name_the_image(default_pulse_run):
+    world, result, _ = default_pulse_run
     record = read_record(world, result.record_sha256)
     assert [(item.id, item.kind) for item in record.interventions] == [
         ("synthetic-efuse", "environment"), ("rng-seed", "environment"), ("icount", "environment"),
@@ -888,8 +894,9 @@ def test_refusals_launch_nothing(world, change):
     assert not world.evidence_dir().exists()
 
 
-def test_result_names_the_fixture_source_commit_as_unverified(world):
-    assert run_accept(world).source_commit_verified is False
+def test_result_names_the_fixture_source_commit_as_unverified(default_pulse_run):
+    _, result, _ = default_pulse_run
+    assert result.source_commit_verified is False
 
 
 # cli.py is not in this static list: its `esp32` commands import the firmware modules inside the command function (the

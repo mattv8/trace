@@ -29,8 +29,19 @@ from tracecad.circuits.garage.rmt import pulses
 from tracecad.cli import example
 from tracecad.cosim import Drive
 
-pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 SCENARIOS = ("startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash", "decay", "handover")
+
+
+@pytest.fixture(autouse=True)
+def require_ngspice_for_solver_tests(request):
+    if request.node.originalname in {
+        "test_scenario_options_match_qualification_scenarios",
+        "test_no_drive_deck_matches_pre_change_baseline",
+        "test_equivalent_drive_deck_matches_capture",
+    }:
+        return
+    if not shutil.which("ngspice"):
+        pytest.skip("requires ngspice")
 
 
 def test_scenario_options_match_qualification_scenarios():

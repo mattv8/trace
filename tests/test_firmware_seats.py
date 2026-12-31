@@ -1020,10 +1020,13 @@ def test_health_idle_and_during_a_run(shared, reception, emulator):
     ends = threading.Event()
     running = threading.Thread(target=lambda: _until(ends, backend, shared))
     running.start()
-    wait_for_pid(emulator)
-    wait_until(lambda: is_healthy(shared, process))
-    ends.set()
-    running.join(timeout=20)
+    try:
+        wait_for_pid(emulator)
+        wait_until(lambda: is_healthy(shared, process))
+    finally:
+        ends.set()
+        running.join(timeout=20)
+    assert not running.is_alive()
 
 
 def _until(ends, backend, shared):

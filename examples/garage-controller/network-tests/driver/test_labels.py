@@ -1,14 +1,10 @@
 """Every label, class and row the judge looks for is what the real driver code writes.
 
-The judge's expectations are read from its source, and each one is produced through the real view, classifier, writer
+The judge's expectations are read from the loaded module, and each one is produced through the real view, classifier, writer
 and HTTP and discovery builders. The end-to-end press case also runs the judge itself, with a stub for the host's
 Check type, since the driver's environment has no host package."""
 
 import json
-import sys
-import types
-from collections import namedtuple
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -17,27 +13,9 @@ from netsim.context import RESET_BANNER
 from netsim.observations import Observer
 from netsim.peer import Message
 from netsim.uart import classify_line
-from test_drift import judge_constants
+from test_drift import load_judge
 
-SUITE = Path(__file__).resolve().parents[2] / "network"
 DISCOVERY_PAYLOAD = b'{"name": "Garage door"}'
-
-
-def judge_module(monkeypatch):
-    """The suite's judge, with Check from the host's package (or a stand-in when that package is not installed)."""
-    try:
-        from tracecad.esp32.suite import Check
-    except ImportError:
-        Check = namedtuple("Check", "name status detail")
-        stub = types.ModuleType("tracecad.esp32.suite")
-        stub.Check = Check
-        for name in ("tracecad", "tracecad.esp32"):
-            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-        monkeypatch.setitem(sys.modules, "tracecad.esp32.suite", stub)
-    module = types.ModuleType("judge_under_test")
-    source = (SUITE / "judge.py").read_bytes()
-    exec(compile(source, str(SUITE / "judge.py"), "exec"), module.__dict__)  # noqa: S102 - the suite's own judge
-    return module
 
 
 def written(tmp_path, produce):
@@ -55,9 +33,10 @@ def receipt(topic, payload):
     return Message(topic, payload, 0, False, received_at=0.5)
 
 
-def test_the_press_receipt_is_labelled_as_a_press(tmp_path):
-    rows = written(tmp_path, lambda observer: observer.mqtt(receipt(judge_constants()["PRESS_TOPIC"], b"door")))
-    assert rows[1]["topic"] == judge_constants()["PRESS_TOPIC"]
+def test_the_press_receipt_is_labelled_as_a_press(tmp_path, monkeypatch):
+    topic = load_judge(monkeypatch).PRESS_TOPIC
+    rows = written(tmp_path, lambda observer: observer.mqtt(receipt(topic, b"door")))
+    assert rows[1]["topic"] == topic
     assert rows[1]["payload"] is None
 
 
@@ -80,7 +59,7 @@ def test_a_real_press_after_the_reconnect_fails_no_press_observed(tmp_path, monk
         observer.mqtt(receipt(entities.PRESS, b"door"))
 
     rows = written(tmp_path, produce)
-    judge = judge_module(monkeypatch)
+    judge = load_judge(monkeypatch)
     run = SimpleNamespace(rows=rows, ntp_silent=False, actions=(), firmware_version="1.1.0")
     checks = {check.name: check.status for check in judge.judge("broker-restart", run)}
     assert checks["no-press-observed-after-reconnect"] == "fail"

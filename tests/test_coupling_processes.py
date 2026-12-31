@@ -157,9 +157,12 @@ class _HangingBench(_BenchProbe):
         with tempfile.TemporaryDirectory() as folder, subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(300)"], cwd=folder,
         ) as solver:
-            self._ledger.with_suffix(".busy").write_text(json.dumps({
+            busy = self._ledger.with_suffix(".busy")
+            pending = self._ledger.with_suffix(".busy.tmp")
+            pending.write_text(json.dumps({
                 "worker": os.getpid(), "solver": solver.pid, "scratch": tempfile.gettempdir(), "folder": folder,
             }))
+            os.replace(pending, busy)
             try:
                 solver.wait(timeout=WAIT_S)
             finally:
@@ -279,7 +282,7 @@ def test_unneeded_process_reply_leaves_report_and_counts_unchanged(monkeypatch, 
 def test_stop_while_a_moved_pad_is_solving_ends_the_crew(monkeypatch, tmp_path):
     from tracecad.sim.allowance import Ended, interruptible
 
-    monkeypatch.setattr(corner, "_MOVED_LIMIT_S", 4.0)
+    monkeypatch.setattr(corner, "_MOVED_LIMIT_S", WAIT_S)
     ledger = tmp_path / "solves"
     started = ledger.with_suffix(".busy")
 

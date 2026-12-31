@@ -181,7 +181,7 @@ def test_note_write_waits_for_project_lock(identity_db, tmp_path, monkeypatch, o
             self.conn = conn
 
         def execute(self, query, *args):
-            if "FOR UPDATE" in query:
+            if "for update" in " ".join(query.lower().split()):
                 backend.append(self.conn.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"])
                 entered.set()
             return self.conn.execute(query, *args)
@@ -207,26 +207,29 @@ def test_note_write_waits_for_project_lock(identity_db, tmp_path, monkeypatch, o
             except (FileNotFoundError, PermissionError):
                 outcome.append("denied")
 
-    with connect(identity_db, write=True) as conn:
-        conn.execute("SELECT id FROM projects WHERE id=%s FOR UPDATE", (project_id,))
-        if operation == "edit":
-            conn.execute("UPDATE projects SET state='archived' WHERE id=%s", (project_id,))
-        else:
-            conn.execute("DELETE FROM project_members WHERE project_id=%s AND user_id='editor'", (project_id,))
-        thread = threading.Thread(target=change)
-        thread.start()
-        waited = entered.wait(2)
-        if waited:
+    thread = threading.Thread(target=change)
+    try:
+        with connect(identity_db, write=True) as conn:
+            conn.execute("SELECT id FROM projects WHERE id=%s FOR UPDATE", (project_id,))
+            if operation == "edit":
+                conn.execute("UPDATE projects SET state='archived' WHERE id=%s", (project_id,))
+            else:
+                conn.execute("DELETE FROM project_members WHERE project_id=%s AND user_id='editor'", (project_id,))
+            thread.start()
+            assert entered.wait(5)
             deadline = time.monotonic() + 5
             with connect(identity_db) as observer:
                 while time.monotonic() < deadline:
                     if observer.execute("SELECT cardinality(pg_blocking_pids(%s)) AS count",
                                         (backend[0],)).fetchone()["count"]:
                         break
+                    time.sleep(0.01)
                 else:
                     pytest.fail("note write did not wait for the project row")
-    thread.join(10)
-    assert waited
+    finally:
+        if thread.ident is not None:
+            thread.join(10)
+            assert not thread.is_alive(), "note writer did not terminate"
     assert outcome == ["denied"]
     with connect(identity_db, write=True) as conn:
         conn.execute("UPDATE projects SET state='active' WHERE id=%s", (project_id,))
@@ -282,6 +285,7 @@ def test_note_transaction_holds_project_lock(identity_db, tmp_path, monkeypatch,
     finally:
         release.set()
         thread.join(10)
+        assert not thread.is_alive(), "note writer did not terminate"
     assert outcome == ["ok"]
 
 

@@ -2,7 +2,6 @@ import base64
 import hashlib
 import json
 import threading
-import time
 
 import pytest
 from cryptography.exceptions import InvalidSignature
@@ -128,21 +127,35 @@ def test_faults_change_one_semantic(uploader, fault, expected):
     assert delta == expected
 
 
-def test_discovery_collects_late_extra(tmp_path, configs):
+def test_discovery_collects_late_extra(tmp_path, configs, monkeypatch):
     pki.generate(tmp_path, "TraceNet")
     state = secrets.load(tmp_path)
     ha = BrokerPeer("broker", 8883, state.ca, state.ha, topics=SUBSCRIPTIONS)
     ha._messages.extend(Message(topic, json.dumps(config).encode(), 0, True) for topic, config in configs.items())
 
+    waiting = threading.Event()
+    wait = ha._condition.wait
+
+    def observe_wait(timeout=None):
+        waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(ha._condition, "wait", observe_wait)
+
     def later():
-        time.sleep(0.05)
+        if not waiting.wait(5):
+            return
         with ha._condition:
             ha._messages.append(Message("homeassistant/button/extra/config", b"{}", 0, True))
             ha._condition.notify_all()
 
     thread = threading.Thread(target=later)
     thread.start()
-    result = discovery(ha, 0.15)
-    thread.join()
+    try:
+        result = discovery(ha, 0.15)
+    finally:
+        waiting.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
     assert len(result) == 10
     assert any("extra" in problem for problem in validate_discovery(result))

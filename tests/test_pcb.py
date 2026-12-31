@@ -20,6 +20,20 @@ FOOTPRINT = '''(footprint "R" (version 20240108) (generator pcbnew)
 '''
 
 
+def nodes(root, kind):
+    return [item for item in root if isinstance(item, list) and item and str(item[0]) == kind]
+
+
+def descendants(root, kind):
+    return [node for item in root if isinstance(item, list) for node in (
+        ([item] if item and str(item[0]) == kind else []) + descendants(item, kind)
+    )]
+
+
+def fields(root):
+    return {str(item[0]): item[1:] for item in root if isinstance(item, list) and item}
+
+
 def design():
     return {
         "name": "test", "width": 20, "height": 10, "layers": 2,
@@ -94,13 +108,14 @@ def test_ground_plane_zone(tmp_path, monkeypatch, layers, net, expected):
     zones = [part for part in root if isinstance(part, list) and part and str(part[0]) == "zone"]
     assert bool(zones) is expected
     if expected:
-        zone = sexpdata.dumps(zones[0])
-        assert '(net_name "GND")' in zone
-        assert '(layer "In1.Cu")' in zone
-        assert '(connect_pads yes (clearance 0.2))' in zone
-        assert '(min_thickness 0.2)' in zone
-        assert '(island_removal_mode 0)' in zone
-        assert '(polygon (pts (xy 0 0) (xy 20.0 0) (xy 20.0 10.0) (xy 0 10.0)))' in zone
+        zone = fields(zones[0])
+        assert zone["net_name"] == ["GND"]
+        assert zone["layer"] == ["In1.Cu"]
+        assert str(zone["connect_pads"][0]) == "yes"
+        assert fields(zone["connect_pads"])["clearance"] == [0.2]
+        assert zone["min_thickness"] == [0.2]
+        assert fields(zone["fill"])["island_removal_mode"] == [0]
+        assert [xy[1:] for xy in descendants(zone["polygon"], "xy")] == [[0, 0], [20, 0], [20, 10], [0, 10]]
 
 
 @pytest.mark.parametrize("layers", [2, 4])
@@ -112,9 +127,14 @@ def test_design_keepout_emits_all_copper_rule_area(tmp_path, monkeypatch, layers
     dest = tmp_path / "board"
     generate_pcb(board, dest)
     text = dest.read_text()
-    assert '(layers "*.Cu")' in text
-    assert '(keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed) (copperpour not_allowed) (footprints not_allowed))' in text
-    assert '(xy 7.0 1.0)' in text and '(xy 9.0 4.0)' in text
+    root = sexpdata.loads(text)
+    [zone] = [zone for zone in nodes(root, "zone") if nodes(zone, "keepout")]
+    assert fields(zone)["layers"] == ["*.Cu"]
+    assert {key: str(value[0]) for key, value in fields(nodes(zone, "keepout")[0]).items()} == {
+        key: "not_allowed" for key in ("tracks", "vias", "pads", "copperpour", "footprints")
+    }
+    points = [point[1:] for point in descendants(zone, "xy")]
+    assert [7, 1] in points and [9, 4] in points
     generate_pcb(board, dest)
     assert dest.read_text() == text
 
@@ -142,10 +162,11 @@ def test_plane_cutout_is_pour_only_and_not_a_routing_obstacle(tmp_path, monkeypa
     assert not [f for f in findings if f["severity"] == "error"]
     root = sexpdata.loads(dest.read_text())
     zones = [p for p in root if isinstance(p, list) and p and str(p[0]) == "zone"]
-    rule = next(p for p in zones if "(keepout " in sexpdata.dumps(p))
-    text = sexpdata.dumps(rule)
-    assert '(layer "In1.Cu")' in text
-    assert '(keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))' in text
+    rule = next(p for p in zones if nodes(p, "keepout"))
+    assert fields(rule)["layer"] == ["In1.Cu"]
+    assert {key: str(value[0]) for key, value in fields(nodes(rule, "keepout")[0]).items()} == {
+        "tracks": "allowed", "vias": "allowed", "pads": "allowed", "copperpour": "not_allowed", "footprints": "allowed",
+    }
     assert [p for p in root if isinstance(p, list) and p and str(p[0]) in {"segment", "via"}] == [
         p for p in original if isinstance(p, list) and p and str(p[0]) in {"segment", "via"}
     ]
@@ -207,10 +228,10 @@ def test_real_footprints_are_routed_and_deterministic(tmp_path, monkeypatch):
     text = first.read_text()
     assert text == second.read_text()
     assert "/unsafe/model.wrl" not in text
-    assert '(size 1 1)' in text
-    assert '(segment ' in text
-    assert '"JOIN"' in text
-    sexpdata.loads(text)
+    root = sexpdata.loads(text)
+    assert any(node[1:] == [1, 1] for node in descendants(root, "size"))
+    assert nodes(root, "segment")
+    assert any(node[-1] == "JOIN" for node in nodes(root, "net"))
 
 
 def test_thermal_stencil_does_not_isolate_underlying_copper(tmp_path, monkeypatch):
@@ -221,8 +242,10 @@ def test_thermal_stencil_does_not_isolate_underlying_copper(tmp_path, monkeypatc
     dest = tmp_path / "board"
     findings = generate_pcb({**design(), "layers": 4}, dest)
     assert not [f for f in findings if f["severity"] == "error"]
-    assert '(segment ' in dest.read_text()
-    assert '(layers "F.Paste" "F.Mask")' in dest.read_text()
+    root = sexpdata.loads(dest.read_text())
+    assert nodes(root, "segment")
+    assert any(len(node) == 3 and "F.Paste" in node[1:] and "F.Mask" in node[1:]
+               for node in descendants(root, "layers"))
 
 
 def test_blocked_route_reports_finding(tmp_path, monkeypatch):
@@ -232,7 +255,7 @@ def test_blocked_route_reports_finding(tmp_path, monkeypatch):
     dest = tmp_path / "board"
     findings = generate_pcb(board, dest)
     assert any(f["code"] == "route_blocked" for f in findings)
-    assert '(segment ' not in dest.read_text()
+    assert not nodes(sexpdata.loads(dest.read_text()), "segment")
 
 
 def test_missing_footprint_is_explicitly_approximate(tmp_path, monkeypatch):
@@ -255,7 +278,7 @@ def test_footprint_copper_graphics_are_not_routed(tmp_path, monkeypatch):
     dest = tmp_path / "board"
     findings = generate_pcb(design(), dest)
     assert any(f["code"] == "footprint_unavailable" for f in findings)
-    assert "(segment " not in dest.read_text()
+    assert not nodes(sexpdata.loads(dest.read_text()), "segment")
 
 
 def test_placement_outside_board_prevents_routing(tmp_path, monkeypatch):
@@ -265,7 +288,7 @@ def test_placement_outside_board_prevents_routing(tmp_path, monkeypatch):
     dest = tmp_path / "board"
     findings = generate_pcb(board, dest)
     assert any(f["code"] == "placement_out_of_bounds" for f in findings)
-    assert "(segment " not in dest.read_text()
+    assert not nodes(sexpdata.loads(dest.read_text()), "segment")
 
 
 def test_tracks_respect_kicad_default_edge_clearance(tmp_path, monkeypatch):
@@ -290,8 +313,8 @@ def test_four_layer_board_lists_inner_copper(tmp_path, monkeypatch):
     board["layers"] = 4
     dest = tmp_path / "board"
     generate_pcb(board, dest)
-    assert '"In1.Cu"' in dest.read_text()
-    assert '"In2.Cu"' in dest.read_text()
+    [layers] = nodes(sexpdata.loads(dest.read_text()), "layers")
+    assert {"In1.Cu", "In2.Cu"} <= {entry[1] for entry in layers[1:] if isinstance(entry, list)}
 
 
 def test_locator_hole_is_preserved_as_an_unconnected_obstacle(tmp_path, monkeypatch):
@@ -302,7 +325,7 @@ def test_locator_hole_is_preserved_as_an_unconnected_obstacle(tmp_path, monkeypa
     dest = tmp_path / "board"
     findings = generate_pcb(design(), dest)
     assert not [f for f in findings if f["severity"] == "error"]
-    assert dest.read_text().count("np_thru_hole") == 2
+    assert sum(str(pad[2]) == "np_thru_hole" for pad in descendants(sexpdata.loads(dest.read_text()), "pad")) == 2
 
 
 def test_assembly_reference_mode_preserves_fab_labels_and_polarity(tmp_path, monkeypatch):
@@ -316,9 +339,11 @@ def test_assembly_reference_mode_preserves_fab_labels_and_polarity(tmp_path, mon
     board["constraints"]["assembly_references_only"] = True
     dest = tmp_path / "board"
     generate_pcb(board, dest)
-    assert dest.read_text().count("(hide yes)") == 2
-    assert dest.read_text().count('"${REFERENCE}"') == 2
-    assert dest.read_text().count('fp_text user "+"') == 2
+    root = sexpdata.loads(dest.read_text())
+    assert sum(node[1:] == [sexpdata.Symbol("yes")] for node in descendants(root, "hide")) == 2
+    texts = descendants(root, "fp_text")
+    assert sum(text[2] == "${REFERENCE}" for text in texts) == 2
+    assert sum(str(text[1]) == "user" and text[2] == "+" for text in texts) == 2
 
 
 def test_courtyard_overlap_is_reported(tmp_path, monkeypatch):

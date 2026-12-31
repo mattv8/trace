@@ -74,14 +74,17 @@ def test_queue_delivery(identity_db, delivery, monkeypatch, kind):
 
     monkeypatch.setattr(notifications, "Thread", thread)
     monkeypatch.setattr(mail, "send_message", send)
-    if kind == "shared":
-        result = notifications.queue_project_shared(identity_db, **delivery, role="editor")
-    else:
-        result = notifications.queue_project_transferred(identity_db, **delivery)
-    assert result == "queued"
-    assert delivered.wait(5)
-    workers[0].join(5)
-    assert not workers[0].is_alive()
+    try:
+        if kind == "shared":
+            result = notifications.queue_project_shared(identity_db, **delivery, role="editor")
+        else:
+            result = notifications.queue_project_transferred(identity_db, **delivery)
+        assert result == "queued"
+        assert delivered.wait(5)
+    finally:
+        for worker in workers:
+            worker.join(5)
+            assert not worker.is_alive()
     assert messages[0][0] == delivery["recipient_email"]
     assert "https://example.com/#/projects/Board%20one" in messages[0][1].text
     with connect(identity_db) as conn:
@@ -127,10 +130,13 @@ def test_delivery_failure_releases_slot(identity_db, delivery, monkeypatch, capl
 
     monkeypatch.setattr(notifications, "Thread", thread)
     monkeypatch.setattr(mail, "send_message", fail)
-    assert notifications.queue_project_transferred(identity_db, **delivery) == "queued"
-    assert finished.wait(5)
-    workers[0].join(5)
-    assert not workers[0].is_alive()
+    try:
+        assert notifications.queue_project_transferred(identity_db, **delivery) == "queued"
+        assert finished.wait(5)
+    finally:
+        for worker in workers:
+            worker.join(5)
+            assert not worker.is_alive()
     assert "Project notification email delivery failed" in caplog.text
     assert "secret credential" not in caplog.text
     for _ in range(4):

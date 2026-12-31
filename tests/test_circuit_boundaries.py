@@ -15,8 +15,6 @@ MAY_NAME = {
     "cli.py": ("garage-controller",),  # the name of an example project
     # The registry lists the imported model.
     "circuits/registry.py": ("GARAGE",),
-    # This released limitation describes the source of the approximation.
-    "sim/devices/supervisor.py": ("Behavioural approximation based on the legacy garage model; not measured or qualified.",),
 }
 
 
@@ -120,20 +118,33 @@ def test_imports_stay_behind_the_registry():
 def test_generic_code_does_not_name_one_board():
     errors = []
     seen = set()
-    for path, tree, lines in sources():
+    for path, tree, _ in sources():
         seen.add(path)
-        imports = {
-            line
-            for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
-            for line in range(node.lineno, node.end_lineno + 1)
+        names = []
+        docstrings = {
+            id(node.body[0].value)
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and node.body and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant) and isinstance(node.body[0].value.value, str)
         }
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                names.append((node.lineno, node.id))
+            elif isinstance(node, ast.Attribute):
+                names.append((node.lineno, node.attr))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.append((node.lineno, node.name))
+            elif isinstance(node, ast.arg) or isinstance(node, ast.keyword) and node.arg is not None:
+                names.append((node.lineno, node.arg))
+            elif (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                  and id(node) not in docstrings and not re.search(r"\s", node.value)):
+                names.append((node.lineno, node.value))
         phrases = MAY_NAME.get(path, ())
         for phrase in phrases:
-            if not any(phrase in line for number, line in enumerate(lines, 1) if number not in imports):
+            if not any(phrase in name for _, name in names):
                 errors.append(f"{path} no longer names {phrase!r}; remove it from MAY_NAME.")
-        for number, line in enumerate(lines, 1):
-            if number in imports:
-                continue
+        for number, line in names:
             for phrase in phrases:
                 line = line.replace(phrase, "")
             if re.search("garage", line, re.IGNORECASE):

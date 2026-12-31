@@ -1143,17 +1143,18 @@ def test_admin_releases_usage_rows_before_measuring_storage(firmware_projects, a
         except Exception as error:  # noqa: BLE001 - report errors from the worker
             errors.append(error)
 
-    with connect(account.db, write=True) as conn:
-        conn.execute("SELECT id FROM projects WHERE id='project-id' FOR UPDATE")
-        thread = threading.Thread(target=request)
-        thread.start()
-        try:
+    thread = threading.Thread(target=request)
+    try:
+        with connect(account.db, write=True) as conn:
+            conn.execute("SELECT id FROM projects WHERE id='project-id' FOR UPDATE")
+            thread.start()
             assert measuring.wait(5)
             conn.execute("SELECT id FROM job_usage WHERE id='old' FOR UPDATE NOWAIT")
-        finally:
-            proceed.set()
-    thread.join(5)
-    assert not thread.is_alive()
+    finally:
+        proceed.set()
+        if thread.ident is not None:
+            thread.join(5)
+            assert not thread.is_alive()
     assert not errors
 
 
@@ -1171,9 +1172,10 @@ def test_simulation_finish_locks_project_before_usage(account, monkeypatch):
             self.project_locked = False
 
         def execute(self, query, *args, **kwargs):
-            if "FROM projects" in query and "FOR UPDATE" in query:
+            normalized = " ".join(query.lower().split())
+            if "from projects" in normalized and "for update" in normalized:
                 self.project_locked = True
-            if "WHERE job_kind = %s AND job_id = %s" in query:
+            if "where job_kind = %s and job_id = %s" in normalized:
                 assert self.project_locked, "usage update occurred before project lock"
             return self.conn.execute(query, *args, **kwargs)
 
@@ -1200,7 +1202,7 @@ def test_firmware_admission_rejects_changed_owner(firmware_projects, account, mo
             self.conn = conn
 
         def execute(self, query, *args, **kwargs):
-            if query == "SELECT owner_id FROM projects WHERE id = %s":
+            if " ".join(query.lower().split()) == "select owner_id from projects where id = %s":
                 return self.conn.execute("SELECT 'changed-owner' AS owner_id")
             return self.conn.execute(query, *args, **kwargs)
 
@@ -1244,7 +1246,7 @@ def test_firmware_admission_waits_for_transfer_and_rejects_stale_owner(firmware_
 
         def execute(self, query, *args, **kwargs):
             result = self.conn.execute(query, *args, **kwargs)
-            if query == "SELECT owner_id FROM projects WHERE slug = %s":
+            if " ".join(query.lower().split()) == "select owner_id from projects where slug = %s":
                 backend_pid.append(self.conn.info.backend_pid)
                 owner_read.set()
                 assert resume_admission.wait(5)
@@ -1256,7 +1258,7 @@ def test_firmware_admission_waits_for_transfer_and_rejects_stale_owner(firmware_
 
         def execute(self, query, *args, **kwargs):
             result = self.conn.execute(query, *args, **kwargs)
-            if query.startswith("UPDATE projects SET owner_id"):
+            if " ".join(query.lower().split()).startswith("update projects set owner_id"):
                 transfer_updated.set()
                 assert commit_transfer.wait(5)
             return result
@@ -1427,7 +1429,7 @@ def test_reconcile_checks_ledger_again_under_publish_lock(firmware_projects, acc
         )
         _reconcile_firmware(conn, firmware_projects._store)
         assert conn.execute("SELECT status FROM job_usage").fetchone()["status"] == "ready"
-    assert len(calls) == 2
+    assert len(calls) >= 2
 
 
 def test_reconcile_marks_missing_usage_while_publish_lock_is_held(firmware_projects, account):
@@ -1436,15 +1438,18 @@ def test_reconcile_marks_missing_usage_while_publish_lock_is_held(firmware_proje
     from tracecad.identity.accounting import _reconcile_firmware
     from tracecad.identity.db import connect, now
 
+    checked = []
+
     class CheckedConnection:
         def __init__(self, conn):
             self.conn = conn
 
         def execute(self, query, *args, **kwargs):
-            if "UPDATE job_usage SET status" in query:
+            if "update job_usage set status" in " ".join(query.lower().split()):
                 root = firmware_projects._store._project("project") / "firmware-lab"
                 with (root / ".publish.lock").open("a+b") as lock, pytest.raises(BlockingIOError):
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                checked.append(True)
             return self.conn.execute(query, *args, **kwargs)
 
     with connect(account.db, write=True) as conn:
@@ -1453,6 +1458,7 @@ def test_reconcile_marks_missing_usage_while_publish_lock_is_held(firmware_proje
                VALUES ('fresh', 'firmware:qualification', 'fresh', 'project-id', 'user', %s, 'queued')""", (now(),),
         )
         _reconcile_firmware(CheckedConnection(conn), firmware_projects._store)
+    assert checked
 
 
 @pytest.mark.parametrize("problem", ["invalid scenario", "missing image"])

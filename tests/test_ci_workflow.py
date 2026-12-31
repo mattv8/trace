@@ -15,7 +15,8 @@ def test_only_pull_request_runs_share_a_group_and_cancel_older_ones():
     text = WORKFLOW.read_text()
     block = re.search(r"^concurrency:\n((?:  .*\n)+)", text, re.MULTILINE)
     assert block is not None
-    assert block[1] == (
-        "  group: ci-${{ github.event.pull_request.number || github.run_id }}\n"
-        "  cancel-in-progress: true\n"
-    )
+    fields = dict(line.strip().split(": ", 1) for line in block[1].splitlines())
+    assert fields == {
+        "group": "ci-${{ github.event.pull_request.number || github.run_id }}",
+        "cancel-in-progress": "true",
+    }

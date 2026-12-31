@@ -102,8 +102,10 @@ def test_board_text_reads_as_stated_on_both_sides(tmp_path):
     assert {text[1] for text in texts} == {"3.3 V"}
     assert [part["at"] for part in parts] == [[10, 12, angle] for angle in (0, 270, 180, 90, 0, 90, 180, 270)]
     assert [part["layer"] for part in parts] == [["F.SilkS"]] * 4 + [["B.SilkS"]] * 4
-    assert ["mirror" in sexpdata.dumps(part["effects"]) for part in parts] == [False] * 4 + [True] * 4
-    assert all("(size 2.0 2.0) (thickness 0.3)" in sexpdata.dumps(part["effects"]) for part in parts)
+    effects = [{str(item[0]): item[1:] for item in part["effects"]} for part in parts]
+    assert [any(str(item) == "mirror" for item in effect.get("justify", [])) for effect in effects] == [False] * 4 + [True] * 4
+    fonts = [{str(item[0]): item[1:] for item in effect["font"]} for effect in effects]
+    assert all(font["size"] == [2, 2] and font["thickness"] == [0.3] for font in fonts)
     assert len({part["uuid"][0] for part in parts}) == len(labels)
 
 

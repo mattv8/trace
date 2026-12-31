@@ -318,7 +318,7 @@ def test_readiness_remains_available_during_write(monkeypatch, operation):
 
     def block():
         started.set()
-        release.wait(timeout=2)
+        release.wait()
         return {"ok": True}
 
     class BlockingStore(StubStore):

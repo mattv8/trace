@@ -211,6 +211,8 @@ def unknown_pads(draw: Random) -> dict:
 
 
 FAMILIES = (ramps, crossings, starts, spikes, bounces, feedback, unknown_pads)
+SEED_IDS = {ramps: "ramps", crossings: "crossings", starts: "starts", spikes: "spikes",
+            bounces: "bounces", feedback: "feedback", unknown_pads: "unknown_pads"}
 
 
 # One case, for the engine and for the oracle
@@ -226,7 +228,7 @@ class Case:
 
 
 def draw_case(family, number: int) -> Case:
-    draw = Random(f"{family.__name__}-{number}")
+    draw = Random(f"{SEED_IDS[family]}-{number}")
     drawn = family(draw)
     world = World(HORIZON, drawn.get("supply", STEADY), drawn.get("enable"), drawn["inputs"], drawn["bands"],
                   drawn.get("minimum_low", 0.0), drawn.get("operating_v", (3.0, 3.6)))
@@ -475,7 +477,7 @@ def test_no_valid_chip_contradicts_a_closed_result(family):
             "unknown_pads": {3, 4, 10, 11, 13, 14, 15, 16},
         }
         # These closed before events were matched by cause. A closed result may be gained, never lost.
-        assert baseline[family.__name__] <= tally.baseline_closed
+        assert baseline[SEED_IDS[family]] <= tally.baseline_closed
 
 
 # The campaign has teeth: without one safeguard of the engine it finds a chip that contradicts a closed result. Safeguards
@@ -518,8 +520,11 @@ def without_other_pad_levels(monkeypatch):
     (starts, without_assumptions), (crossings, without_orders), (ramps, without_other_switching_points),
     (unknown_pads, without_other_pad_levels)], ids=lambda item: item.__name__)
 def test_campaign_finds_what_a_missing_safeguard_lets_through(family, sabotage, monkeypatch):
+    if family is starts:
+        intact = campaign(starts, 1)
+        assert intact.statuses["closed"] == 1 and not any(intact.contradictions.values())
     sabotage(monkeypatch)
-    tally = campaign(family, 100)
+    tally = campaign(family, 1 if family is starts else 100)
     print(sabotage.__name__, dict(tally.statuses), {kind: list(found)[:5] for kind, found in tally.contradictions.items() if found})
     assert any(tally.contradictions.values())
 

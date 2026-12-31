@@ -474,10 +474,11 @@ def test_running_job_is_not_claimed_twice(tmp_path, monkeypatch):
     jobs = Jobs(store)
     jobs.submit("project", store.revision, "checks")
     entered, release = threading.Event(), threading.Event()
+    gate_results = []
 
     def worker(source, out, kind):
         entered.set()
-        assert release.wait(5)
+        gate_results.append(release.wait(5))
         return {"status": "ready", "findings": []}
 
     monkeypatch.setattr("tracecad.jobs.run_job", worker)
@@ -490,6 +491,7 @@ def test_running_job_is_not_claimed_twice(tmp_path, monkeypatch):
         release.set()
         thread.join(5)
     assert not thread.is_alive()
+    assert gate_results == [True]
 
 
 def test_layer_files_are_served_and_generation_findings_passed(tmp_path, monkeypatch):

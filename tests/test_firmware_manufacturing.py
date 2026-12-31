@@ -1,4 +1,5 @@
 import json
+import re
 import zipfile
 from contextlib import contextmanager
 from html import unescape
@@ -17,6 +18,12 @@ from tracecad.firmware.qualification import (
 from tracecad.firmware.service import Lab, ledger_for
 from tracecad.firmware.work import STOPPED
 from tracecad.jobs import Jobs
+
+
+def assert_escaped_literal(document, text):
+    entity = r"(?:&#\d+;|&#[xX][0-9a-fA-F]+;|&[A-Za-z][A-Za-z0-9]+;)"
+    pattern = "".join(re.escape(char) if char.isalnum() or char.isspace() else entity for char in text)
+    assert any(unescape(match.group()) == text for match in re.finditer(pattern, document))
 
 
 def test_clear_chips_pass_manufacturing_and_appear_safely(tmp_path, monkeypatch, clear_chip_library):
@@ -38,8 +45,8 @@ def test_clear_chips_pass_manufacturing_and_appear_safely(tmp_path, monkeypatch,
     assert gate["status"] == "eligible", gate["blockers"]
     checklist = (tmp_path / "manufacturing-checklist.md").read_text()
     assert "## Chips accepted from KiCad's library" in checklist
-    assert "Amplifier&#95;Operational" in checklist
-    assert "https&#58;&#47;&#47;example&#46;com" in checklist
+    assert "Amplifier_Operational" in unescape(checklist)
+    assert "https://example.com" in unescape(checklist)
     assert "## Chips accepted from KiCad" not in _checklist({"components": []}, revision, [])
 
 
@@ -189,9 +196,7 @@ def test_checklist_renders_reason_as_literal_text():
                               "non_programmable": {"mpn": "LM358", "reason": reason,
                                                    "source": "https://example.com/data.pdf"}}]}
     checklist = _checklist(design, "a" * 32, [])
-    assert "&#35; title &#124; &#96;code&#96;" in checklist
-    assert "&#91;link&#93;&#40;https&#58;&#47;&#47;example&#46;com&#41;" in checklist
-    assert "&#60;tag&#62;" in checklist
+    assert_escaped_literal(checklist, reason)
 
 
 def test_checklist_renders_source_as_literal_text():
@@ -200,8 +205,7 @@ def test_checklist_renders_source_as_literal_text():
                               "non_programmable": {"mpn": "LM358", "reason": "analog",
                                                    "source": source}}]}
     checklist = _checklist(design, "a" * 32, [])
-    assert "https&#58;&#47;&#47;example&#46;com&#47;a&#95;&#40;b&#41;" in checklist
-    assert "&#91;y&#93;&#38;z&#61;&#42;bold&#42;" in checklist
+    assert_escaped_literal(checklist, source)
 
 
 def test_checklist_states_when_no_non_programmable_declarations():

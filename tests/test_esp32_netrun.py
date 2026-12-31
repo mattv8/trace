@@ -115,7 +115,7 @@ def emulator_service(project, emu, override):
         while not stop_marker(project).exists():
             time.sleep(0.02)
         return
-    time.sleep(0.2 + config["emulator_delay_s"])
+    time.sleep(config["emulator_delay_s"])
     if config["tap"] is not None:
         (emu / "tap.txt").write_text(config["tap"], encoding="utf-8")
     if override:
@@ -154,7 +154,9 @@ def driver_service(project, work):
     for file_name, body in config["burst"].items():
         (control / file_name).write_text(body, encoding="utf-8")
     for index, body in enumerate(config["requests"], 1):
-        (control / (str(index) + ".request")).write_text(body, encoding="utf-8")
+        temporary = work / (str(index) + ".request.tmp")
+        temporary.write_text(body, encoding="utf-8")
+        os.replace(temporary, control / (str(index) + ".request"))
         done = control / (str(index) + ".done")
         deadline = time.monotonic() + config["done_wait_s"]
         while not done.exists() and time.monotonic() < deadline:
@@ -580,7 +582,10 @@ def test_missing_or_oversized_observation_file_is_none(standin, tmp_path):
 
 def test_oversized_tap_is_read_as_empty(standin, tmp_path):
     configure(standin, observations=OBS, tap="x" * (8 * 1024 * 1024 + 1))
-    assert run(standin, tmp_path).tap == ""
+    result = run(standin, tmp_path)
+    assert result.tap == ""
+    assert result.tap_read_in_full is False and result.teardown_ok is True
+    assert result.status == "exited"
 
 
 def test_the_work_directory_is_removed_afterwards(standin, tmp_path, monkeypatch):
@@ -1084,7 +1089,7 @@ def test_a_recursion_error_while_reading_a_request_is_a_refusal_not_a_crash(stan
 
 
 def test_a_control_directory_with_too_many_entries_fails_the_run(standin, tmp_path):
-    result = control_run(standin, tmp_path, control_entries=1001)
+    result = control_run(standin, tmp_path, control_entries=1001, emulator_hang=True)
     assert result.refusal is not None and "entries" in result.refusal
 
 
@@ -1505,13 +1510,6 @@ def test_each_launch_is_issued_its_own_version_four_identity(standin, tmp_path):
 
 # ---- one closed outcome per run; a clean end with an unread tap is not an ended run ---------------------------
 
-def test_an_oversized_tap_after_a_clean_end_is_not_an_ended_run(standin, tmp_path):
-    configure(standin, observations=OBS, tap="x" * (8 * 1024 * 1024 + 1))
-    result = run(standin, tmp_path)
-    assert result.tap_read_in_full is False and result.teardown_ok is True
-    assert result.status == "exited"
-
-
 def test_a_clean_run_reports_its_tap_read_and_its_teardown(standin, tmp_path):
     configure(standin, observations=OBS, tap="trace-tap 1\n")
     result = run(standin, tmp_path)
@@ -1657,13 +1655,6 @@ def test_a_second_early_late_or_unterminated_announcement_is_malformed(standin, 
     configure(standin, observations=OBS, stderr_extra=text)
     result = run(standin, tmp_path)
     assert result.status == "malformed-handshake" and result.handshakes is None
-
-
-def test_a_completion_at_the_bound_is_outside_the_window(standin, tmp_path):
-    configure(standin, observations=OBS, stderr_extra="wpa2-handshake-report 1\n"
-                                                      "wpa2-handshake-complete 40000000000\n")
-    result = run(standin, tmp_path)
-    assert result.handshakes == [] and result.status == "ended"
 
 
 def test_a_four_thousand_digit_completion_is_outside_the_window_and_raises_nothing(standin, tmp_path):

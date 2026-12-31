@@ -472,7 +472,7 @@ def test_every_case_is_launched_with_its_schedule_three_times(clean_fault_run):
 def test_a_case_with_an_unmodelled_write_fails_modelled_and_the_others_stay_listed(world):
     clean_taps(world)
     world.config["fault_texts"][SCHEDULES["A7-dig"]]["tap"] = fault_tap("reset=dig", unmodelled=True)
-    result = run_faults(world)
+    result = run_faults(world, cases=["A7-dig", "A8"])
     failed = next(item for item in result.scenarios if item.id == "A7-dig")
     assert not failed.passed
     assert any(check.name == "modelled" and check.status == "fail" for check in failed.checks)
@@ -485,7 +485,7 @@ def test_a_case_with_an_unmodelled_write_fails_modelled_and_the_others_stay_list
 def test_a_fault_that_did_not_fire_fails_fired(world):
     clean_taps(world)
     world.config["fault_texts"][SCHEDULES["A8"]]["tap"] = fault_tap(None)
-    result = run_faults(world)
+    result = run_faults(world, cases=["A8"])
     scenario = next(item for item in result.scenarios if item.id == "A8")
     assert any(check.name == "fired" and check.status == "fail" for check in scenario.checks)
 
@@ -493,7 +493,7 @@ def test_a_fault_that_did_not_fire_fails_fired(world):
 def test_a_run_with_two_fault_marks_fails_fired(world):
     clean_taps(world)
     world.config["fault_texts"][SCHEDULES["A6-pro"]]["tap"] = fault_tap("stall=pro", second_pair=True)
-    result = run_faults(world)
+    result = run_faults(world, cases=["A6-pro"])
     scenario = next(item for item in result.scenarios if item.id == "A6-pro")
     assert any(check.name == "fired" and check.status == "fail" for check in scenario.checks)
 
@@ -501,7 +501,7 @@ def test_a_run_with_two_fault_marks_fails_fired(world):
 def test_a_run_that_timed_out_is_not_complete(world):
     clean_taps(world)
     world.config["fault_variants"][SCHEDULES["A6-app"]] = "hang"
-    result = run_faults(world, wall_timeout_s=2.0)
+    result = run_faults(world, cases=["A6-app"], wall_timeout_s=2.0)
     assert "A6-app:timed-out" in result.outcomes
     scenario = next(item for item in result.scenarios if item.id == "A6-app")
     assert any(check.name == "complete" and check.status == "fail" for check in scenario.checks)
@@ -511,7 +511,7 @@ def test_a_run_that_timed_out_is_not_complete(world):
 def test_an_undecodable_tap_is_a_failing_check_not_an_exception(world):
     clean_taps(world)
     world.config["fault_texts"][SCHEDULES["A9-gpio-out"]]["tap"] = "garbage\n"
-    result = run_faults(world)
+    result = run_faults(world, cases=["A9-gpio-out", "A8"])
     scenario = next(item for item in result.scenarios if item.id == "A9-gpio-out")
     assert not scenario.passed and scenario.pin_trace_sha256 is None
     assert result.stored

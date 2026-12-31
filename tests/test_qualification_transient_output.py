@@ -93,14 +93,14 @@ def test_qualification_preserves_full_timing_windows_and_fails_closed_on_short_d
     early = power_transition_design()
     early["simulation_spec"]["testbenches"][0]["assertions"][0]["minimum"] = 2.05
     for design, failed in ((early, "dip"), (power_transition_design(late_dip=True), "tail")):
-        report = qualification.qualify(design, REVISION)
+        artifacts = tmp_path / failed
+        write_artifacts(artifacts, design)
+        gate = manufacturing.qualify(artifacts, design, REVISION, [])
+        report = json.loads((artifacts / "simulation.json").read_text())
         assert report["passed"] is False
         assert any(failed in blocker for blocker in report["blockers"]), report
         [run] = report["runs"]
         assert any(check["name"] == failed and check["status"] == "fail" for check in run["checks"])
-        artifacts = tmp_path / failed
-        write_artifacts(artifacts, design)
-        gate = manufacturing.qualify(artifacts, design, REVISION, [])
         assert gate["status"] == "blocked" and gate["submission_files"] == []
         assert failed in json.dumps(gate)
 

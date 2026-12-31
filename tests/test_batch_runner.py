@@ -1,6 +1,6 @@
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 from tracecad.sim import batch_runner
@@ -18,6 +18,18 @@ def source():
     return {"campaign_id": None, "changes": [], "spec_digest": "x",
             "manifest": {"id": "m", "revision": "r", "cases": [{"bench": "b", "corner": "nominal"}]},
             "ordinals": [0]}
+
+
+def gate_coordinator_wait(monkeypatch):
+    waiting, release = threading.Event(), threading.Event()
+
+    class WaitGate:
+        def wait(self, timeout):
+            waiting.set()
+            return release.wait(10)
+
+    monkeypatch.setattr(batch_runner, "threading", SimpleNamespace(Thread=threading.Thread, Event=WaitGate))
+    return waiting, release
 
 
 def test_reconcile_dead_owner_keeps_published_work(tmp_path, monkeypatch):
@@ -57,7 +69,10 @@ def test_stop_during_publication_cancels_published_run(tmp_path, monkeypatch):
     monkeypatch.setattr(batch_runner, "runs_of", lambda _: runs)
     monkeypatch.setattr(batch_runner.batch_orders, "make", lambda _book, _name, _batch, case, *_: case)
     batch = batch_runner.start(store, "project", "key", {})
-    assert entered.wait(5)
+    if not entered.wait(10):
+        publish.set()
+        batch_runner.stop(store, "project", batch)
+        raise AssertionError("publication did not begin")
     stopping = threading.Event()
     stop = book.stop
 
@@ -71,7 +86,7 @@ def test_stop_during_publication_cancels_published_run(tmp_path, monkeypatch):
         try:
             assert stopping.wait(5)
             # The queue has not accepted the case yet. Stop must not report success ahead of publication.
-            assert not wait([acknowledged], timeout=0.2).done
+            assert not acknowledged.done()
         finally:
             publish.set()
         acknowledged.result(timeout=5)
@@ -297,13 +312,16 @@ def test_active_last_case_does_not_spin_or_oversubscribe(tmp_path, monkeypatch):
     monkeypatch.setattr(batch_runner.batch_spec, "verify", lambda *_: {})
     monkeypatch.setattr(batch_runner.batch_orders, "make", lambda _book, _name, _batch, case, *_: case)
     monkeypatch.setattr(batch_runner, "runs_of", lambda _: runs)
+    waiting, release = gate_coordinator_wait(monkeypatch)
     batch = batch_runner.start(store, "project", "key", {})
-    wait_for(lambda: bool(starts))
-    time.sleep(0.8)
-    assert len(starts) == 1
-    assert len(looks) <= 8
-    batch_runner.stop(store, "project", batch)
-    wait_for(lambda: book.summary(batch)["state"] == "stopped")
+    try:
+        assert waiting.wait(10)
+        assert len(starts) == 1
+        assert len(looks) <= 8
+    finally:
+        release.set()
+        batch_runner.stop(store, "project", batch)
+        wait_for(lambda: book.summary(batch)["state"] == "stopped")
 
 
 def test_interrupted_worker_requires_explicit_resume(tmp_path, monkeypatch):
@@ -350,13 +368,16 @@ def test_admissions_never_exceed_scheduler_places(tmp_path, monkeypatch):
     monkeypatch.setattr(batch_runner.batch_spec, "verify", lambda *_: {})
     monkeypatch.setattr(batch_runner.batch_orders, "make", lambda _book, _name, _batch, case, *_: case)
     monkeypatch.setattr(batch_runner, "runs_of", lambda _: runs)
+    waiting, release = gate_coordinator_wait(monkeypatch)
     batch = batch_runner.start(store, "project", "key", {})
-    wait_for(lambda: len(states) == 2)
-    time.sleep(0.6)
-    assert len(states) == 2
-    assert book.summary(batch)["remaining"] == 3
-    batch_runner.stop(store, "project", batch)
-    wait_for(lambda: book.summary(batch)["state"] == "stopped")
+    try:
+        assert waiting.wait(10)
+        assert len(states) == 2
+        assert book.summary(batch)["remaining"] == 3
+    finally:
+        release.set()
+        batch_runner.stop(store, "project", batch)
+        wait_for(lambda: book.summary(batch)["state"] == "stopped")
 
 
 def test_dead_stopping_coordinator_cancels_and_drains_before_close(tmp_path, monkeypatch):

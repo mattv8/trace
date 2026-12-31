@@ -2,11 +2,22 @@
 
 import html
 import re
+from html.parser import HTMLParser
 from pathlib import Path
 
 from tracecad.identity.oauth_pages import PAGE_TOKENS, consent_page, error_page
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class Elements(HTMLParser):
+    def __init__(self, page):
+        super().__init__()
+        self.elements = []
+        self.feed(page)
+
+    def handle_starttag(self, tag, attrs):
+        self.elements.append((tag, dict(attrs)))
 
 
 def test_page_tokens_match_web_tokens():
@@ -44,14 +55,12 @@ def test_error_alert_and_optional_escaped_detail():
     message = '<img src=x onerror="1">'
     detail = '<b>detail</b> "quoted"'
     page = error_page(message, detail)
-    assert re.search(r'id="oauth-error-message"[^>]*role="alert"', page)
+    elements = Elements(page).elements
+    assert any(attrs.get("id") == "oauth-error-message" and attrs.get("role") == "alert"
+               for _, attrs in elements)
     assert html.escape(message, quote=True) in page
-    assert re.search(
-        r'id="oauth-error-detail"[^>]*>.*?<span class="mono">'
-        + re.escape(html.escape(detail, quote=True)),
-        page,
-        re.DOTALL,
-    )
+    assert any(attrs.get("id") == "oauth-error-detail" for _, attrs in elements)
+    assert html.escape(detail, quote=True) in page
     assert 'id="oauth-error-detail"' not in error_page(message)
     assert "<script" not in page.lower()
 
@@ -71,27 +80,29 @@ def _oauth_pages() -> list[str]:
 
 def test_brand_mark_is_inline_currentcolor_svg_on_both_pages():
     for page in _oauth_pages():
-        brand = re.search(r'<p class="account-brand">(.*?)</p>', page, re.DOTALL)
-        assert brand
-        svg = brand.group(1)
-        assert svg.startswith('<svg class="logo-mark" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"')
-        assert 'aria-hidden="true"' in svg
-        assert svg.endswith("</svg>Trace")
-        assert page.count('class="account-brand"') == 1
-        assert '<circle cx="11.6" cy="13" r="5.4" fill="black"/>' in svg
-        assert not re.search(r"<(img|link)\b", page, re.IGNORECASE)
-        assert "<script" not in page.lower()
+        elements = Elements(page).elements
+        brands = [attrs for tag, attrs in elements if tag == "p" and "account-brand" in attrs.get("class", "").split()]
+        assert len(brands) == 1
+        svg = next(attrs for tag, attrs in elements if tag == "svg" and "logo-mark" in attrs.get("class", "").split())
+        assert {key: svg[key] for key in ("width", "height", "viewbox", "fill", "aria-hidden")} == {
+            "width": "24", "height": "24", "viewbox": "0 0 24 24", "fill": "currentColor", "aria-hidden": "true"}
+        assert any(tag == "circle" and all(attrs.get(k) == v for k, v in
+                   {"cx": "11.6", "cy": "13", "r": "5.4", "fill": "black"}.items()) for tag, attrs in elements)
+        assert not any(tag in {"img", "link", "script"} for tag, _ in elements)
 
 
 def test_brand_mark_masks_resolve_inside_the_document():
     for page in _oauth_pages():
-        for mask_id in re.findall(r'<mask id="([^"]+)"', page):
+        for mask_id in (attrs["id"] for tag, attrs in Elements(page).elements if tag == "mask"):
             assert f"url(#{mask_id})" in page
 
 
 def test_brand_css_mirrors_account_gate():
     css = (ROOT / "apps/web/src/accounts/AccountGate.css").read_text()
-    rule = re.search(r"^\.account-brand \{[^}]*\}", css, re.MULTILINE)
+    rule = re.search(r"^\.account-brand\s*\{([^}]*)\}", css, re.MULTILINE)
     assert rule
+    declarations = dict(part.strip().split(":", 1) for part in rule[1].split(";") if part.strip())
     for page in _oauth_pages():
-        assert rule.group(0) in page
+        rendered = re.search(r"\.account-brand\s*\{([^}]*)\}", page)
+        assert rendered
+        assert dict(part.strip().split(":", 1) for part in rendered[1].split(";") if part.strip()) == declarations

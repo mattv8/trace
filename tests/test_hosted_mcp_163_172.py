@@ -184,7 +184,7 @@ def test_model_inspect_refuses_a_non_text_project_name(monkeypatch):
 def test_model_inspect_stays_open_without_a_project_name_on_hosted_mcp(tmp_path, monkeypatch):
     checks = _allow_only(monkeypatch)
     server = create_server(ScopedStore(Store(tmp_path)), hosted=True)
-    assert _call(server, "model_inspect", "user-1", model=LMR)["version"] == "5"
+    assert _call(server, "model_inspect", "user-1", model=LMR)["version"] == models.inspect(LMR)["version"]
     assert checks == []
 
 
@@ -202,14 +202,15 @@ def test_model_inspect_on_hosted_mcp_refuses_an_unreadable_project(tmp_path, mon
 
 def test_model_inspect_by_id_returns_the_head_release():
     manifest = simulation.model_inspect(LMR)
-    assert manifest["version"] == "5"
+    assert manifest["version"] == models.inspect(LMR)["version"]
     assert manifest["digest"] == models.inspect(LMR)["digest"]
 
 
 def test_model_inspect_with_a_digest_returns_that_release_and_the_newer_version():
     manifest = simulation.model_inspect(LMR, digest=LMR_V3)
     assert manifest["version"] == "3" and manifest["digest"] == LMR_V3
-    assert manifest["newer_version"] == {"version": "5", "digest": models.inspect(LMR)["digest"]}
+    head = models.inspect(LMR)
+    assert manifest["newer_version"] == {"version": head["version"], "digest": head["digest"]}
     assert manifest["release_notices"]
     assert manifest["corrected_limitations"]
 
@@ -232,7 +233,7 @@ def test_model_inspect_reports_the_bound_release_after_a_model_upgrade(store):
     revision = _with_spec(store, _lmr_spec())
     manifest = simulation.model_inspect(store=store, name="demo", ref="U1", hosted=True)
     assert manifest["version"] == "3" and manifest["digest"] == LMR_V3
-    assert manifest["newer_version"]["version"] == "5"
+    assert manifest["newer_version"]["version"] == models.inspect(LMR)["version"]
     assert manifest["binding"]["project"] == "demo"
     assert manifest["binding"]["revision"] == revision
     assert manifest["binding"]["ref"] == "U1"

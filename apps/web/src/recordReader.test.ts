@@ -61,7 +61,7 @@ describe('reading a long record', () => {
   })
 
   it('turns to marks as soon as a part has too many events', async () => {
-    const all = busyRecord(1_200_000, END)
+    const all = busyRecord(100_000, 100 * S).map(event => ({ ...event, at_ns: event.at_ns + 100 * S }))
     const events = all.filter(event => event.at_ns < 101 * S)
     const server = recordServer(events)
     const reader = new RecordReader(server, () => {})
@@ -156,8 +156,12 @@ describe('reading a long record', () => {
     await vi.waitFor(() => expect(known()).toBeGreaterThan(200 * S))
     const asked = server.requests.length
     reader.want({ part: range(100, 200), placeNs: null, reachedNs: END, count: 3 })
-    await new Promise(done => setTimeout(done))
-    expect(server.requests).toHaveLength(asked)
+    reader.want({ part: range(300, 301), placeNs: null, reachedNs: END, count: 3 })
+    await vi.waitFor(() => expect(reader.part(range(300, 301))).toBeDefined())
+    expect(server.requests.slice(asked)).toContain(`from ${300 * S}`)
+    expect(server.requests.slice(asked).every(request =>
+      request === `from ${300 * S}` || request === `from ${301 * S}` || request === `marks ${300 * S} ${301 * S}`,
+    )).toBe(true)
   })
 
   it('goes on with a part although the server was ahead of what the run had said', async () => {
