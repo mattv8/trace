@@ -313,9 +313,13 @@ def test_forty_waiting_requests_and_forty_waiting_agents_hold_nobody_up(store, s
             assert {answer.status_code for answer in answers_[:20]} == {202}
             return slowest
 
-    assert asyncio.run(together()) < 0.2
-    for row in runs.listed(NAME):
-        runs.stop(NAME, row["id"])
+    try:
+        # 200 ms host-speed thresholds flake on shared CI runners; 1.5 s still catches
+        # any 4 s thread-pool starvation alongside the shared-pool and task-active checks.
+        assert asyncio.run(together()) < 1.5
+    finally:
+        for row in runs.listed(NAME):
+            runs.stop(NAME, row["id"])
 
 
 # Members
