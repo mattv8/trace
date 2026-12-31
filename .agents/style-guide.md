@@ -83,7 +83,7 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `[data-bench-purpose]`, `[data-result-purpose]`, `[data-lab-purpose-notice]`,
   `#lab-device-provenance` and `[data-device-provenance]`. Device pins and controls: `[data-device-pins]`,
   `[data-device-pin]`, `[data-device-controls]` and `[data-device-control]`.
-- Lab scope reading hooks: `#lab-scope-reading` (the overlay root, with `[data-reading-of]`), `#lab-scope-plot` (the plot that holds the chart and its reading), `#lab-reading-time` (the time tag), `[data-lab-reading]` (a card, by lane key), `[data-reading-signal]` (a row, by signal id), `[data-lab-crossing]` (the mark on a signal, by id), `[data-lab-cursor]` (`A`, `B` or `pointer`), `[data-reading-of]` (the reading, `A`, `B` or `pointer`) and `[data-signal-mark]` (a trace's number or shape, on its mark).
+- Lab scope reading hooks: `#lab-scope-reading` (the overlay root, with `[data-reading-of]`), `#lab-scope-plot` (the plot that holds the chart and its reading), `#lab-reading-time` (the time tag), `[data-lab-reading]` (a card, by lane key), `[data-reading-signal]` (a row, by signal id), `[data-lab-crossing]` (the mark on a signal, by id), `[data-lab-cursor]` (`A`, `B` or `pointer`), `[data-reading-of]` (the reading, `A`, `B` or `pointer`) and `[data-signal-mark]` (a trace's number, shape or outline and letter, on its mark).
 - Further scope trace end marks use `[data-lab-trace-end]`.
 - Result header: `#lab-result-header` holds one `.lab-result-line`: `#lab-run-summary` (a live region, the
   source and age), `#lab-run-details-toggle` (a `.btn[data-variant='link']` "Run details" link button that shows the
@@ -802,7 +802,7 @@ button for its form.
 - Lab scope motion: columns are fixed to the axis, so a pan only shifts a trace. The lane height holds during a drag, pinch or wheel gesture and refits once after it, over 160ms, or at once with `prefers-reduced-motion: reduce`; a signal that would leave its lane grows the lane once, to the whole record.
 - Lab scope reading: one reading shows at a time, at whatever the person moves. None shows during a drag, pinch or wheel gesture; after a mouse drag or a wheel gesture it returns at the pointer. Hovering beside a board never moves the shared clock.
 - Lab scope cards: one per lane, in the order of the legend, never by value. A dense column reads as "low to high", never as peak, minimum or maximum, because the server may have thinned the record. Marks keep their height within the lane and step sideways when they would cover each other; they never cover a card.
-- Further scope traces carry their shape near the right end while no reading shows and no gesture runs, so colour is never the only signal.
+- Further scope traces carry a mark near the right end while no reading shows and no gesture runs. From the 17th report trace, the mark is a letter in an outlined circle or square. Colour, shape and letter together identify a trace; the legend and readout give its name.
 - Lab scope overlay: `aria-hidden`, with no `[popover]`, so it cannot close the channel settings; `#lab-readout` is its text version. A sideways swipe, or Shift with the wheel, scrolls a zoomed chart; a plain wheel scrolls the page.
 - Lab scope Escape: clears a visible reading before the app's own Escape order runs, except while a `:popover-open` element exists or an editable field elsewhere has the focus.
 

@@ -115,6 +115,33 @@ describe('outline', () => {
     expect(outline([0, 1, 2], [100, 0, -100], [0.5, 1.5], 1)).toMatchObject({ low: -50, high: 50 })
   })
 
+  it('keeps the visible peaks and troughs of both cut edge columns', () => {
+    const axis = Array.from({ length: 1000 }, (_, index) => index)
+    const wave = axis.map(() => 0)
+    wave[10] = -100
+    wave[20] = 100
+    wave[60] = 5
+    wave[70] = -3
+    wave[320] = -2
+    wave[330] = 7
+    wave[380] = -50
+    wave[390] = 50
+    const line = outline(axis, wave, [55, 355], 3)
+    const drawn = line.x.map((at, index) => [at, line.y[index]])
+    expect(drawn).toEqual(expect.arrayContaining([[60, 5], [70, -3], [320, -2], [330, 7]]))
+    expect([line.low, line.high]).toEqual([-3, 7])
+  })
+
+  it('enters and leaves a cut dense column at the true edge values', () => {
+    const axis = Array.from({ length: 1000 }, (_, index) => index)
+    const wave = axis.map(() => 0)
+    wave[55] = 10
+    wave[356] = 10
+    const line = outline(axis, wave, [55.5, 355.5], 3)
+    expect(valueAt(line.x, line.y, 55.5)).toBeCloseTo(5, 12)
+    expect(valueAt(line.x, line.y, 355.5)).toBeCloseTo(5, 12)
+  })
+
   it('keeps exact negative column edges and dense block extremes at their own samples', () => {
     const axis = Array.from({ length: 401 }, (_, index) => (index - 200) / 100)
     const wave = axis.map((_, index) => index === 85 ? -20 : index === 170 ? 30 : 1)

@@ -8,6 +8,12 @@ import { AddChannel } from './LabScopeAdd'
 import { ScopeReadout } from './LabScopeReadout'
 import { probeMetadata } from './LabCircuitPart'
 import type { LabInfo } from './lab'
+import { AUTOMATIC, shownSignals } from './labChannels'
+import { ScopeTraceEnds } from './LabScopeTraceEnds'
+import { ScopeReading } from './LabScopeReading'
+import { createReadingStore } from './scopeReading'
+import { scopeUnits } from './labScope'
+import type { LaneFrame } from './laneFrames'
 
 const hooks = vi.hoisted(() => ({ active: false }))
 vi.mock('react', async importOriginal => {
@@ -32,6 +38,26 @@ function render(shown: number, count: number) {
 }
 
 describe('scope signal visibility', () => {
+  it('uses the same sparse trace marks in legend, ends, crossings and cards', () => {
+    const traces = Array.from({ length: 21 }, (_, index) => ({ name: `signal-${index}`, unit: 'V', values: [0, 1] }))
+    const setup = { channels: [], settings: {}, others: [traces[4].name, traces[20].name] }
+    const signals = shownSignals(setup, { x: [0, 1], traces, axis: 's' })
+    const props = { setup, onSetup: () => {}, offersFor: () => [], others: traces, onOther: () => {}, traces, signals: [],
+      pads: null, isBesideBoard: true, stateOf: () => 'ready', onRetry: () => {}, hint: '', clock: {}, whole: [0, 1], units: {} } as unknown as ComponentProps<typeof ScopeChannels>
+    const frame: LaneFrame = { lane: { key: 'V', unit: 'V', signals, settings: AUTOMATIC }, isManual: false, range: [0, 1], labels: [0, 1], limits: [], lines: [] }
+    const window: [number, number] = [0, 1]
+    const store = createReadingStore()
+    const units = scopeUnits('s', true)
+    const legend = renderToStaticMarkup(<ScopeChannels {...props} />)
+    const ends = renderToStaticMarkup(<svg><ScopeTraceEnds frames={[frame]} window={window} width={400} units={units} isHeld={false} store={store} /></svg>)
+    const reading = renderToStaticMarkup(<ScopeReading store={store} frames={[frame]} view={{ window, whole: window, shortest: 1, isZoomed: false }} width={400} units={units} clock={createFieldClock()} cursorB={null} />)
+    for (const [id, mark] of [['signal-4', 'square'], ['signal-20', 'circle-D']]) {
+      expect(legend).toMatch(new RegExp(`data-signal-mark="${mark}"(?:(?!</button>)[^])*?${id}</span>`))
+      for (const [html, hook] of [[ends, 'data-lab-trace-end'], [reading, 'data-lab-crossing'], [reading, 'data-reading-signal']]) {
+        expect(html).toMatch(new RegExp(`${hook}="${id}"(?:(?!${hook}=)[^])*?data-signal-mark="${mark}"`))
+      }
+    }
+  })
   it('decides which buttons and disclosure label to show', () => {
     const traces = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map(name => ({ name, unit: 'V', values: [0] }))
     for (const [shown, isOpen, names, label] of [

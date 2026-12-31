@@ -123,12 +123,12 @@ export function ScopeChannels({ traceMeta, setup, onSetup, offersFor, others, on
         <span id="lab-signal-group" className="lab-signal-group" data-open={moreSignals || undefined}>
         {buttons.traces.map(trace => {
           const isShown = setup.others.includes(trace.name)
-          const { color, shape } = otherStyle(traces, trace.name)
+          const { color, shape, letter } = otherStyle(traces, trace.name)
           const direction = traceMeta?.[trace.name]?.direction
           const label = direction ? `${trace.name}. ${direction}` : undefined
           const directionId = `${directionPrefix}-signal-${encodeURIComponent(trace.name)}`
           return <span key={trace.name}><button className="btn lab-legend-button" data-variant="ghost" type="button" aria-pressed={isShown} title={label} aria-describedby={direction ? directionId : undefined} onClick={event => press(trace, event.currentTarget)}>
-            <svg aria-hidden="true" width="24" height="12"><line x1="0" x2="24" y1="6" y2="6" style={{ stroke: color }} strokeWidth="2" /><SignalMark signal={{ number: null, color, shape }} x={12} y={6} /></svg>
+            <svg aria-hidden="true" width="24" height="12"><line x1="0" x2="24" y1="6" y2="6" style={{ stroke: color }} strokeWidth="2" /><SignalMark signal={{ number: null, color, shape, letter }} x={12} y={6} /></svg>
             <span className="lab-signal-name">{trace.name}</span>
           </button>{direction && <span id={directionId} className="sr-only">{direction}</span>}</span>
         })}
