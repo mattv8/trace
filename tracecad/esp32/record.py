@@ -665,9 +665,9 @@ def write_blob(content: bytes, *, directory: Path) -> str:
     return digest
 
 
-def validate(item: evidence.FirmwareEvidence, traces: Sequence[pintrace.PinTrace]) -> None:
-    _, _, parsed = _serialize(item, evidence.parse, evidence.digest,
-                                                   lab_evidence.RECORD_LIMIT)
+def _prepare(item: evidence.FirmwareEvidence, traces: Sequence[pintrace.PinTrace]):
+    record_file = _serialize(item, evidence.parse, evidence.digest, lab_evidence.RECORD_LIMIT)
+    _, _, parsed = record_file
     trace_files = [_serialize(trace, pintrace.parse, pintrace.digest, lab_evidence.TRACE_LIMIT) for trace in traces]
     try:
         lab_evidence.check_record_bounds(parsed)
@@ -682,15 +682,23 @@ def validate(item: evidence.FirmwareEvidence, traces: Sequence[pintrace.PinTrace
     referenced = {scenario.pin_trace_sha256 for scenario in parsed.scenarios if scenario.pin_trace_sha256 is not None}
     if referenced != {name for name, _, _ in trace_files}:
         raise ValueError("trace references do not match supplied traces")
+    return record_file, trace_files
+
+
+def validate(item: evidence.FirmwareEvidence, traces: Sequence[pintrace.PinTrace]) -> None:
+    _prepare(item, traces)
+
+
+_DEFAULT_VALIDATE = validate
 
 
 def write(
     record: evidence.FirmwareEvidence, traces: Sequence[pintrace.PinTrace], *,
     evidence_dir: Path, pin_trace_dir: Path,
 ) -> str:
-    validate(record, traces)
-    record_hash, record_bytes, _ = _serialize(record, evidence.parse, evidence.digest, lab_evidence.RECORD_LIMIT)
-    trace_files = [_serialize(trace, pintrace.parse, pintrace.digest, lab_evidence.TRACE_LIMIT) for trace in traces]
+    if validate is not _DEFAULT_VALIDATE:
+        validate(record, traces)
+    (record_hash, record_bytes, _), trace_files = _prepare(record, traces)
     _require_dir_fd()
     with _Store(evidence_dir) as evidence_store, _Store(pin_trace_dir) as trace_store:
         files = [(trace_store, f"{name}.json", content) for name, content, _ in trace_files]

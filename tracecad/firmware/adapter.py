@@ -40,6 +40,10 @@ def lab_script(scenario: Scenario, mcu: dict) -> str:
 
 def lab_events(text: str, end_ns: int) -> list[dict]:
     """Decode complete ordered lab events, retaining floating and unknown levels."""
+    return [event for event, _ in _lab_records(text, end_ns)]
+
+
+def _lab_records(text: str, end_ns: int) -> list[tuple[dict, int | None]]:
     if not text.endswith("\n"):
         raise ValueError("incomplete lab event stream")
     lines = text.splitlines()
@@ -56,8 +60,8 @@ def lab_events(text: str, end_ns: int) -> list[dict]:
             if timestamp < previous or timestamp >= end_ns or byte > 255:
                 raise ValueError("invalid UART event value")
             previous = timestamp
-            events.append({"at_ns": timestamp, "kind": "uart-rx" if fields[0] == "U" else "uart-tx",
-                           "byte": byte})
+            events.append(({"at_ns": timestamp, "kind": "uart-rx" if fields[0] == "U" else "uart-tx",
+                            "byte": byte}, None))
             continue
         if (not fields or fields[0] not in ("I", "F", "A")
                 or len(fields) != (5 if fields[0] == "F" else 4)):
@@ -69,7 +73,7 @@ def lab_events(text: str, end_ns: int) -> list[dict]:
             if timestamp < previous or timestamp >= end_ns or not 32 <= pin <= 39 or mv > 3300:
                 raise ValueError("invalid lab event value")
             previous = timestamp
-            events.append({"at_ns": timestamp, "kind": "analog", "pin": pin, "mv": mv})
+            events.append(({"at_ns": timestamp, "kind": "analog", "pin": pin, "mv": mv}, None))
             continue
         if any(not _NUMBER.fullmatch(value) for value in fields[1:-1]):
             raise ValueError("invalid lab event number")
@@ -82,6 +86,7 @@ def lab_events(text: str, end_ns: int) -> list[dict]:
             raise ValueError("invalid lab event value")
         previous = timestamp
         level = fields[-1]
-        events.append({"at_ns": timestamp, "kind": "input" if fields[0] == "I" else "feedback",
-                       "gpio": pins[-1], "level": int(level) if level in ("0", "1") else level})
+        events.append(({"at_ns": timestamp, "kind": "input" if fields[0] == "I" else "feedback",
+                        "gpio": pins[-1], "level": int(level) if level in ("0", "1") else level},
+                       pins[0] if fields[0] == "F" else None))
     return events

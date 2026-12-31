@@ -811,6 +811,21 @@ def _refuse_used_project(docker: str, project: str, env: dict[str, str]) -> None
             raise SessionError("the project name is in use or cannot be checked: nothing was started")
 
 
+def _artifacts(plan, work, emu, efuse_before, confirmed, identity_ok):
+    # Nothing under the run's directories is read unless teardown is confirmed.
+    efuse_changed = confirmed and identity_ok and _digest(emu / "efuse.bin") != efuse_before
+    proven = confirmed and identity_ok and not efuse_changed
+    if proven:
+        bound = _bound_seen(emu, plan.end_ns)
+        observation_data = _read(work / "observations.jsonl", observations.MAX_BYTES)
+        tap_bytes = _read(emu / "tap.txt", TAP_LIMIT)
+        handshakes = _handshakes(emu, plan.end_ns)
+    else:
+        bound, observation_data, tap_bytes = False, None, None
+        handshakes = Handshakes(malformed=False, reported=None)
+    return efuse_changed, proven, bound, observation_data, tap_bytes, handshakes
+
+
 def _launch(plan: Plan, loaded: suite.Suite, *, image: str, simulator_image: str, docker: str,
             compose: ComposeFile, flash_dir: Path, parent: Path, wall_timeout_s: float | None, launch_id: str,
             running_version: str | None, project: str) -> Session:
@@ -868,18 +883,9 @@ def _launch(plan: Plan, loaded: suite.Suite, *, image: str, simulator_image: str
         teardown_error = _teardown(compose_cmd, env, kill=not early)
         torn_down = True
         confirmed = teardown_error is None
-        # Nothing under the run's directories is read unless the teardown is confirmed: the containers may still write.
-        # A final eFuse image that cannot be read counts as changed.
-        efuse_changed = confirmed and identity_ok and _digest(emu / "efuse.bin") != efuse_before
-        proven = confirmed and identity_ok and not efuse_changed
-        if proven:
-            bound = _bound_seen(emu, plan.end_ns)
-            observation_data = _read(work / "observations.jsonl", observations.MAX_BYTES)
-            tap_bytes = _read(emu / "tap.txt", TAP_LIMIT)
-            handshakes = _handshakes(emu, plan.end_ns)
-        else:
-            bound, observation_data, tap_bytes = False, None, None
-            handshakes = Handshakes(malformed=False, reported=None)
+        efuse_changed, proven, bound, observation_data, tap_bytes, handshakes = _artifacts(
+            plan, work, emu, efuse_before, confirmed, identity_ok)
+        if not proven:
             diagnostics, actions = [], []
         status = _status(containers is not None, identity_ok, efuse_changed, timed_out, refusal, emulator_state,
                          driver_state, bound, teardown_error, tap_read_in_full=tap_bytes is not None,

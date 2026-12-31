@@ -29,7 +29,7 @@ from tracecad.esp32.tap import (
     _token,
     _valid_register,
 )
-from tracecad.firmware.adapter import lab_events
+from tracecad.firmware.adapter import _lab_records
 from tracecad.firmware.models import (
     LONGEST_NS,
     UART_BYTE_NS,
@@ -252,11 +252,10 @@ class _Lab(_Lines):
         super().__init__(stage, "lab.events", end_ns)
 
     def _decode(self, lines: list[str]) -> None:
-        events = lab_events("\n".join((_LAB_HEADER, *lines, "")), self.end_ns)
-        self._advance(events[0]["at_ns"])
-        self._advance(events[-1]["at_ns"])
-        for line, event in zip(lines, events, strict=True):
-            output = int(line.split(" ")[2]) if event["kind"] == "feedback" else None
+        records = _lab_records("\n".join((_LAB_HEADER, *lines, "")), self.end_ns)
+        self._advance(records[0][0]["at_ns"])
+        self._advance(records[-1][0]["at_ns"])
+        for _, (event, output) in zip(lines, records, strict=True):
             self.waiting.append((event["at_ns"], (event, output)))
 
 
