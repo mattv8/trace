@@ -196,7 +196,7 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `[data-power-allow]`, `[data-record-for]`, `[data-record-button]`, `[data-run-list-toggle]`, `[data-firmware-gpio]`, `[data-serial-layer]`,
   `[data-firmware-run]`, `[data-firmware-workbench]`, `[data-firmware-devices]`, `[data-lab-result]`,
   `[data-lab-run]` with `[data-run-kind]` (own, other, ended, live) and `[data-run-state]` (each open or ended simulation, each open firmware run),
-  `[data-run-action]` (stop, raise, again, dismiss, show), `[data-io-ref]`, `[data-io-mark]`, `[data-upload-for]`.
+  `[data-run-action]` (stop, raise, again, dismiss, show), `[data-io-ref]`, `[data-io-mark]`, `[data-upload-for]`, `[data-bench-layout]` (`compact`, `band`, `paired`, `plain`) on `#lab-bench-grid`.
 - Live firmware hooks: `[data-firmware-workbench][data-live]`, `[data-io-control]` (`press`,
   `restart`, `analog`), `[data-linked]`, `#lab-io-reason-<ref>` and `#lab-io-analog-<ref>`.
   While live, Board I/O uses whole-card press and restart buttons and analog controls; serial
@@ -237,18 +237,32 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `trace-panel-sizes`.
 - Vertical dividers (7): `#inspector-resize`, `#drawers-resize`,
   `#lab-firmware-bench-resize`, `#lab-io-resize`, `#lab-circuit-sidebar-resize`, `#lab-events-resize`,
-  `#lab-bench-resize` (board and scope, 0.8 to 1 until it is moved).
+  `#lab-bench-resize` (board and scope, 0.8 to 1 until it is moved; in `band` and `paired` it sits in Row 1, and from 1360px it stops before the 300px Places column).
 - Horizontal dividers (11): `#view-panel-resize`, `#design-notes-resize`, `#notes-composer-resize`, `#lab-firmware-runs-resize`,
   `#lab-run-columns-resize`, `#lab-new-simulation-resize`, `#lab-scope-height-resize`,
   `#lab-events-stack-resize`, `#lab-board-height-resize`, `#lab-places-height-resize`,
   `#lab-result-list-resize`.
-  - `#lab-places-height-resize` and `#lab-result-list-resize` appear below 960px.
-  - `#lab-events-stack-resize` sits below `#lab-events` in a board bench (from 720px up) and
-    below a plain scope narrower than 880px.
-  - `#lab-scope-height-resize` sets the bench height side by side and the scope height when
-    stacked. `#lab-board-height-resize` sizes the board canvas, which re-fits and is never
-    clipped.
-- A run with a board has no `#lab-events-resize`, because its events stand below.
+  - `#lab-places-height-resize` appears from 720px to 959px, where Places stacks above Scope.
+    `#lab-result-list-resize` appears below 960px.
+  - `#lab-events-stack-resize` sits below `#lab-events` when Events render below the bench (`plain` and stacked
+    layouts from 720px up) and below a non-board scope narrower than 880px. It is hidden in `paired` from 960px, where Events sit in the bench grid.
+  - `#lab-scope-height-resize` uses `lab-scope-height-resize:row` side by side and
+    `lab-scope-height-resize:scope` when stacked (720–959px). Side by side it sits between Row 1 and Row 2
+    in `band` and `paired` below 1360px, and below the bench otherwise, where it sets the bench height. It is hidden in side-by-side `compact`.
+  - `#lab-board-height-resize` sizes the board canvas, which re-fits and is never clipped. It is active in
+    side-by-side `compact` and in stacked layouts (720–959px). It is hidden in side-by-side `band`, `paired` and
+    `plain`, where `#lab-scope-height-resize` sizes the bench.
+- Circuit Lab bench layouts (`[data-bench-layout]` on `#lab-bench-grid`, chosen by `benchLayout` in `labBenchLayout.ts`):
+  `plain` when there are no Places (with or without Events); `paired` when a run has Events, with Events beside Places;
+  `compact` for a DC operating point of up to 8 valid traces, or empty waveforms; otherwise `band`.
+  Side by side (960px and wider), `band` puts a full-width two-column Places row under Board and Scope, and `paired`
+  puts Places beside Events in Row 2, aligned with Board and Scope. From 1360px `band` and `paired` add a 300px
+  Places column on the right, and `compact` keeps Places under Scope beside the board. Below 960px, Places stacks
+  between Board and Scope; from 640px to 959px, stacked Places uses the same two-column layout. Until the bench row
+  is height-resized, Board sticks to the top of its row side by side (and in `compact` beside stacked Scope and
+  Places; from 1360px in `band` and `paired`, Scope sticks beside Places as well). Tab order is Board, Scope, Places side by side and on phones;
+  stacked desktop keeps Board, Places, Scope.
+- A run with a board has no `#lab-events-resize`, because its events stand below or beside Places.
 
 Enforced by `tests/browser_smoke.py` (both colour schemes), `tests/browser_accounts.py` and the
 vitest suites in `apps/web/src`.

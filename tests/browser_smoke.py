@@ -1033,6 +1033,185 @@ def expect_fields(page: Page) -> None:
     expect(board.locator(".field-copper")).to_be_visible()
 
 
+def exercise_bench_special_layouts(page: Page) -> None:
+    """Check persisted row sizing and a compact operating-point report in a separate tab."""
+    other = page.context.new_page()
+    other.set_viewport_size({"width": 1400, "height": 900})
+    original_sizes = page.evaluate("localStorage.getItem('trace-panel-sizes')")
+    try:
+        other.goto(page.url)
+        other.evaluate("""() => localStorage.setItem('trace-panel-sizes',
+            JSON.stringify({'lab-scope-height-resize': 950}))""")
+        other.reload()
+        open_view(other, "Lab")
+        other.locator("#lab-part-switch").get_by_role("button", name=re.compile(r"^Circuit")).click()
+        other.locator("[data-lab-result]").first.click()
+        expect_fields(other)
+        if other.locator("#inspector").count():
+            close_inspector(other)
+        board = other.locator("#lab-bench-board")
+        places = other.locator("#lab-bench-places")
+        handle = other.locator("#lab-scope-height-resize")
+        expect(handle).to_be_visible()
+        assert other.locator("#lab-scope").bounding_box()["height"] < 950
+        for key in ("Home", "End"):
+            handle.focus()
+            handle.press(key)
+            other.wait_for_function("""() => {
+                const a = document.querySelector('.viewer-canvas').getBoundingClientRect();
+                const b = document.querySelector('.field-board-canvas').getBoundingClientRect();
+                return Math.abs(a.height - b.height) <= 2;
+            }""")
+            board_box, places_box = board.bounding_box(), places.bounding_box()
+            print(f"bench row {key}: board={board_box}, places={places_box}")
+            assert board_box["y"] + board_box["height"] <= places_box["y"] + 1
+            assert other.evaluate("""() => 'lab-scope-height-resize:row' in
+                JSON.parse(localStorage.getItem('trace-panel-sizes'))""")
+        handle.dblclick()
+        assert other.evaluate("""() => !('lab-scope-height-resize:row' in
+            JSON.parse(localStorage.getItem('trace-panel-sizes') || '{}'))""")
+        other.evaluate("localStorage.removeItem('trace-panel-sizes')")
+
+        def operating_point(route):
+            response = route.fetch()
+            result = response.json()
+            report = result["report"]
+            report["axis"], report["x"], report["status"] = "s", [0], "simulated"
+            report["traces"] = [{**trace, "values": trace["values"][:1]} for trace in report["traces"][:3]]
+            route.fulfill(response=response, json=result)
+
+        other.route(re.compile(r"/api/projects/[^/]+/lab/results/[^/?]+$"), operating_point)
+        other.reload()
+        open_view(other, "Lab")
+        other.locator("#lab-part-switch").get_by_role("button", name=re.compile(r"^Circuit")).click()
+        other.locator("[data-lab-result]").first.click()
+        expect_fields(other)
+        if other.locator("#inspector").count():
+            close_inspector(other)
+        expect(other.locator("#lab-bench-grid")).to_have_attribute("data-bench-layout", "compact")
+        scope_box = other.locator("#lab-scope").bounding_box()
+        board_box, places_box = board.bounding_box(), places.bounding_box()
+        checks_box = other.locator("#lab-checks").bounding_box()
+        print(f"bench compact: board={board_box}, scope={scope_box}, places={places_box}, checks={checks_box}")
+        assert scope_box["y"] + scope_box["height"] - 1 <= places_box["y"]
+        assert places_box["y"] - (scope_box["y"] + scope_box["height"]) <= 24
+        assert places_box["x"] >= board_box["x"] + board_box["width"]
+        expect(other.locator("#lab-scope-height-resize")).to_have_count(0)
+        board_handle = other.locator("#lab-board-height-resize")
+        expect(board_handle).to_be_visible()
+        expect(board_handle).to_have_attribute("aria-label", "Resize board height")
+        assert checks_box["y"] >= max(board_box["y"] + board_box["height"],
+                                       places_box["y"] + places_box["height"]) - 1
+    finally:
+        other.evaluate("""value => value === null ? localStorage.removeItem('trace-panel-sizes')
+            : localStorage.setItem('trace-panel-sizes', value)""", original_sizes)
+        other.close()
+
+
+def exercise_bench_layout(page: Page) -> None:
+    """A waveform and its calculated places follow the available results width."""
+    original = page.viewport_size
+    grid = page.locator("#lab-bench-grid")
+    board = page.locator("#lab-bench-board")
+    scope = page.locator("#lab-scope")
+    places = page.locator("#lab-bench-places")
+    expect(grid).to_have_attribute("data-bench-layout", "band")
+    try:
+        if page.locator("#inspector").count():
+            close_inspector(page)
+        for width in (1400, 2000, 850, 390):
+            page.set_viewport_size({"width": width, "height": 900})
+            page.wait_for_function(
+                """width => {
+                    const grid = document.querySelector('#lab-bench-grid');
+                    return width < 960 ? grid.clientWidth < 960 :
+                        width === 2000 ? grid.clientWidth >= 1360 :
+                        grid.clientWidth >= 960 && grid.clientWidth < 1360;
+                }""",
+                arg=width,
+            )
+            if width == 2000:
+                page.wait_for_function("""() => {
+                    const scope = document.querySelector('#lab-scope').getBoundingClientRect();
+                    const places = document.querySelector('#lab-bench-places').getBoundingClientRect();
+                    return scope.right < places.left;
+                }""")
+            boxes = [element.bounding_box() for element in (board, scope, places)]
+            assert all(boxes), f"Missing bench geometry at {width}: {boxes}"
+            board_box, scope_box, places_box = boxes
+            print(f"bench {width}: board={board_box}, scope={scope_box}, places={places_box}")
+            if width == 2000:
+                assert board_box["x"] + board_box["width"] < scope_box["x"]
+                assert scope_box["x"] + scope_box["width"] < places_box["x"]
+                handle = page.locator("#lab-scope-height-resize")
+                before = grid.bounding_box()["height"]
+                handle.focus()
+                handle.press("ArrowUp")
+                page.wait_for_function("""height => {
+                    const delta = height - document.querySelector('#lab-bench-grid').getBoundingClientRect().height;
+                    return delta >= 4 && delta <= 16;
+                }""", arg=before)
+                print(f"bench A5 resize: {before} -> {grid.bounding_box()['height']}")
+                handle.dblclick()
+            elif width == 1400:
+                assert board_box["x"] < scope_box["x"]
+                assert places_box["y"] >= scope_box["y"] + scope_box["height"] - 1
+                left = places.locator(".field-places").bounding_box()
+                right = places.locator(".field-connections, #field-validity").first.bounding_box()
+                assert left and right and left["x"] < right["x"]
+                expect(page.locator("#lab-scope-height-resize")).to_be_visible()
+                page.set_viewport_size({"width": width, "height": 800})
+                row = places.locator("[data-field-place]").last
+                row.scroll_into_view_if_needed()
+                board_box, places_box = board.bounding_box(), places.bounding_box()
+                assert board_box and places_box
+                print(f"bench scrolled: board={board_box}, places={places_box}")
+                assert board_box["y"] + board_box["height"] <= places_box["y"] + 1
+                assert row.evaluate("""el => {
+                    const rect = el.getBoundingClientRect();
+                    const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+                    return el.contains(hit);
+                }""")
+            elif width == 850:
+                assert board_box["y"] < places_box["y"] < scope_box["y"]
+            else:
+                assert board.evaluate("el => getComputedStyle(el).position") == "sticky"
+                for handle in ("lab-bench-resize", "lab-board-height-resize", "lab-places-height-resize",
+                               "lab-scope-height-resize", "lab-events-stack-resize"):
+                    expect(page.locator(f"#{handle}")).to_be_hidden()
+        assert grid.evaluate("""el => {
+            const ids = [...el.querySelectorAll('#lab-bench-board, #lab-scope, #lab-bench-places')].map(item => item.id);
+            return ids.join(',') === 'lab-bench-board,lab-scope,lab-bench-places';
+        }""")
+        page.set_viewport_size({"width": 1400, "height": 900})
+        validity = places.locator("details.field-fold").filter(has_text="Validity and stack")
+        summary = validity.locator("summary")
+        summary.click()
+        expect(validity).to_have_attribute("open", "")
+        summary.focus()
+        for width in (850, 1400):
+            page.set_viewport_size({"width": width, "height": 900})
+            page.wait_for_function(
+                """width => width < 960
+                    ? document.querySelector('#lab-bench-grid').clientWidth < 960
+                    : document.querySelector('#lab-bench-grid').clientWidth >= 960""",
+                arg=width,
+            )
+            page.wait_for_function("""width => {
+                const places = document.querySelector('#lab-bench-places');
+                const scope = document.querySelector('#lab-scope');
+                const inPair = !!places.closest('.lab-bench-pair');
+                return width < 960 ? inPair && places.getBoundingClientRect().top < scope.getBoundingClientRect().top :
+                    !inPair && places.getBoundingClientRect().top >= scope.getBoundingClientRect().bottom - 1;
+            }""", arg=width)
+            expect(validity).to_have_attribute("open", "")
+            assert summary.evaluate("el => document.activeElement === el && el.closest('#lab-bench-places')")
+        summary.click()
+        exercise_bench_special_layouts(page)
+    finally:
+        page.set_viewport_size(original)
+
+
 def open_pad(page: Page, pad: str) -> None:
     mark = page.locator(f'#lab-bench-board [data-field-pad="{pad}"]').first
     mark.scroll_into_view_if_needed()
@@ -1673,6 +1852,7 @@ def exercise_fields(context: BrowserContext, label: str, desktop: bool) -> None:
     page.locator('[data-lab-field="corner"] select').select_option("nominal")
     run_bench(page)
     expect_fields(page)
+    exercise_bench_layout(page)
     expect(page.locator("#field-places button").first).to_contain_text("V5 from J1.1 to J2.1")
     page.locator("#lab-bench-board #field-time").press("End")
     expect(page.locator("#lab-readout")).to_contain_text("4 µs")
