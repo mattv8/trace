@@ -1,5 +1,6 @@
 """The ESP32 guest: script lines out, pad states, resets and doubts in, and nothing assumed silently."""
 
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -372,7 +373,7 @@ def test_guest_runs_the_whole_history_and_keeps_the_evidence(tmp_path, monkeypat
     assert states(run, 25) == [(0, "Z", "N"), (800_000_000, "0", "N")]
     assert run.serial == b"hello\n"
     assert run.evidence["engine"] == "engine-1"
-    assert len(run.evidence["tap_sha256"]) == 64
+    assert run.evidence["tap_sha256"] == hashlib.sha256(tap("P 800000000 25 L N gpio c").encode()).hexdigest()
 
 
 def test_a_changed_emulator_or_failed_run_is_a_guest_failure(tmp_path, monkeypatch):

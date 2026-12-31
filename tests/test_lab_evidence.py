@@ -901,6 +901,17 @@ def test_the_gate_view_names_the_shared_run_count_when_it_passed(project):
     assert gate["passed"] and gate["runs"] == 4
 
 
+def test_the_gate_view_names_no_run_count_for_unequal_required_counts(project):
+    from tracecad.lab_evidence import firmware_view
+
+    store, _ = project
+    data = record(*GATE_CASES[0][1:])
+    data["scenarios"][0]["runs"] = 4
+    save_record(store, data)
+    gate = firmware_view(store, "garage-controller")["records"][0]["gates"][0]
+    assert not gate["passed"] and gate["runs"] is None
+
+
 def test_the_gate_view_names_no_run_count_when_the_gate_did_not_pass(project):
     from tracecad.lab_evidence import firmware_view
 

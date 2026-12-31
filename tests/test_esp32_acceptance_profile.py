@@ -44,10 +44,17 @@ def test_rejects_invalid_values(field, value):
 def test_rejects_duplicates_and_malformed_json():
     from tracecad.esp32.acceptance_profile import parse_profile
 
-    with pytest.raises(ValueError):
-        parse_profile(b'{"version":1,"version":1}')
-    with pytest.raises(ValueError):
-        parse_profile(b'{"x":NaN}')
+    valid = json.dumps(example()).encode()
+    parse_profile(valid)
+    duplicate = b'{"version":1,' + valid[1:]
+    with pytest.raises(ValueError) as error:
+        parse_profile(duplicate)
+    assert str(error.value.__cause__) == "duplicate JSON key"
+    nonfinite = valid.replace(b'"version": 1', b'"version": NaN')
+    assert nonfinite != valid
+    with pytest.raises(ValueError) as error:
+        parse_profile(nonfinite)
+    assert str(error.value.__cause__) == "invalid JSON constant: NaN"
     with pytest.raises(ValueError):
         parse_profile(b" " * 100_000)
 

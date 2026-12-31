@@ -58,29 +58,29 @@ def follow_case(*, second_us=100.13, rounds=50, hidden=False, deadline=None, clo
 
 def test_finer_loop_follows_two_halving_rounds():
     corner = follow_case()
-    assert corner["estimates"]["finer_left_s"] == pytest.approx(0)
+    assert corner["estimates"]["finer_left_s"] == 0
 
 
 def test_following_the_remainder_can_resolve_order_doubt():
     corner = follow_case(close_pair=True)
     assert corner["status"] == "closed"
-    assert corner["estimates"]["finer_left_s"] == pytest.approx(0)
+    assert corner["estimates"]["finer_left_s"] == 0
 
 
 def test_remainder_that_does_not_halve_keeps_the_old_closure():
     corner = follow_case(second_us=100.17)
-    assert corner["estimates"]["finer_left_s"] == pytest.approx(180e-9)
+    assert corner["estimates"]["finer_left_s"] == pytest.approx(180e-9, rel=1e-6, abs=0)
 
 
 def test_budget_exhaustion_keeps_the_old_closure():
     corner = follow_case(rounds=3)
-    assert corner["estimates"]["finer_left_s"] == pytest.approx(80e-9)
+    assert corner["estimates"]["finer_left_s"] == pytest.approx(80e-9, rel=1e-6, abs=0)
     assert not any("did not finish" in reason["text"] for reason in corner["reasons"])
 
 
 def test_hidden_raw_pulse_keeps_the_old_allowance():
     corner = follow_case(hidden=True)
-    assert corner["estimates"]["finer_left_s"] == pytest.approx(180e-9)
+    assert corner["estimates"]["finer_left_s"] == pytest.approx(180e-9, rel=1e-6, abs=0)
     assert not any("following the remaining" in reason["text"] for reason in corner["reasons"])
 
 
@@ -140,4 +140,4 @@ def test_finer_only_output_near_horizon_remains_inconclusive(initial_us, trial_u
     corner = couple_corners({"nominal": Setup(settings, ScriptedGuest(settings, answer), circuit_for)}, horizon)["corners"][0]
     assert corner["status"] == "inconclusive"
     assert any("only the finer loop changes gpio19" in reason["text"] for reason in corner["reasons"])
-    assert corner["estimates"]["finer_left_s"] == pytest.approx(180e-9)
+    assert corner["estimates"]["finer_left_s"] == pytest.approx(180e-9, rel=1e-6, abs=0)

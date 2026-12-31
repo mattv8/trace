@@ -58,6 +58,8 @@ def test_a_discharged_output_gets_the_whole_soft_start(form, averaged):
     appears = converter.supply(kind="pwl", points=[[0, 0], [1e-6, converter.vin]])
     declared = started(form, converter, 1.3, load, initial_v={"RAIL": 0.0})
     powered = started(form, converter, 1.3, load, sources=[appears])
+    assert declared["output"][-1] > 0.5 * converter.output_v
+    assert powered["output"][-1] > 0.5 * converter.output_v
     # Before that, single pulses of the least size decide the output.
     moments = np.linspace(0.1, 1.29, 60) * converter.value("soft_start")
     assert output_at(declared, moments) == pytest.approx(output_at(powered, moments), abs=0.025 * converter.output_v)

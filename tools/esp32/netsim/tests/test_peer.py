@@ -5,6 +5,8 @@ import paho.mqtt.client as mqtt
 import pytest
 from netsim import pki, secrets
 from netsim.peer import BrokerPeer, Message
+from paho.mqtt.packettypes import PacketTypes
+from paho.mqtt.reasoncodes import ReasonCode
 
 
 class FakeClient:
@@ -66,6 +68,20 @@ def test_a_refused_subscription_writes_no_subscribed_event(peer):
     peer._on_subscribe(peer._client, None, 2, [_reason()], None)
     assert [event for event, *_ in peer._events] == ["connected"]
     assert peer.subscription_state()[0] is False
+
+
+def test_real_paho_reason_codes_drive_connection_and_subscription(peer):
+    accepted = ReasonCode(PacketTypes.CONNACK, "Success")
+    granted = ReasonCode(PacketTypes.SUBACK, "Granted QoS 1")
+    refused = ReasonCode(PacketTypes.SUBACK, "Not authorized")
+    assert accepted.is_failure is False and accepted.value == 0
+    assert granted.is_failure is False and granted.value == 1
+    assert refused.is_failure is True and refused.value == 135
+    peer._on_connect(peer._client, None, None, accepted, None)
+    peer._on_subscribe(peer._client, None, 1, [granted], None)
+    peer._on_subscribe(peer._client, None, 2, [refused], None)
+    assert peer.subscription_state()[0] is False
+    assert [event for event, *_ in peer._events] == ["connected"]
 
 
 def test_a_disconnect_after_a_session_is_an_event(peer):

@@ -150,7 +150,8 @@ def test_every_end_of_every_range_holds_on_the_real_copper(tmp_path, drawn):
     result = extract_from(layout, "OUT", drawn.pins, return_net="GND", limits=OPENED)
     reserves = _reserves(layout, LAYERS[drawn.plane], result, drawn.pins)
     print({name: round(value, 3) for name, value in reserves.items()})
-    assert min(reserves.values()) > 1, reserves
+    for name, reserve in reserves.items():
+        assert math.isfinite(reserve) and reserve > 1, (name, reserve)
 
 
 def _end(angle: float, long: float) -> Point:

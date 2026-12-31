@@ -343,7 +343,11 @@ def test_power_transition_stimuli(scenario, stop, usb):
     assert garage._duration(scenario, None, {}) == pytest.approx(stop)
     stimulus = garage._stimulus(settings, {}, stop)
     assert (max(value for _, value in stimulus["usb"]) > 0) is usb
-    assert stimulus["accessory"][-2] == pytest.approx((0.75 if scenario == "decay" else 0.600001, 0))
+    if scenario == "decay":
+        assert stimulus["accessory"][-2] == pytest.approx((0.75, 0))
+    else:
+        assert stimulus["accessory"][-2][0] - 0.6 == pytest.approx(1e-6, rel=1e-6, abs=0)
+        assert stimulus["accessory"][-2][1] == 0
     assert all(max(value for _, value in stimulus[name]) == 0 for name in garage._CHANNELS)
 
 
@@ -672,7 +676,7 @@ def test_solver_failures_are_unavailable(monkeypatch, failure):
         def fake_run(*args, **kwargs):
             if failure == "timeout":
                 raise subprocess.TimeoutExpired("ngspice", 1)
-            if failure in {"wrong_header", "late_start", "negative_start", "oversized_gap"}:
+            if failure in {"timestep", "aborted", "error", "wrong_header", "late_start", "negative_start", "oversized_gap"}:
                 names = ["time", *garage._VECTORS]
                 if failure == "wrong_header":
                     names[1], names[2] = names[2], names[1]
@@ -703,7 +707,7 @@ def test_solver_failures_are_unavailable(monkeypatch, failure):
                 Path(kwargs["cwd"], "out.txt").write_text("\n".join(rows))
             stdout = {"timestep": "Timestep too small", "aborted": "aborted", "error": "Error: solver failed"}
             kwargs["stdout"].write(stdout.get(failure, "").encode())
-            return SimpleNamespace(returncode=0)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         monkeypatch.setattr(garage.subprocess, "run", fake_run)
     report = run()

@@ -92,6 +92,14 @@ def test_wait_returns_when_changed(running, change):
     finally:
         timer.join()
     assert response.status_code == 200 and time.monotonic() - started < 1.2
+    body = response.json()
+    if change == "event":
+        assert any(event["kind"] == "gpio" and event["at_ns"] == 1 and event["level"] == 1
+                   for event in body["events"])
+    elif change == "serial":
+        assert base64.b64decode(body["serial"]["data"]) == b"secret"
+    else:
+        assert body["phase"] == {"begin": "on", "stop": "stopping", "finish": "off"}[change]
 
 
 def test_wait_timeout_and_refusals(running):

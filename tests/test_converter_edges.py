@@ -90,4 +90,5 @@ def test_a_study_may_tighten_the_tolerance(method):
     for converter, step in ((base, base.period), (switching(base, 0.0), base.period / 45)):
         ends = [transient(converter, 0.2e-3, step=step, loads=[resistive(2.4)], initial_v={"RAIL": 0.0},
                           solver={"method": method, "max_step_s": step, "reltol": reltol})["output"][-1] for reltol in (1e-3, 1e-6)]
+        assert min(ends) > 0.5 * converter.output_v
         assert ends[1] == pytest.approx(ends[0], rel=2e-3)

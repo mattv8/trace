@@ -1,6 +1,4 @@
 import shutil
-import sys
-from types import ModuleType
 
 import pytest
 from test_cosim import fault_declaration, pulse, trace
@@ -28,7 +26,7 @@ def fault_store(tmp_path):
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 def test_fault_cli_runs_recorded_pads_through_solver(fault_store, monkeypatch, capsys):
-    store, _, sha = fault_store
+    store, head, sha = fault_store
     report = run_cli(monkeypatch, capsys, store, "--pin-trace", sha, "--fault-case", "A6-pro",
                      "--settings", "{}")
     assert report["status"] == "simulated", report["limitations"]
@@ -36,35 +34,14 @@ def test_fault_cli_runs_recorded_pads_through_solver(fault_store, monkeypatch, c
     assert report["qualifying"] is False
     assert report["stimulus"]["sha256"] == sha
     assert report["engine"] == "ngspice"
+    assert report["revision"] == head["revision"]
+    assert report["fault_case"] == "A6-pro"
+    assert "capture" not in report
+    assert report["fault"]["recorded_events"]
     summary = lab_results.list_results(store, PROJECT)[0]
     assert summary["source"] == "cli"
     assert summary["fault_case"] == "A6-pro"
     assert summary["stimulus_sha256"] == sha
-
-
-def test_fault_cli_dispatches_and_stores_result(fault_store, monkeypatch, capsys):
-    store, head, sha = fault_store
-    calls = []
-
-    def solve(design, settings, timeline):
-        calls.append((design, settings, timeline))
-        return {"status": "simulated", "engine": "controlled", "axis": "ms", "x": [], "traces": [],
-                "events": [], "checks": [], "limitations": []}
-
-    module = ModuleType("tracecad.circuits.garage.fault_replay")
-    module.run_fault = solve
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    report = run_cli(monkeypatch, capsys, store, "--pin-trace", sha, "--fault-case", "A6-pro",
-                     "--settings", "{}")
-    assert report["revision"] == head["revision"]
-    assert calls[0][1]["scenario"] == "door"
-    assert calls[0][1]["fault"] == "none"
-    assert calls[0][2].action_ns == 625_000_000
-    assert report["stimulus"]["sha256"] == sha
-    assert report["fault_case"] == "A6-pro"
-    assert "capture" not in report
-    assert any("qualif" in item.lower() for item in report["limitations"])
-    assert lab_results.list_results(store, PROJECT)[0]["source"] == "cli"
 
 
 @pytest.mark.parametrize("args", [
@@ -98,18 +75,9 @@ def test_fault_cli_rejects_duplicate_settings(fault_store, monkeypatch, capsys):
                                      "--settings", '{"scenario":"light","scenario":"door"}')
 
 
-@pytest.mark.parametrize("raises", [True, False])
-def test_fault_backend_failure_does_not_fall_back(fault_store, monkeypatch, capsys, raises):
+def test_fault_backend_failure_does_not_fall_back(fault_store, monkeypatch, capsys):
     store, _, sha = fault_store
-    module = ModuleType("tracecad.circuits.garage.fault_replay")
-
-    def fail(*args):
-        if raises:
-            raise ValueError("solver unavailable")
-        return {"status": "unavailable", "limitations": ["solver unavailable"], "traces": [], "x": []}
-
-    module.run_fault = fail
-    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
     report = run_cli(monkeypatch, capsys, store, "--pin-trace", sha, "--fault-case", "A6-pro",
                      "--settings", "{}")
     assert report["status"] == "unavailable"

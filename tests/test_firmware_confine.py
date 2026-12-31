@@ -262,6 +262,36 @@ def test_a_service_that_does_not_react_is_unhealthy_in_time(folders, serve, monk
     assert time.monotonic() - started >= 0.2
 
 
+def test_health_answer_deadline_is_not_extended(monkeypatch, tmp_path):
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def settimeout(self, timeout):
+            timeouts.append(timeout)
+
+        def connect(self, path):
+            pass
+
+        def sendall(self, data):
+            pass
+
+        def recv(self, size):
+            return b"x"
+
+    timeouts = []
+    clock = iter([100.0, 100.1, 100.21])
+    monkeypatch.setattr(emulator_health, "ANSWER_SECONDS", 0.2)
+    monkeypatch.setattr(emulator_health.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(emulator_health.socket, "socket", lambda *args: Connection())
+    with pytest.raises(TimeoutError):
+        emulator_health._ask(tmp_path / "seat.sock", NAME)
+    assert timeouts == pytest.approx([0.2, 0.1])
+
+
 def test_an_answer_in_small_pieces_does_not_extend_the_time(folders, monkeypatch):
     """The whole answer would be right, but it takes ten times as long as the check may wait."""
     monkeypatch.setattr(emulator_health, "ANSWER_SECONDS", 0.2)

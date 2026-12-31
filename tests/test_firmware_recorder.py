@@ -155,6 +155,10 @@ def same_as_evidence(recorder, events, serial, path, scenario, pins):
     stream, complete = evidence(path, scenario, pins)
     assert timed(events) == timed(complete)
     assert serial == stream.serial
+    annotations = [event for event in events if event["kind"] == "uart"]
+    assert sum(int(event["detail"].split()[0]) for event in annotations) == len(serial)
+    assert all(event["detail"].endswith(" bytes (untimed)") for event in annotations)
+    assert bool(annotations) == bool(serial)
     assert (recorder.restarted, recorder.inconclusive_feedback) == (stream.restarted, stream.inconclusive_feedback)
     assert [event["at_ns"] for event in events] == sorted(event["at_ns"] for event in events)
     assert evaluate(scenario, events, serial=recorder.serial_matches, restarted=recorder.restarted,
@@ -189,6 +193,7 @@ def replay(stage, contents, scenario, pins, cuts):
         stage.now = clock_ns
         more, text = drain(recorder)
         assert all(event["at_ns"] < clock_ns for event in more)
+        assert sum(int(event["detail"].split()[0]) for event in more if event["kind"] == "uart") == len(text)
         assert recorder.reached_ns == clock_ns
         events += more
         serial += text
@@ -426,6 +431,7 @@ def test_a_run_that_was_ended_keeps_its_record_up_to_the_last_clock(stage):
     events, serial = finish(recorder, partial=True)
     assert max(event["at_ns"] for event in events) == 140 and recorder.reached_ns == 200
     assert serial == UART[:-4]
+    assert [event["detail"] for event in events if event["kind"] == "uart"] == [f"{len(serial)} bytes (untimed)"]
 
 
 def test_a_run_that_was_ended_still_shows_a_wrong_echo(stage):

@@ -471,6 +471,14 @@ def test_extreme_time_raises_value_error():
         drive_from_trace(trace(pulse()), "door", 1e308, 0.1)
 
 
+@pytest.mark.parametrize("bad", [True, False, "1", None, float("nan"), float("inf"), -1, 61])
+@pytest.mark.parametrize("field", ["command_s", "lead_out_s"])
+def test_invalid_time_types_and_bounds_are_rejected(bad, field):
+    values = {"command_s": 0.5, "lead_out_s": 0.1, field: bad}
+    with pytest.raises(ValueError, match=field):
+        drive_from_trace(trace(pulse()), "door", **values)
+
+
 def test_initial_high_is_not_a_rising_edge():
     value = trace([event(25, 250_000_000, "hiz")], initial={25: "high"})
     with pytest.raises(ValueError, match="rising edge"):

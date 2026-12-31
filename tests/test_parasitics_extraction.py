@@ -890,10 +890,12 @@ def test_range_covers_the_resistive_plane_from_its_lowest_to_its_highest_frequen
     loop = [_supply() + _wires((2, 4, ABOVE), (14, 4, ABOVE)) + _load(14)]
     sheet = reference.Sheet((-3.25, 19.25), (-1.25, 12.25), 0.5, sheet_ohm=RHO / 35e-6)
     middle = result.closed_inductance_h[0][0]
-    formed, slow = (reference.sheet_loops(loop, sheet, frequency=frequency)[0, 0].imag / (2 * math.pi * frequency)
-                    for frequency in (result.lowest_hz, 1e3))
+    assert result.highest_hz == result.limits.highest_hz
+    formed, slow, fast = (reference.sheet_loops(loop, sheet, frequency=frequency)[0, 0].imag / (2 * math.pi * frequency)
+                          for frequency in (result.lowest_hz, 1e3, result.highest_hz))
     assert formed == pytest.approx(middle, rel=0.03)
     assert slow > 1.2 * middle
+    assert result.inductance.low * middle < fast < result.inductance.high * middle
 
 
 @pytest.mark.parametrize("radius", [0.05, 0.1, 0.2])

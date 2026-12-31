@@ -30,6 +30,19 @@ ALL = pytest.mark.parametrize("converter", [GENERIC, HIGH_VOLTAGE, FAST, REGULAT
 SEEDS = range(12)
 
 
+def interpolated_mean(wave, name, start, end):
+    time, values = wave["x"], wave[name]
+    assert time[0] <= start < end <= time[-1]
+    inside = (time > start) & (time < end)
+    points = np.concatenate(([start], time[inside], [end]))
+    return np.trapezoid(np.interp(points, time, values), points) / (end - start)
+
+
+def test_interpolated_mean_includes_window_endpoints():
+    wave = {"x": np.array([0.0, 1.0, 2.0]), "v": np.array([0.0, 2.0, 0.0])}
+    assert interpolated_mean(wave, "v", 0.5, 1.5) == pytest.approx(1.5, abs=0)
+
+
 def operating_point(converter: Converter, load: dict) -> dict[str, float]:
     return {name: values[0] for name, values in solve(converter, {"analysis": "op", "loads": [load]}).items()}
 
@@ -47,9 +60,9 @@ def test_operating_point_is_the_average_of_the_switching_form(converter, share):
     window = begins[0], begins[-1]
     # While pulses are skipped the regulator holds the valley, so half of that ripple is missing here.
     skipping = share < 0.1
-    assert point["output"] == pytest.approx(mean(wave, "output", *window), rel=2e-3 if skipping else 2e-5)
+    assert point["output"] == pytest.approx(interpolated_mean(wave, "output", *window), rel=2e-3 if skipping else 2e-5)
     # The input current of the switching form itself moves by 0.3% with the step size.
-    assert point["input"] == pytest.approx(mean(wave, "input", *window), rel=0.01 if skipping else 5e-3)
+    assert point["input"] == pytest.approx(interpolated_mean(wave, "input", *window), rel=0.01 if skipping else 5e-3)
 
 
 @pytest.mark.parametrize("share", [0.1, 0.5, 1.0])

@@ -56,11 +56,13 @@ def test_pinned_manifest_facts_are_not_replaced_by_catalog():
 def test_corner_precedence_and_release_aggregation():
     design, models = supervisor(release_delay=0.28)
     bench = {"id": "b", "corners": [{"id": "high", "parameters": {"U1": {"release_delay": 0.29}}}]}
-    records, diagnostics = inspect_design_overrides(design, models, [(bench, "release"), (bench, "diagnostic")])
+    diagnostic = {"id": "diag", "corners": [{"id": "low", "parameters": {"U1": {"release_delay": 0.12}}}]}
+    records, diagnostics = inspect_design_overrides(design, models, [(bench, "release"), (diagnostic, "diagnostic")])
     assert [item["purpose"] for item in records] == ["release", "diagnostic"]
-    assert [item["requested"] for item in records] == [0.29, 0.29]
+    assert [item["requested"] for item in records] == [0.29, 0.12]
     assert len(diagnostics) == 1
     assert diagnostics[0]["basis"] == "outside_published"
+    assert (diagnostics[0]["bench"], diagnostics[0]["corner"], diagnostics[0]["requested"]) == ("b", "high", 0.29)
 
 
 def test_effective_nondefault_without_explicit_override_is_ignored():

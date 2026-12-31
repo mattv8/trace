@@ -83,6 +83,7 @@ def test_examples_keep_their_wave_and_balance_every_net(path, bench):
     assert_reproduced(design, settings, found)
     assert_balanced(design, found)
     assert found.missing == {}
+    assert max(np.max(np.abs(current)) for current in found.pads.values()) > 1e-12
 
 
 @pytest.fixture(scope="module")
@@ -97,6 +98,7 @@ def test_garage_board_keeps_its_wave_and_balances_every_net(garage, bench):
     assert_reproduced(garage, settings, found)
     assert_balanced(garage, found)
     assert found.missing == {}
+    assert max(np.max(np.abs(current)) for current in found.pads.values()) > 1e-12
 
 
 def test_plane_feed_currents_match_the_independent_prototype():

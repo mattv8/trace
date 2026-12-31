@@ -54,6 +54,7 @@ def test_rejects_missing_feedback_capability():
 
 def test_exact_decimal_endpoint_is_sampled_once():
     result = couple(Firmware(), Electrical(), {**scenario(), "duration_s": 0.07, "step_s": 0.01})
+    assert result["samples"][0]["time_s"] == 0.0
     assert [sample["time_s"] for sample in result["samples"]] == pytest.approx([i / 100 for i in range(8)])
 
 

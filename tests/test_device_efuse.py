@@ -235,7 +235,6 @@ def test_tps259535dsgr_powered_replug_and_qod_discharge(method, alt_order):
     assert traces["vout"][-1] < 4.0
 
 
-@pytest.mark.skipif(not _HAS_NGSPICE, reason="ngspice unavailable")
 def test_body_diode_current_is_c1_at_both_joins():
     vf, ron, step = 0.65, 0.1, 1e-7
     upper_join = vf + 20 * 0.04
@@ -245,6 +244,7 @@ def test_body_diode_current_is_c1_at_both_joins():
 
     assert current(-1.0) == 0.0
     assert current(1.0) == pytest.approx((1.0 - vf) / ron, rel=1e-4)
+    assert body_diode_current_a(2.0, vf, 0.01) == pytest.approx((2.0 - vf) / 0.05, rel=1e-5)
     for join in (0.0, upper_join):
         left_slope = (current(join) - current(join - step)) / step
         right_slope = (current(join + step) - current(join)) / step
@@ -282,7 +282,6 @@ def test_reverse_body_diode_past_the_upper_join_matches_the_model(method, alt_or
     """VOUT held 2.0 V above a stiff VIN drives the diode beyond its linear-tail join at 1.45 V."""
     design = _qod_design({"qod_ohm": 0.0}, alt_order=alt_order)
     vf = EfuseQod.DEFAULTS["body_diode_v"]
-    ron = EfuseQod.DEFAULTS["on_resistance"]
     bench = {
         "id": "upper_join",
         "analysis": "tran",
@@ -300,7 +299,7 @@ def test_reverse_body_diode_past_the_upper_join_matches_the_model(method, alt_or
     _, traces = _run_bench(design, bench)
     rev_v = traces["vout"][-1] - traces["vin"][-1]
     assert rev_v > vf + 20 * 0.04
-    assert -traces["ipath"][-1] == pytest.approx(body_diode_current_a(rev_v, vf, ron), rel=0.05)
+    assert -traces["ipath"][-1] == pytest.approx((rev_v - vf) / 0.05, rel=0.05)
 
 
 @pytest.mark.skipif(not _HAS_NGSPICE, reason="ngspice unavailable")

@@ -48,6 +48,7 @@ def test_control_request_must_match_the_plan(tmp_path, monkeypatch):
     try:
         assert netrun._serve(control, [], {}, [], time.monotonic() + 10, ("stop-broker",)) == \
             "unsupported control request"
+        assert not (directory / "1.done").exists()
     finally:
         control.close()
 
@@ -161,6 +162,7 @@ def driver_service(project, work):
         deadline = time.monotonic() + config["done_wait_s"]
         while not done.exists() and time.monotonic() < deadline:
             if stop_marker(project).exists():
+                (here / "refused_done_exists.json").write_text(json.dumps(done.exists()), encoding="utf-8")
                 return
             time.sleep(0.02)
         if not done.exists():
@@ -212,7 +214,8 @@ with (here / "calls.jsonl").open("a", encoding="utf-8") as log:
     log.write(json.dumps({"args": args, "env": sorted(os.environ),
                           "image": os.environ.get("TRACE_ESP32_IMAGE"), **extra}) + "\n")
 if args[:2] == ["image", "inspect"]:
-    sys.stdout.write(config["image_id"] + "\n")
+    image_id = config["driver_image"] if args[-1] == "trace-netsim:local" else config["image_id"]
+    sys.stdout.write(image_id + "\n")
     sys.exit(0)
 if any("sha256sum" in argument for argument in args):
     sys.stdout.write(config["hash_line"] + "\n")
@@ -532,6 +535,7 @@ def test_a_refused_request_gets_no_done_file_so_the_driver_cannot_proceed(standi
     result = run(standin, tmp_path)
     assert result.refusal is not None and result.status == "exited"
     assert result.observations is None
+    assert json.loads((standin["dir"] / "refused_done_exists.json").read_text()) is False
 
 
 def test_a_failed_control_action_is_refused(standin, tmp_path):
@@ -577,6 +581,11 @@ def test_a_failed_teardown_is_reported_and_the_run_is_not_ended(standin, tmp_pat
 
 def test_missing_or_oversized_observation_file_is_none(standin, tmp_path):
     configure(standin, observations=None)
+    assert run(standin, tmp_path).observations is None
+
+
+def test_oversized_observation_file_is_none(standin, tmp_path):
+    configure(standin, observations="x" * (8 * 1024 * 1024 + 1))
     assert run(standin, tmp_path).observations is None
 
 

@@ -36,7 +36,7 @@ from mux_campaign import (
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 
-TIMES = int(os.environ.get("TRACE_MUX_CAMPAIGN", "1"))
+TIMES = max(1, int(os.environ.get("TRACE_MUX_CAMPAIGN", "1")))
 SETTINGS = [{"method": method, **({"reltol": reltol} if reltol else {})} for method in ("trap", "gear") for reltol in (1e-2, None, 1e-6)]
 SELECTS_IN2 = ((0.0, 2.0), (1e-4, 2.0), (1.01e-4, 0.0))
 

@@ -142,10 +142,14 @@ def test_garage_runs_scenarios_and_faults(monkeypatch):
     ]
     assert report["passed"] and not report["blockers"], "\n".join([*incomplete, *report["blockers"]])
     assert len(report["runs"]) == garage_run_count()
+    assert all(run["checks"] for run in report["runs"])
     assert all(run["stimulus"] == garage_model.capture_identity() for run in report["runs"])
     assert not incomplete and all(run["engine"] == "ngspice" for run in report["runs"]), incomplete
     scenarios = {run["settings"]["scenario"] for run in report["runs"]}
     assert REQUIRED_GARAGE_SCENARIOS <= scenarios
+    assert {run["settings"]["scenario"] for run in report["runs"] if run["settings"]["load_ma"] == 500} >= {
+        "lock", "usb", "brownout", "sweep", "handover", "handover_command",
+    }
     assert {run["settings"]["fault"] for run in report["runs"]} == {"none", "open_led", "open_fuse"}
     handover = [run for run in report["runs"] if run["settings"]["scenario"] in {"handover", "handover_command"}]
     assert {(run["settings"]["voltage"], run["settings"]["load_ma"]) for run in handover
@@ -178,6 +182,7 @@ def test_handover_continuity_gates_garage_qualification(monkeypatch, continuity,
     monkeypatch.setattr(lab, "_analyze", fake_analyze)
     report = simulate(example("garage-controller"), "revision")
     assert report["passed"] is passed
+    assert all(check_statuses(run).get("Source handover") == "pass" for run in report["runs"])
     handover = [run for run in report["runs"] if run["settings"]["scenario"] == "handover"]
     assert handover
     for run in handover:

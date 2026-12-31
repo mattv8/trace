@@ -89,7 +89,7 @@ def test_strip_line_inductance_matches_the_published_nbs_value():
 @pytest.mark.parametrize("width, height", GEOMETRIES)
 def test_surface_inductance_stays_within_half_a_percent(width, height, thickness):
     expected = reference.external_inductance(width, thickness, height)
-    assert surface(width, thickness, height).surface_inductance() == pytest.approx(expected, rel=6e-3, abs=0)
+    assert surface(width, thickness, height).surface_inductance() == pytest.approx(expected, rel=5e-3, abs=0)
 
 
 @pytest.mark.parametrize("width, height", GEOMETRIES)

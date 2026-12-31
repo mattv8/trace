@@ -174,6 +174,8 @@ def test_both_forms_agree_while_the_input_is_lost(clock, ramp_a, changes):
             "initial_v": {"RAIL": converter.output_v}, "solver": {"max_step_s": step}})))
     moments = np.linspace(0.2e-3, 0.74e-3, 55)
     averaged, pulsed = (np.interp(moments, wave["x"], wave["output"]) for wave in waves)
+    assert min(averaged[0], pulsed[0]) > 0.5 * converter.output_v
+    assert min(averaged[-1], pulsed[-1]) > 0.1 * converter.output_v
     assert np.abs(averaged - pulsed).max() < 15e-3
 
 
@@ -259,6 +261,7 @@ def test_both_forms_agree_where_dropout_meets_the_valley_limit(limits, options, 
     converter = replace(REGULATOR, vin=vin, top_ohm=80.4e3, capacitance=30e-6,
                         parameters=REGULATOR.parameters | limits | options)
     outputs = settled_in_both_forms(converter, load)
+    assert min(outputs) > 0.1 * converter.output_v
     assert abs(outputs[0] - outputs[1]) < 0.012
     if limits == WEAKEST and options == RECOVERY:
         assert max(outputs) < 3.9

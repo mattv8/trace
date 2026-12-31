@@ -1,5 +1,9 @@
+import base64
 import smtplib
+import socketserver
 import ssl
+import subprocess
+import threading
 import traceback
 from email import policy
 from email.parser import BytesParser
@@ -133,6 +137,85 @@ def test_plain_authentication_requires_tls_and_advertised_mechanism(
     assert methods.index("ehlo") < methods.index("auth") < methods.index("send_message")
     if security == "starttls":
         assert methods.index("starttls") < methods.index("ehlo")
+
+
+@pytest.mark.parametrize("security", ["starttls", "tls"])
+def test_smtp_plain_authentication_over_loopback_tls(monkeypatch, tmp_path, security):
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+         "-keyout", str(key), "-out", str(cert), "-subj", "/CN=localhost",
+         "-addext", "subjectAltName=IP:127.0.0.1"],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    received = []
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            secure = security == "tls"
+            if secure:
+                self.connection = context.wrap_socket(self.connection, server_side=True)
+                self.rfile = self.connection.makefile("rb")
+                self.wfile = self.connection.makefile("wb")
+            self.wfile.write(b"220 localhost ESMTP\r\n")
+            self.wfile.flush()
+            while line := self.rfile.readline():
+                command = line.rstrip(b"\r\n")
+                if command.startswith(b"ehlo "):
+                    response = (b"250-localhost\r\n250 AUTH PLAIN\r\n" if secure
+                                else b"250-localhost\r\n250 STARTTLS\r\n")
+                elif command == b"STARTTLS":
+                    self.wfile.write(b"220 Ready\r\n")
+                    self.wfile.flush()
+                    self.connection = context.wrap_socket(self.connection, server_side=True)
+                    self.rfile = self.connection.makefile("rb")
+                    self.wfile = self.connection.makefile("wb")
+                    secure = True
+                    continue
+                elif command.startswith(b"AUTH PLAIN "):
+                    received.append(("auth", secure, base64.b64decode(command.split()[-1])))
+                    response = b"235 authenticated\r\n"
+                elif command.lower().startswith((b"mail from:", b"rcpt to:")):
+                    response = b"250 OK\r\n"
+                elif command.lower() == b"data":
+                    self.wfile.write(b"354 send data\r\n")
+                    self.wfile.flush()
+                    message = bytearray()
+                    while (part := self.rfile.readline()) != b".\r\n":
+                        if not part:
+                            return
+                        message.extend(part)
+                    received.append(("message", secure, bytes(message)))
+                    response = b"250 queued\r\n"
+                elif command == b"QUIT":
+                    self.wfile.write(b"221 goodbye\r\n")
+                    self.wfile.flush()
+                    return
+                else:
+                    response = b"500 unknown command\r\n"
+                self.wfile.write(response)
+                self.wfile.flush()
+
+    server = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        password = tmp_path / "password"
+        password.write_text("secret")
+        configure(monkeypatch, HOST="127.0.0.1", PORT=str(server.server_address[1]),
+                  SECURITY=security, USERNAME="user", PASSWORD_FILE=str(password), AUTHENTICATION="plain")
+        monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+        mail.send_reset(mail.settings(), "user@example.com", "https://example.com/reset", 1735689605)
+    finally:
+        server.shutdown()
+        thread.join(timeout=10)
+        server.server_close()
+    assert not thread.is_alive()
+    assert received[0] == ("auth", True, b"\x00user\x00secret")
+    assert received[1][0:2] == ("message", True)
+    assert b"user@example.com" in received[1][2]
 
 
 @pytest.mark.parametrize("ehlo_code,mechanisms", [(250, "LOGIN"), (500, "PLAIN")])

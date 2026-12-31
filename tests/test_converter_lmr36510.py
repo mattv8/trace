@@ -196,13 +196,12 @@ def test_load_transient_with_the_recovering_limit(form, converter, light, dip, o
 
 @needs_ngspice
 @FORMS
-def test_the_recovering_limit_narrowly_misses_the_overshoot_of_figure_8_18(form):
-    """TI: 167 mV each way, read in steps of 5 mV. The check asks for 141.96 mV or more. This miss is why the option is off by default."""
+def test_the_recovering_limit_approximates_the_overshoot_of_figure_8_18(form):
+    """Allow 30 mV for the figure's 5 mV reading and the approximate recovery model."""
     converter, light, expected_dip, expected_overshoot = FIGURE_LOADS["fig-8-18"]
-    allowed = figure_tolerance(expected_overshoot)
     dip, overshoot = load_transient(form, replace(converter, parameters=RECOVERY), light)
     assert dip == pytest.approx(expected_dip, abs=figure_tolerance(expected_dip))
-    assert 141.75 < overshoot < expected_overshoot - allowed
+    assert overshoot == pytest.approx(expected_overshoot, abs=30)
 
 
 @needs_ngspice

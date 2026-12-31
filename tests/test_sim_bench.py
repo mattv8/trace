@@ -105,11 +105,11 @@ def test_digital_duration_and_nested_schema_are_required():
 def test_delay_uses_nearest_later_rising_crossing():
     wave = {"axis": "s", "x": [0, 1, 2, 3, 4, 5],
             "traces": [{"name": "ref", "values": [0, 1, 0, 0, 1, 0]},
-                       {"name": "v", "values": [0, 0, 1, 0, 0, 1]}]}
+                       {"name": "v", "values": [0, 0, 1, 0, 0, 2]}]}
     assertion = {"id": "d", "probe": "v", "reference": "ref", "metric": "delay",
                  "threshold": 0.5, "maximum": 1}
     check = evaluate({"assertions": [assertion]}, wave, [])[0]
-    assert check["value"] == pytest.approx(1)
+    assert check["value"] == pytest.approx(0.75)
     assert check["unit"] == "s"
     assert check["status"] == "pass"
 

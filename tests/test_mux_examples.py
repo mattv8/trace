@@ -37,7 +37,13 @@ def load(name: str) -> dict:
 
 
 def checks(name: str, bench: str, corner: str) -> dict[str, dict]:
-    return {check["name"]: check for check in solve(load(name), {"bench": bench, "corner": corner}).checks()}
+    design = load(name)
+    declared = next(item for item in design["simulation_spec"]["testbenches"] if item["id"] == bench)
+    expected = {check["id"] for check in declared["assertions"]}
+    assert expected
+    results = {check["name"]: check for check in solve(design, {"bench": bench, "corner": corner}).checks()}
+    assert results.keys() == expected
+    return results
 
 
 def test_every_case_in_the_files_is_listed():

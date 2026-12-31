@@ -24,6 +24,7 @@ from converter_designs import (
     transient,
 )
 from converter_reference import ripple_current, ripple_voltage, simulate
+from test_converter_averaged import interpolated_mean
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 ALL = pytest.mark.parametrize("averaged", [GENERIC, HIGH_VOLTAGE, FAST, REGULATOR],
@@ -62,8 +63,9 @@ def test_every_pulse_follows_an_exact_event_driven_solver(averaged, method):
     assert len(measured) >= cycles - 1
     assert np.abs(measured[:, :2] - expected[:, :2]).max() < 0.005 * period
     assert np.abs(measured[:, 2:] - expected[:, 2:]).max() < 0.02 * ripple
-    window = duration - 10 * period, duration
-    assert mean(wave, "output", *window) == pytest.approx(exact.mean_output(*window), rel=5e-5)
+    window = duration - 11 * period, duration - period
+    reference = {"x": exact.time, "output": exact.output}
+    assert interpolated_mean(wave, "output", *window) == pytest.approx(interpolated_mean(reference, "output", *window), rel=5e-5)
 
 
 @pytest.mark.parametrize(("method", "steps_per_cycle"), [("trap", 25), ("trap", 50), ("trap", 100), ("gear", 25), ("gear", 100)])
@@ -76,13 +78,16 @@ def test_step_size_and_integration_method_do_not_change_the_result(method, steps
                      output_v=converter.output_v, command_a=load_a + converter.value("minimum_peak"),
                      first_clock=period / 4 - 5e-9)
     expected = [pulse for pulse in exact.pulses if pulse.start > window[0]]
-    wave = transient(converter, window[1], step=period / steps_per_cycle, record_from=window[0],
+    wave = transient(converter, window[1], step=period / steps_per_cycle, record_from=window[0] - period,
                      loads=[resistive(load)], method=method, initial_v={"RAIL": converter.output_v})
     found = pulses(wave, converter.vin / 2)
+    found = found[found[:, 0] > window[0]]
     on_time = np.mean([pulse.stop - pulse.start for pulse in expected])
     assert np.mean(found[:, 1] - found[:, 0]) == pytest.approx(on_time, abs=0.002 * period)
     assert np.mean(found[:, 3]) == pytest.approx(np.mean([pulse.peak for pulse in expected]), rel=1e-3)
-    assert mean(wave, "output", *window) == pytest.approx(exact.mean_output(*window), rel=3e-5)
+    window = window[0], window[1] - period
+    reference = {"x": exact.time, "output": exact.output}
+    assert interpolated_mean(wave, "output", *window) == pytest.approx(interpolated_mean(reference, "output", *window), rel=3e-5)
 
 
 @ALL

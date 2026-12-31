@@ -132,7 +132,9 @@ def test_passing_lab_results_never_substitute_for_qualification_and_caps_report_
     assert "slow-brownout/nominal" in text
     assert "solver plot precheck" in text or "solver binary plot stream" in text
     assert "2.0 MiB" in text and "2097152 bytes" in text
-    assert re.search(r"\d+\.\d+ MiB \(\d+ bytes\)", text)
+    actual = re.search(r"actual/estimated (\d+\.\d+) MiB \((\d+) bytes\)", text)
+    assert actual is not None, text
+    assert int(actual.group(2)) > 2097152
 
     bench = design["simulation_spec"]["testbenches"][0]
     bench["probes"].extend({"id": f"v{i}", "kind": "voltage", "net": f"N{i}"} for i in range(11, 31))

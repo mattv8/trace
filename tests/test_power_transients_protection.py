@@ -196,4 +196,5 @@ def test_hot_plug_through_schottky_and_suppressor_matches_a_separate_solver(volt
 
 def test_hot_plug_peak_converges_with_the_step():
     peaks = [run(_protected_input(30.0, step=step)).peak("BULK")[1] for step in (100e-9, 20e-9, 5e-9)]
+    assert min(peaks) > 20.0
     assert max(peaks) - min(peaks) < 0.05

@@ -1,10 +1,12 @@
 import hashlib
+import importlib.util
 import json
 import re
 import shutil
 import struct
 import sys
 import tempfile
+import types
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,7 +16,7 @@ from test_esp32_accept import write_build_metadata
 from test_esp32_netrun import STANDIN
 
 from tracecad.cli import example
-from tracecad.esp32 import accept_network, netjudge, netrun, runs, suite
+from tracecad.esp32 import accept_network, netjudge, netrun, observations, runs, suite
 from tracecad.esp32 import record as records
 from tracecad.lab_evidence import firmware_view
 from tracecad.store import Store
@@ -26,6 +28,7 @@ EXAMPLE_NETWORK = TESTS.parent / "examples" / "garage-controller" / "network"
 PROJECT = "garage-controller"
 IMAGE = "trace-emulator:local"
 IMAGE_ID = "sha256:" + "e" * 64
+SIMULATOR_ID = "sha256:" + "b" * 64
 SOURCE = "c" * 40
 NOW = datetime(2026, 12, 21, tzinfo=UTC)
 EMQX = "emqx:5.8.8@sha256:" + "b" * 64
@@ -122,7 +125,7 @@ def build_world(root: Path):
               "observations": observation_bytes(suite_digest(root)).decode("utf-8"),
               "driver_exit": 0, "done_wait_s": 3, "image_id": IMAGE_ID, "ps_output": {}, "ps_exit": 0,
               "driver_tap": None, "driver_stderr": None, "efuse_write": None, "emulator_image": None,
-              "emulator_cmd": None, "driver_image": IMAGE_ID, "stderr_extra": None, "driver_logs": None,
+              "emulator_cmd": None, "driver_image": SIMULATOR_ID, "stderr_extra": None, "driver_logs": None,
               "hash_line": "%s  /usr/local/bin/qemu-system-xtensa" % ("a" * 64)}
     (standin / "config.json").write_text(json.dumps(config), encoding="utf-8")
     result = {"store": store, "build": build, "qemu": qemu, "compose": compose, "client": client,
@@ -336,18 +339,48 @@ def test_every_launch_and_the_profile_use_the_resolved_image_id(default_network_
                        ["image", "inspect", "--format", "{{.Id}}", "trace-netsim:local"]]
 
 
+def test_netsim_writer_observations_are_readable_by_acceptance(tmp_path, monkeypatch):
+    peer = types.ModuleType("netsim.peer")
+    peer.Message = type("Message", (), {})
+    uart = types.ModuleType("netsim.uart")
+    uart.UartLine = type("UartLine", (), {})
+    monkeypatch.setitem(sys.modules, "netsim", types.ModuleType("netsim"))
+    monkeypatch.setitem(sys.modules, "netsim.peer", peer)
+    monkeypatch.setitem(sys.modules, "netsim.uart", uart)
+    path = TESTS.parent / "tools" / "esp32" / "netsim" / "netsim" / "observations.py"
+    spec = importlib.util.spec_from_file_location("netsim_observation_contract", path)
+    writer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(writer)
+    output = tmp_path / "observations.jsonl"
+    observer = writer.Observer(output, clock=lambda: 0)
+    try:
+        observer.start(SCENARIO, "a" * 64, DRIVER)
+        observer.record("greeting", at=1, value="hello")
+        observer.end_complete(at=2)
+    finally:
+        observer.close()
+    parsed = observations.parse(output.read_bytes(), scenario=SCENARIO)
+    assert parsed.complete
+    assert parsed.suite_sha256 == "a" * 64
+    assert parsed.driver_sha256 == DRIVER
+    assert parsed.rows[1]["value"] == "hello"
+
+
 def test_a_run_is_launched_with_the_plan_the_manifest_gives(world, monkeypatch):
     plans = []
+    images = []
     real = netrun.run
 
     def capturing(plan, loaded, **kwargs):
         plans.append(plan)
+        images.append((kwargs["image"], kwargs["simulator_image"]))
         return real(plan, loaded, **kwargs)
 
     monkeypatch.setattr(netrun, "run", capturing)
     write_build_record(world, manifest_target="demo-sensor")
     accept(world)
     assert len(plans) == 3
+    assert images == [(IMAGE_ID, SIMULATOR_ID)] * 3
     assert all(plan.scenario == SCENARIO and plan.end_ns == 1_000_000_000 and plan.controls == ()
                and plan.device_host == "demo-sensor.local" and plan.manifest_target == "demo-sensor"
                and plan.ntp_silent is False for plan in plans)

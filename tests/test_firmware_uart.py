@@ -141,7 +141,18 @@ def test_reply_before_boundary_cannot_pass(tmp_path):
     })
     answer = record(tmp_path, scenario,
                     "T 100 111\nT 101 107\nU 86806 112\nU 173612 10\n", b"ok")
-    assert answer["status"] != "pass"
+    assert answer["status"] == "fail"
+
+
+@pytest.mark.parametrize(("tx_start", "status"), [(173612, "fail"), (173613, "pass")])
+def test_reply_at_boundary_is_excluded(tmp_path, tx_start, status):
+    scenario = Scenario.model_validate({
+        "id": "uart", "end_ns": 1_000_000,
+        "uart": [{"at_ns": 0, "uart": 0, "baud": 115200, "hex": "700a"}],
+        "checks": [{"kind": "serial", "contains": "ok", "after_ns": 173612}],
+    })
+    lab = f"U 86806 112\nU 173612 10\nT {tx_start} 111\nT {tx_start + 1} 107\n"
+    assert record(tmp_path, scenario, lab, b"ok")["status"] == status
 
 
 def test_omitted_newline_and_no_reply_cannot_pass(tmp_path):
@@ -152,7 +163,7 @@ def test_omitted_newline_and_no_reply_cannot_pass(tmp_path):
         "checks": [{"kind": "serial", "contains": "pong", "after_ns": 373612}],
     })
     answer = record(tmp_path, scenario, "U 86806 112\nU 173612 105\nU 286806 110\nU 373612 103\n", b"")
-    assert answer["status"] != "pass"
+    assert answer["status"] == "fail"
 
 
 @pytest.mark.parametrize(("lab", "raw"), [

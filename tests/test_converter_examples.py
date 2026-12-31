@@ -43,16 +43,17 @@ def test_every_bench_would_notice_a_converter_that_never_starts(name):
 def test_every_bench_runs_and_meets_its_targets(name, bench, corner):
     design = load(name)
     declared = next(item for item in design["simulation_spec"]["testbenches"] if item["id"] == bench)
+    names = [check["id"] for check in declared["assertions"]]
+    assert names
     result = service.run(design, {"bench": bench, "corner": corner})
     assert result["status"] == "simulated", result["limitations"]
     assert not result["coverage"]["missing"]
     # These corners have too little input voltage on purpose.
     expected = "fail" if corner in ("dropout", "undervoltage") else "pass"
-    names = [check["id"] for check in declared["assertions"]]
     assert len(result["checks"]) == len(names)
     assert {check["name"] for check in result["checks"]} == set(names)
     assert {check["name"]: check["status"] for check in result["checks"]} == {
-        name: expected for name in names}
+        check: expected for check in names}
 
 
 @pytest.mark.parametrize("name", CONVERTERS)

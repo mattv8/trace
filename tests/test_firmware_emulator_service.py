@@ -709,6 +709,8 @@ def test_entries_that_vanish_before_their_clean_up_are_not_errors(tmp_path, monk
     base = tmp_path / "vol"
     base.mkdir()
     (base / "gone").write_text("x")
+    (base / "remaining").write_text("x")
+    (base / "also-remaining").write_text("x")
     real_listdir = os.listdir
 
     def listdir(descriptor):
@@ -719,7 +721,8 @@ def test_entries_that_vanish_before_their_clean_up_are_not_errors(tmp_path, monk
     monkeypatch.setattr(protocol.os, "listdir", listdir)
     descriptor = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        protocol.clear_entries(descriptor, older_than=time.time())
+        assert protocol.clear_entries(descriptor, older_than=time.time()) is True
+        assert not list(base.iterdir())
     finally:
         os.close(descriptor)
 

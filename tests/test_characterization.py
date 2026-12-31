@@ -47,7 +47,15 @@ if loaded:
 )
 def test_lookup_preserves_sourced_facts_and_assumptions(model, part):
     result = lookup(model)
+    expected_assumptions = {
+        "lmr36510a": {"buck_efficiency", "buck_current_loop_gain", "buck_proportional_gain", "buck_integral_gain"},
+        "tps2116": {"mux_priority_hysteresis"},
+        "ap2112": {"ldo_current_limit"},
+        "smaj33a": {"tvs_dynamic_resistance"},
+    }
     assert result["part"] == part
+    assert result["facts"]
+    assert result["assumptions"].keys() == expected_assumptions.get(model, set())
     assert result["facts"] == {name: limit._asdict() for name, limit in PARTS[part].items()}
     assert all(fact["source"] for fact in result["facts"].values())
     assert all(value == ASSUMPTIONS[name]._asdict() for name, value in result["assumptions"].items())

@@ -100,6 +100,12 @@ def test_comparison_measures_from_the_first_edge():
     assert stream.compare(frame, late).max_error_ns == 7
 
 
+@pytest.mark.parametrize("offset", [-24, 24])
+def test_comparison_accepts_tolerance_boundary(offset):
+    frame = stream.ramp_frame(65)
+    assert stream.compare(frame, shifted(stream.frame_edges(frame), 7, offset)).max_error_ns == 24
+
+
 def test_comparison_refuses_a_block_that_was_sent_again():
     # A refill that comes too late leaves the first items in the block, and they go out a second time.
     frame = stream.ramp_frame(200)

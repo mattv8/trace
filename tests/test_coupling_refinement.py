@@ -72,7 +72,7 @@ def test_deadline_uses_the_refinement_that_fits(step_us, requested, deadline_us,
     assert corner["estimates"]["loop_shift_s"] == pytest.approx(90e-9, rel=1e-6, abs=0)
     assert corner["estimates"]["refined_shift_s"] == pytest.approx(90e-9, rel=1e-6, abs=0)
     assert (corner["status"], corner["checks"][0]["status"]) == (status, check)
-    assert corner["estimates"]["known_to_s"] == pytest.approx(known_ns * 1e-9)
+    assert corner["estimates"]["known_to_s"] == pytest.approx(known_ns * 1e-9, rel=1e-6, abs=0)
 
 
 def test_the_capped_deadline_has_a_failing_witness():
@@ -225,10 +225,10 @@ def test_missing_ceiling_does_not_erase_a_measured_shift():
     corner = verdict(settings, circuit_for, horizon)
     without_credit(corner)
     rise = next(row for row in corner["inputs"] if row["channel"] == "gpio34" and row["value"])
-    assert rise["refined_shift_s"] == pytest.approx(90e-9)
-    assert corner["estimates"]["refined_shift_s"] == pytest.approx(90e-9)
-    assert corner["estimates"]["loop_shift_s"] == pytest.approx(90e-9)
-    assert corner["estimates"]["shortest_seen_s"] == pytest.approx(0.5 * US)
+    assert rise["refined_shift_s"] == pytest.approx(90e-9, rel=1e-6, abs=0)
+    assert corner["estimates"]["refined_shift_s"] == pytest.approx(90e-9, rel=1e-6, abs=0)
+    assert corner["estimates"]["loop_shift_s"] == pytest.approx(90e-9, rel=1e-6, abs=0)
+    assert corner["estimates"]["shortest_seen_s"] == pytest.approx(0.5 * US, rel=1e-6, abs=0)
 
 
 def response_with_view(view_us):

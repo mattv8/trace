@@ -112,8 +112,15 @@ def test_original_priority_topology_still_exposes_handover_dropout(design, loade
 
 
 @pytest.mark.parametrize(("bench", "corner"), cases("loader"))
-def test_every_case_fails_exactly_the_checks_that_the_readme_explains(bench, corner):
+def test_every_case_fails_exactly_the_checks_that_the_readme_explains(design, bench, corner):
     assert_case_checks("loader", bench, corner)
+    if bench == "relay-stuck" and corner in ("nominal", "led-open", "contact-open"):
+        circuit = deepcopy(design)
+        testbench = next(item for item in circuit["simulation_spec"]["testbenches"] if item["id"] == bench)
+        testbench["probes"].append({"id": "gpio-door", "kind": "voltage", "net": "GPIO25"})
+        traces = run(circuit, bench, corner)["traces"]
+        gpio = next(trace["values"] for trace in traces if trace["name"] == "gpio-door")
+        assert max(gpio) > 2.0
     if bench.startswith("auto-reset"):
         # Bench limits are inclusive. Neither logic signal may finish exactly at its threshold.
         traces = solved("loader", bench, corner).wave["traces"]

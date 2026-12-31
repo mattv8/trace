@@ -239,7 +239,8 @@ def test_oversized_build_output_refused(tmp_path, monkeypatch):
 @pytest.mark.parametrize(("field", "value", "message"), [
     ("subject", [], "unknown subject kind"),
     ("profile", None, "profile"),
-    ("outputs", {"firmware.bin": {"sha256": "not a digest"}}, "output"),
+    ("outputs", {**record_for()["outputs"],
+                 "firmware.bin": {**record_for()["outputs"]["firmware.bin"], "sha256": "not a digest"}}, "output"),
 ])
 def test_invalid_build_fields_are_refused_before_hashing(tmp_path, monkeypatch, field, value, message):
     build = build_dir(tmp_path, record=record_for(**{field: value}))
@@ -502,7 +503,8 @@ def fixture_build(tmp_path, **changes):
 
 
 def test_the_fixture_sources_that_match_the_record_pass(tmp_path):
-    records.check_fixture_sources(fixture_build(tmp_path), sources_dir(tmp_path))
+    validated = records.check_fixture_sources(fixture_build(tmp_path), sources_dir(tmp_path))
+    assert validated.validated_sources == {name: hashlib.sha256(data).hexdigest() for name, data in CONTROLLERS.items()}
 
 
 def test_a_changed_fixture_source_is_refused_and_the_message_names_it(tmp_path):
