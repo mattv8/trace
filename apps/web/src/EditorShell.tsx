@@ -118,7 +118,7 @@ export function ViewTabs(props: ViewTabsProps) {
   }
   return (
     <nav id="view-tabs" aria-label="Project views" data-overlay-page={props.overlayActive || undefined}>
-      <div className="tab-group scroll-quiet" role="tablist" aria-label="Project views">
+      <div id="view-tab-list" className="tab-group scroll-quiet" role="tablist" aria-label="Project views">
         {tabs.map(item => (
           <span className="tab-item" key={item}>
             <button id={`tab-${item}`} role="tab" aria-selected={props.tab === item}
@@ -190,7 +190,7 @@ export function Drawers({ objectsOpen, viewOpen, components, filtered, selected,
       </div>
       <div className="pane-header"><h2>Nets</h2></div>
       <div id="net-list">{[...nets].map(([net, pins]) =>
-        <button className="list-row" key={net} aria-pressed={selectedNet === net} onClick={() => onNet(net)}><span className="mono">{net}</span> <span>{pins.length}</span></button>
+        <button className="list-row" data-net-row={net} key={net} aria-pressed={selectedNet === net} onClick={() => onNet(net)}><span className="mono">{net}</span> <span>{pins.length}</span></button>
       )}</div>
     </section>}
     {objectsOpen && viewOpen && viewSplit.active && <ResizeHandle id="view-panel-resize" controls="view-panel" direction="vertical" ariaLabel="Resize Objects and View panels" value={viewSplit.value} defaultValue={viewSplit.defaultValue} min={viewSplit.min} max={viewSplit.max} valueUnit="pixels" onResize={viewSplit.onResize} onResizeTo={viewSplit.onResizeTo} onResizeEnd={viewSplit.onResizeEnd} onResizeCancel={viewSplit.onResizeCancel} onResizeReset={viewSplit.onResizeReset} flexGutter />}
@@ -228,7 +228,7 @@ function RouteDetails({ route, hiddenLayers, onShowLayer, onClear, onBack, folds
   return <InspectorSection id="route-details" name="route" folds={folds} title={<>Route <RoutePair from={route.from_pad} to={route.to_pad} /></>}
     action={<><span className="badge" data-status={routeTone(route)}>{routeWord(route)}</span><ClearButton label="Clear route" onClick={() => { onClear(); document.getElementById('inspector-toggle')?.focus() }} /></>}>
     <MetaRow items={[<span className="mono">{route.rule_id}</span>, 'From Checks', ...(route.revision ? [formatRevision(project, route.revision)] : [])]} />
-    {hiddenLayers.map(({ layer, segments }) => <p key={layer} className="banner" data-tone="info">
+    {hiddenLayers.map(({ layer, segments }) => <p key={layer} className="banner" data-tone="info" data-hidden-layer={layer}>
       {segments} {segments === 1 ? 'segment is' : 'segments are'} on {layer}, which is hidden. <button className="btn" data-variant="link" type="button" onClick={() => onShowLayer(layer)}>Show {layer}</button>
     </p>)}
     <h3 className="section-title">Supply route</h3>
@@ -341,11 +341,11 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
       {showLayout && <ShowOnLayoutButton onClick={onShowLayout} />}
       <h2 className="section-title">Pins</h2>
       {Object.entries(part.pins ?? {}).map(([pin, net]) => net
-        ? <button className="list-row inspector-row mono" key={pin} aria-label={`Trace net ${net}, pin ${pin}`} aria-pressed={selectedNet === net} onClick={() => onNet(net)}><span>{pin}</span><span>{net}</span></button>
-        : <div className="list-row inspector-row" key={pin}><span>{pin}</span><span>Not connected</span></div>)}
+        ? <button className="list-row inspector-row mono" data-pin-row={pin} key={pin} aria-label={`Trace net ${net}, pin ${pin}`} aria-pressed={selectedNet === net} onClick={() => onNet(net)}><span>{pin}</span><span>{net}</span></button>
+        : <div className="list-row inspector-row" data-pin-row={pin} key={pin}><span>{pin}</span><span>Not connected</span></div>)}
     </InspectorSection> : selected ? <InspectorSection id="component-details" name="component" folds={folds} title={<span className="mono">{selected}</span>} action={<ClearButton label="Clear selection" onClick={onClear} />}>Not in this revision.</InspectorSection> : null}
     {selectedNet && <InspectorSection id="net-details" name="net" folds={folds} title={<>Net <span className="mono">{selectedNet}</span></>} mark={`${nets.get(selectedNet)?.length ?? 0} pins`} action={<ClearButton label="Clear net" onClick={() => onNet('')} />}>
-      {(nets.get(selectedNet) ?? []).map(entry => <button className="list-row inspector-row mono" key={`${entry.ref}.${entry.pin}`} onClick={() => onSelect(entry.ref)}><span>{entry.ref}.{entry.pin}</span><span>{selectedNet}</span></button>)}
+      {(nets.get(selectedNet) ?? []).map(entry => <button className="list-row inspector-row mono" data-net-pin={`${entry.ref}.${entry.pin}`} key={`${entry.ref}.${entry.pin}`} onClick={() => onSelect(entry.ref)}><span>{entry.ref}.{entry.pin}</span><span>{selectedNet}</span></button>)}
       {showLayout && <ShowOnLayoutButton onClick={onShowLayout} />}
     </InspectorSection>}
     {project && !!statusItems?.length && <InspectorSection id="project-status" name="status" folds={folds} title="Status" value={statusSummary}>
@@ -363,7 +363,7 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
       </section>
       <section id="project-runs">
       <h2 className="section-title">Runs</h2>
-      {runs.length ? <div role="list">{runs.map(job => {
+      {runs.length ? <div id="project-run-list" role="list">{runs.map(job => {
         const time = relativeTime(job.created_at, new Date())
         return <div className="project-run-row" role="listitem" data-run-id={job.id} key={job.id}>
           <span>{capitalizeWord(job.kind)}</span><span className="badge" data-status={jobBadgeTone(job.status)}>{capitalizeWord(job.status)}</span>

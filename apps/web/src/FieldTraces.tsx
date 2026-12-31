@@ -164,7 +164,7 @@ export function FieldTraces(props: FieldTracesProps) {
     {!isOlder && <div className="viewer-content" style={style}>
       <LayoutImages assets={assets} view={layout} selectedNet={selectedNet} opacity={drawn ? display.kicadOpacity : 1} pixelsPerMm={view.scale} />
     </div>}
-    <div ref={stage} className="field-stage">
+    <div ref={stage} className="field-stage" data-field-stage>
       {size.width > 0 && drawn && <FieldCopper picture={drawn} view={view} clock={clock} peak={field.peak} layers={layers} focus={layout.focus} selectedNet={selectedNet} tracks={tracks} vias={board?.vias ?? NO_VIAS} />}
       {size.width > 0 && flows && <FieldFlow picture={drawn} view={view} clock={clock} layers={layers} tracks={tracks} />}
       {size.width > 0 && <FieldMarks field={field} picture={drawn} view={view} layers={layers} tracks={tracks} selected={props.selected} chosenNet={props.chosenNet} hovered={hovered} board={board} />}

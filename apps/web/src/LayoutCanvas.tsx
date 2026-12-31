@@ -191,8 +191,8 @@ export function LayoutImages({ assets, view, selectedNet, opacity, pixelsPerMm }
       <KicadImages assets={assets} view={view} opacityOf={name => kicadOpacity(name, view.focus, opacity)} />
       {shapes && <>
         <mask id="field-net-mask" maskUnits="userSpaceOnUse" x={x} y={y} width={width} height={height}>
-          <NetCopper shapes={shapes} colour="#fff" around={around} />
-          <NetCopper shapes={shapes} colour="#000" around={0} />
+          <NetCopper shapes={shapes} colour="white" around={around} />
+          <NetCopper shapes={shapes} colour="black" around={0} />
         </mask>
         <rect data-net-highlight="true" className="field-net-outline" x={x} y={y} width={width} height={height} mask="url(#field-net-mask)" />
       </>}

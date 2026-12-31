@@ -38,7 +38,7 @@ export const ScopeSpectrum = memo(function ScopeSpectrum({ signals, window, widt
     <p id="lab-spectrum-note" className="muted">From a {quantity(window[1] - window[0], units.axis, units)} record: lines are {hertz(1 / (window[1] - window[0]), units.axis)} apart.</p>
     <div className="lab-scope-table"><table id="lab-spectrum-lines" className="data-table">
       <thead><tr><th scope="col">Signal</th><th scope="col" colSpan={LISTED_LINES}>Strongest lines, peak value</th></tr></thead>
-      <tbody className="num">{lines.map(({ signal, found }) => <tr key={signal.id} {...boardHintProps(hintStore, () => hintOf?.(signal.id, signal.number ?? undefined) ?? null, { trackRef })}><td><SignalName signal={signal} /></td>
+      <tbody className="num">{lines.map(({ signal, found }) => <tr key={signal.id} data-spectrum-row={signal.id} {...boardHintProps(hintStore, () => hintOf?.(signal.id, signal.number ?? undefined) ?? null, { trackRef })}><td><SignalName signal={signal} /></td>
         {found.length ? Array.from({ length: LISTED_LINES }, (_, index) => <td key={index}>{found[index] && <>{hertz(found[index].frequency, units.axis)}<br /><span className="muted">{quantity(found[index].amplitude, signal.unit, units)}</span></>}</td>)
           : <td colSpan={LISTED_LINES}>No lines in the visible part.</td>}
       </tr>)}</tbody>

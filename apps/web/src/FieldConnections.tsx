@@ -103,7 +103,7 @@ function PadChooser({ row, name, hintStore, onUse, onCancel }: PadChooserProps) 
     hintStore.set(hint)
   }
   useEffect(() => { showPin(chosen) }, [chosen, hintStore])
-  return <fieldset className="field-connection-chooser" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); onCancel() } }}>
+  return <fieldset className="field-connection-chooser" data-connection-chooser onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); onCancel() } }}>
     <legend>Pad for {name}</legend>
     <div className="field-connection-pads">{row.candidates.map(pin => {
       const handlers = boardHintProps(hintStore, () => hintForPin(pin, placeName(pin, row)), { focusable: true, trackRef: chooserHint })

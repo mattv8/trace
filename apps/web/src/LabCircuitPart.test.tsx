@@ -7,7 +7,7 @@ import type { LabInfo, LabReport, LabResultSummary } from './lab'
 import { LabCircuitPart } from './LabCircuitPart'
 import { sameInspectorData, type LabCircuitInspectorData } from './LabCircuitRunDetails'
 import { createLabRunSession, type LabRunSession } from './labRunSession'
-import { createTestPage } from './reactTestPage'
+import { createTestPage, installTestPage } from './reactTestPage'
 import type { Project } from './types'
 
 /** The page of this test cannot hold a select. */
@@ -31,7 +31,7 @@ const mouse = { pointerType: 'mouse', currentTarget: {} }
 
 let root: Root
 beforeEach(() => {
-  for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+  installTestPage({ globals })
   vi.stubGlobal('HTMLElement', class {})
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
   root = createRoot(place as unknown as Element)
@@ -164,4 +164,9 @@ it('has no hints for a built-in circuit, and still selects', async () => {
   expect(field.hint.get()).toBeNull()
   button('a').onClick()
   expect(calls).toEqual(['select a'])
+})
+
+it('gives the empty result panel a stable hook when no result is shown', async () => {
+  await open()
+  expect(place.all().some(node => node.handlers?.id as unknown === 'lab-result-empty')).toBe(true)
 })

@@ -242,7 +242,7 @@ export function Checks({ groups, notes, revision, candidateSource, pkg, review, 
     <EngineeringNotes review={review} />
     {!!notes?.length && <details id="design-notes" className="details-panel" onToggle={event => setNotesOpen(event.currentTarget.open)}>
       <summary ref={notesSummaryRef}>Board notes <span className="badge" data-status="neutral" data-variant="count">{notes.length}</span></summary>
-      <div className="details-panel-body">
+      <div id="checks-board-notes" className="details-panel-body">
         <p className="muted design-notes-intro">{revision
           ? <>Facts about the board, saved with {formatRevision(project, revision)}. They change only when the design changes.</>
           : 'Facts about the board, saved with each revision. They change only when the design changes.'}</p>

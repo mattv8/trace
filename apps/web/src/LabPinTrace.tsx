@@ -45,7 +45,7 @@ export type PinTracePanelProps = {
 export function PinTracePanel({ state, sha256, scenario, method, steered, width = 800, titleRef, sectionRef, onRetry, onClose }: PinTracePanelProps) {
   const loaded = state.status === 'loaded' ? state.trace : null
   return <section id="lab-pin-trace" ref={sectionRef} aria-labelledby="lab-pin-trace-title">
-    <div className="toolbar">
+    <div className="toolbar" data-pin-trace-toolbar>
       <h3 id="lab-pin-trace-title" ref={titleRef} tabIndex={-1}>{`${METHOD_COPY[method].heading} pin trace, ${scenario.id} ${scenario.title}`}</h3>
       <button className="btn" data-variant="ghost" type="button" onClick={onClose}>Close pin trace</button>
     </div>

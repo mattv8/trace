@@ -40,7 +40,7 @@ export function meshText({ pitch_mm: pitch, error_pct: error, limited_by: limit,
 /** The fold of Lab's Places panel. The inspector shows the body under its own section title. */
 export function FieldValidity(props: Props & LimitProps) {
   if (!props.field.shown?.summary) return null
-  return <details className="field-fold">
+  return <details className="field-fold" data-field-validity-fold>
     <summary>Validity and stack <Icon name="Chevron" /></summary>
     <FieldValidityBody {...props} />
   </details>
@@ -155,7 +155,7 @@ function Stack({ stack, field, canRun }: Props & { stack: FieldSummary['stack'] 
       <h3 id="field-stack-title">Layer stack</h3>
       <span className="badge" data-variant="tag" data-status={stack.assumed ? 'warning' : 'neutral'}>{stack.assumed ? 'Assumed' : 'Declared'}</span>
     </div>
-    <table className="data-table num">
+    <table className="data-table num" data-field-stack-table>
       <thead><tr><th scope="col">Layer</th><th scope="col">Copper</th><th scope="col">To the next</th></tr></thead>
       <tbody>{layerNames(stack).map((name, index) => <tr key={name}>
         <td className="mono">{name}</td>
@@ -183,7 +183,7 @@ function StackForm({ stack, isOwn, onUse, onCancel }: {
   const chosen = choice === 'automatic' ? {} : choice === 'typical' ? typical : own.stack
   const edit = (part: keyof StackDraft, index: number, text: string) =>
     setDraft({ ...draft, [part]: draft[part].map((value, position) => position === index ? text : value) })
-  return <form className="field-stack-form" onSubmit={event => { event.preventDefault(); if (chosen) onUse(chosen) }}>
+  return <form className="field-stack-form" data-field-stack-form onSubmit={event => { event.preventDefault(); if (chosen) onUse(chosen) }}>
     <label>Stack<select autoFocus value={choice} onChange={event => setChoice(event.target.value as StackChoice)}>
       {typical && <option value="typical">Typical {names.length}-layer 1.6 mm</option>}
       <option value="own">Own values</option>

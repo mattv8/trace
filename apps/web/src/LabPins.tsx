@@ -189,7 +189,7 @@ function PinLanes({ mode, axisNs: pollAxisNs, reachedNs, liveReceivedAt, isLiveO
 
   return <section id="firmware-gpio-lanes" ref={section} className="panel" aria-labelledby="firmware-pins-title" aria-busy={isLoading || undefined}>
     <h3 id="firmware-pins-title" className="section-title">Pins</h3>
-    <div className="toolbar lab-pin-toolbar">
+    <div id="lab-pin-toolbar" className="toolbar lab-pin-toolbar">
       {isLive ? <><span className="badge" data-status="info">Live</span><span className="num">Chip time {seconds(placeNs)}</span>
         <label className="lab-pin-span">Show <select id="lab-pin-span" className="field-quiet lab-pin-span-length" value={activeLiveWindowNs} onChange={event => { const next = Number(event.target.value); setLocalWindowNs(next); onLiveWindow?.(next) }}>
           <option value={LIVE_SHORT_WINDOW_NS}>Last 10 s</option><option value={LIVE_WINDOW_NS}>Last 60 s</option>
