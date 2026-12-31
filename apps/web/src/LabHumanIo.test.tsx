@@ -37,8 +37,8 @@ describe('LabHumanIo', () => {
     let page: ReturnType<typeof createTestPage>
     let root: ReturnType<typeof createRoot>
     let createElement: typeof fakePage.createElement
-    let send: ReturnType<typeof vi.fn>
-    let drag: ReturnType<typeof vi.fn>
+    let send: ReturnType<typeof vi.fn<(part: HumanIoPart, mv: number) => void>>
+    let drag: ReturnType<typeof vi.fn<(state: { pin: number; mv: number } | null) => void>>
     let slider: FakeNode
     const renderAnalog = (mv = 1650, injectableAnalog = [32]) => {
       flushSync(() => root.render(<LabHumanIo {...base} readings={[{ ...analogReading, mv }]} live injectableAnalog={injectableAnalog} onAnalog={send} onDragAnalog={drag} />))
@@ -55,8 +55,8 @@ describe('LabHumanIo', () => {
         return node
       }
       installTestPage(page)
-      send = vi.fn()
-      drag = vi.fn()
+      send = vi.fn<(part: HumanIoPart, mv: number) => void>()
+      drag = vi.fn<(state: { pin: number; mv: number } | null) => void>()
       vi.useFakeTimers()
       root = createRoot(page.place as unknown as Element)
       renderAnalog()
