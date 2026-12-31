@@ -73,3 +73,5 @@ def test_biased_storage_with_tiny_esr_emits_a_finite_constraint(esr):
     volts_scale = float(multiplier[1]) if multiplier else 1.0
     assert all(math.isfinite(scale) and scale > 0 for scale in (drop_scale, volts_scale))
     assert drop_scale == volts_scale
+    expected = 1.0 if esr < 1e-5 else max(1e6, 1e4 / max(esr, 1e-4))
+    assert drop_scale == pytest.approx(expected)

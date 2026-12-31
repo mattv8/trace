@@ -271,6 +271,20 @@ def test_reused_consent_shows_expired_message(client, identity_db):
     assert "Start again" not in reused.text
 
 
+def test_consent_cannot_be_approved_by_another_active_user(client, identity_db):
+    client_id = _register(client)
+    owner = _sign_in(identity_db, _create_user(identity_db))
+    other = _sign_in(identity_db, _create_user(identity_db))
+    _, challenge = _pkce()
+    page = client.get("/authorize", params=_authorize_query(client_id, challenge), headers=owner)
+    assert page.status_code == 200
+    data = {"consent": _consent_token(page.text), "decision": "allow"}
+    assert client.post("/authorize", data=data, headers=other).status_code == 400
+    assert _sql(identity_db, "SELECT id FROM oauth_grants") == []
+    assert _sql(identity_db, "SELECT id FROM oauth_authorization_codes") == []
+    assert client.post("/authorize", data=data, headers=owner).status_code == 303
+
+
 def test_authorization_code_round_trip_issues_mcp_bound_bearer(client, identity_db):
     issued = _issue_tokens(client, identity_db)
     body = issued["tokens"]

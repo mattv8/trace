@@ -30,7 +30,7 @@ def _farad_per_metre(width, pitch, layer="F.Cu"):
 def test_capacitance_of_a_track(width, pitch):
     side = STACK.side("F.Cu", True, "In1.Cu"), STACK.side("F.Cu", False, None)
     known = CrossSection(width, 0.035, *side).capacitance()
-    assert _farad_per_metre(width, pitch) == pytest.approx(known, rel=0.05)
+    assert _farad_per_metre(width, pitch) == pytest.approx(known, rel=0.05, abs=0)
 
 
 def test_two_plates_and_the_field_beside_them():
@@ -39,7 +39,8 @@ def test_two_plates_and_the_field_beside_them():
     plates = Plates(grid, STACK, copper)
     charge = plates.charges({"A": np.ones(1), "B": np.zeros(1)})
     known = reference.parallel_plates(200e-6, 0.2e-3, 4.4)
-    assert charge[0, 0].sum() == pytest.approx(known, rel=0.06)
+    assert charge[0, 0].sum() == pytest.approx(known, rel=0.06, abs=0)
+    assert charge[0, 1].sum() == pytest.approx(-known, rel=0.06, abs=0)
 
 
 def test_the_field_above_a_wide_plate_points_away_and_fades():

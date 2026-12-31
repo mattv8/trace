@@ -321,6 +321,15 @@ def test_eligible_design_writes_allowlisted_submission(ready):
     assert prepare_qualified(directory, design, REVISION, []) == []
     with zipfile.ZipFile(directory / "manufacturing-submission.zip") as archive:
         assert set(archive.namelist()) == EXPECTED_ARCHIVE
+        entries = [line.split("  ", 1) for line in archive.read("SHA256SUMS.txt").decode().splitlines()]
+        assert len(entries) == len(archive.namelist()) - 1
+        assert {name for _, name in entries} == set(archive.namelist()) - {"SHA256SUMS.txt"}
+        for digest, name in entries:
+            assert digest == hashlib.sha256(archive.read(name)).hexdigest()
+        rows = list(csv.DictReader(archive.read("bom.csv").decode().splitlines()))
+        assert {row["Designator"]: int(row["Quantity"]) for row in rows} == {
+            component["ref"]: 1 for component in design["components"]
+        }
     cpl = archive_text(directory, "positions.csv")
     assert "U1,7.000,-12.600,Top,0" in cpl
     assert "J2,36.540,-6.980,Top,270" in cpl
@@ -1104,7 +1113,7 @@ def test_legacy_release_run_without_purpose_and_explicit_nonrelease_runs(tmp_pat
     for change in ({"purpose": "diagnostic"}, {"purpose": None}, {"purpose": "other"},
                    {"purpose": ""}, {"diagnostic_suite_digest": "a" * 64}):
         run.update(change)
-        assert reasons()
+        assert reasons() == ["simulation: report contains a diagnostic run"]
         assert fabrication._release_run_problems(run, ("power", "hot", frozenset({"rail"})))
         assert fabrication._run_problems(run)
         for key in change:
@@ -1120,12 +1129,14 @@ def test_diagnostic_runs_never_qualify_a_package(tmp_path, monkeypatch, first_ar
     from tracecad.sim import qualification
 
     design, report = release_fixture()
-    report["runs"][0].update(change)
     monkeypatch.setattr(qualification, "reasons", lambda *_: [])
     monkeypatch.setattr(qualification, "first_article_reasons", lambda *_: [])
     (tmp_path / fabrication.SIMULATION).write_text(json.dumps(report))
+    assert fabrication._simulation_reasons(tmp_path, design, REVISION, report, first_article=first_article) == []
+    report["runs"][0].update(change)
+    (tmp_path / fabrication.SIMULATION).write_text(json.dumps(report))
     reasons = fabrication._simulation_reasons(tmp_path, design, REVISION, report, first_article=first_article)
-    assert any("diagnostic" in reason for reason in reasons)
+    assert reasons == ["simulation: report contains a diagnostic run"]
 
 
 @pytest.mark.parametrize("tamper", [

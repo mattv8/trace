@@ -293,6 +293,7 @@ def test_hosted_live_permissions(identity_db, tmp_path, monkeypatch):
     assert viewer.status_code == 200
     assert viewer.json()["serial"] is None and viewer.json()["serial_allowed"] is False
     assert viewer.json()["injectable"] == []
+    assert viewer.json()["injectable_analog"] == []
     assert state.session(run["id"])["last_poll"] == before
     assert owner.get(view_path).status_code == 200
     assert state.session(run["id"])["last_poll"] > before

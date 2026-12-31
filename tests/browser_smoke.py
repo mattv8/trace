@@ -2589,7 +2589,8 @@ class LongRecord:
     def trace(self, query: dict) -> dict:
         is_seek = "from_ns" in query
         start = bisect.bisect_left(self.times, int(query["from_ns"][0])) if is_seek else int(query["after"][0])
-        end = min(len(self.events), start + self.EVENTS_PER_PAGE)
+        limit = int(query.get("limit", [str(self.EVENTS_PER_PAGE)])[0])
+        end = min(len(self.events), start + min(limit, self.EVENTS_PER_PAGE))
         return {"events": self.events[start:end], "next": end, "more": end < len(self.events), **({"state": self.state(start)} if is_seek else {})}
 
     def marks(self, query: dict) -> dict:
@@ -2726,6 +2727,14 @@ class FirmwareFake:
         return {**run, "work": work}
 
     def handle_long(self, route, part: str, query: dict) -> None:
+        if part == "trace" and "limit" in query:
+            try:
+                valid_limit = int(query["limit"][0]) >= 1
+            except ValueError:
+                valid_limit = False
+            if not valid_limit:
+                route.fulfill(status=422, json={"detail": "limit must be at least 1"})
+                return
         answer = self.long_run if not part else self.long.answer(part, query)
         route.fulfill(json=answer) if answer else route.fulfill(status=503, json={"detail": "Not now"})
 
@@ -2762,6 +2771,15 @@ class FirmwareFake:
             route.fulfill(json={"stopping": True})
         elif path == "/inject" and method == "POST":
             body = request.post_data_json
+            expected_keys = {"expected", "run_id", "gpio", "mv" if "mv" in body else "level"}
+            valid_pins = [part["gpio"] for part in self.capabilities["human_io"] if part["gpio"] is not None]
+            if (set(body) != expected_keys or body["expected"] != self.revision
+                    or body["run_id"] != self.run["id"] or body["gpio"] not in valid_pins
+                    or body["gpio"] < 0
+                    or ("level" in body and body["level"] not in (0, 1))
+                    or ("mv" in body and not 0 <= body["mv"] <= 3300)):
+                route.fulfill(status=422, json={"detail": "invalid injection"})
+                return
             if "mv" in body:
                 self.analog_injections.append((body["mv"], time.monotonic()))
             else:

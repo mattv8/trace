@@ -271,6 +271,7 @@ def test_real_passive_submission_http_and_staleness(tmp_path):
     assert response.status_code == 200
     archive = store.job_dir(project["name"], job_id) / "files" / "manufacturing-submission.zip"
     original = archive.read_bytes()
+    assert response.content == original
     archive.write_bytes(original + b"tampered")
     assert client.get(url).status_code == 404
     archive.write_bytes(original)

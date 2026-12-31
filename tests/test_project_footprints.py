@@ -70,7 +70,7 @@ def test_native_node_roundtrip_and_geometry(definition):
     (("pads", 0, "number"), "bad/path"), (("pads", 0, "shape"), "roundrect"),
     (("pads", 0, "width"), 2), (("pads", 1, "drill"), 1.1),
     (("pads", 1, "drill"), 0), (("pads", 1, "number"), "1"),
-    (("pads",), []), (("pads",), [{}] * 257),
+    (("pads",), []),
     (("outline", "file"), "other.kicad_mod"), (("path",), "/tmp/a"),
 ])
 def test_rejects_invalid_definitions(definition, path, value):
@@ -81,6 +81,13 @@ def test_rejects_invalid_definitions(definition, path, value):
     target[path[-1]] = value
     with pytest.raises(ValidationError):
         ProjectFootprint.model_validate(changed)
+
+
+def test_rejects_too_many_valid_pads(definition):
+    definition["pads"] = [{**definition["pads"][0], "number": str(i)} for i in range(257)]
+    with pytest.raises(ValidationError) as error:
+        ProjectFootprint.model_validate(definition)
+    assert any(item["loc"] == ("pads",) and item["type"] == "too_long" for item in error.value.errors())
 
 
 @pytest.mark.parametrize("identifier", ["../bad", "", "Foo", "a" * 41])
@@ -106,10 +113,12 @@ def test_roundrect_pad_options_and_fab_reference(definition):
                                  solder_paste_margin_ratio=-0.1, paste=False)
     node = footprint_node("example", definition)
     pad = next(item for item in node if str(item[0]) == "pad")
-    assert [str(item[0]) for item in pad[4:]] == [
-        "at", "size", "roundrect_rratio", "layers", "solder_mask_margin",
-        "solder_paste_margin", "solder_paste_margin_ratio",
-    ]
+    options = {str(item[0]): item[1:] for item in pad[4:]}
+    assert options["at"] == [-1, 0, 45]
+    assert options["roundrect_rratio"] == [0.25]
+    assert options["solder_mask_margin"] == [0.05]
+    assert options["solder_paste_margin"] == [-0.02]
+    assert options["solder_paste_margin_ratio"] == [-0.1]
     assert "F.Paste" not in next(item for item in pad if isinstance(item, list) and str(item[0]) == "layers")
     ref = next(item for item in node if str(item[0]) == "property" and item[1] == "Reference")
     assert [str(x) for x in ref[3]] == ["at", "1.7", "0.0"]

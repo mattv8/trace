@@ -30,6 +30,7 @@ def test_first_uncommitted_note_is_invisible_and_uses_head(tmp_path, monkeypatch
     store = Store(tmp_path)
     first = store.save(example("led-circuit"), None)
     second = store.save(first["design"], first["revision"])
+    assert first["revision"] != second["revision"]
     entered, release = threading.Event(), threading.Event()
     original = notes._write
     result = []
@@ -37,9 +38,9 @@ def test_first_uncommitted_note_is_invisible_and_uses_head(tmp_path, monkeypatch
     @contextmanager
     def paused(directory):
         with original(directory) as db:
+            yield db
             entered.set()
             assert release.wait(5)
-            yield db
 
     def add():
         result.append(notes.add(store, "led-circuit", "note", agent=True))

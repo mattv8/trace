@@ -7,7 +7,7 @@ import fields_boards
 import fields_reference as reference
 import numpy as np
 import pytest
-from parasitics_boards import BoardText
+from parasitics_boards import FOUR_LAYERS, BoardText
 
 from tracecad.fields import solution as solution_module
 from tracecad.fields.board import Board
@@ -40,6 +40,15 @@ def test_losses_compute_forms_once_and_preserve_complex_values(monkeypatch, anal
 def test_empty_losses_have_no_forms():
     solution = Solution(None, SimpleNamespace(nets=[], resistive=0), np.array([1.]), "tran", np.empty((0, 1)))
     assert solution.losses == {}
+
+
+def test_straight_track_loss_is_current_squared_times_resistance(tmp_path):
+    text = BoardText().part("J1", p1=("SIG", 5, 5)).part("R1", p1=("SIG", 25, 5)).track("SIG", (5, 5), (25, 5), width=0.3)
+    copper = Copper(Board.read(text.design, text.write(tmp_path), FOUR_LAYERS), 0.25)
+    amps = {"SIG": {("J1", "1"): np.ones(1), ("R1", "1"): -np.ones(1)}}
+    solution = Solution.of(copper, "tran", np.array([0.0]), amps, [], lambda *_: None)
+    resistance = FOUR_LAYERS.resistivity_ohm_m / 35e-6 * 19.2 / 0.3
+    assert solution.losses["SIG"][0] == pytest.approx(resistance, rel=0.015, abs=0)
 
 
 def test_return_ranking_once_keeps_ties_and_original_net_order(monkeypatch):
@@ -142,8 +151,8 @@ def test_ten_stitching_vias_share_the_return_current(tmp_path, hertz):
     base = currents.off_planes(ground, np.vstack([currents.coefficients, np.zeros_like(answer.real)]))[1][:, 0]
     mixing = np.vstack([np.zeros((currents.resistive, 2)), np.concatenate([answer.real, answer.imag], axis=1)])
     eddy = currents.off_planes(ground, mixing)[1]
-    through = np.abs(base + eddy[:, 0] + 1j * eddy[:, 1])
-    np.testing.assert_allclose(through, np.abs(known), atol=0.1 * np.abs(known).max())
+    through = base + eddy[:, 0] + 1j * eddy[:, 1]
+    np.testing.assert_allclose(through, -known, atol=0.1 * np.abs(known).max())
 
 
 def test_a_pad_number_with_two_pins_makes_no_hot_spot_between_them(tmp_path):

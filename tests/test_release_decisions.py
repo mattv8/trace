@@ -251,7 +251,8 @@ def test_failed_queue_publication_keeps_the_bypass_available(board, warning, mon
     assert release_decisions.read(jobs, name)["items"][0]["decision"] is not None
 
 
-def test_withdrawal_during_generation_never_publishes_ready(board, warning, monkeypatch):
+@pytest.mark.parametrize("withdraw", [False, True])
+def test_withdrawal_during_generation_never_publishes_ready(board, warning, monkeypatch, withdraw):
     from tracecad import release_decisions
 
     jobs, project = board
@@ -261,7 +262,12 @@ def test_withdrawal_during_generation_never_publishes_ready(board, warning, monk
                                      "risk", "Fixture", agent=False)
 
     def run(source, output, kind, *, decisions, firmware, **kwargs):
-        release_decisions.withdraw(jobs, name, rev, saved["fingerprint"], saved["history"][0]["id"], agent=True)
+        erc = {"sheets": [{"violations": []}]}
+        drc = {"violations": [], "unconnected_items": [], "schematic_parity": []}
+        for filename, report in (("erc.json", erc), ("drc.json", drc), ("parity.json", drc)):
+            (output / filename).write_text(json.dumps(report))
+        if withdraw:
+            release_decisions.withdraw(jobs, name, rev, saved["fingerprint"], saved["history"][0]["id"], agent=True)
         (output / "manufacturing-submission.zip").write_bytes(b"stale")
         return {"status": "ready", "findings": [], "gate": {
             "status": "eligible", "revision": rev, "firmware_binding": firmware,
@@ -274,9 +280,17 @@ def test_withdrawal_during_generation_never_publishes_ready(board, warning, monk
     assert jobs.run_once()
     directory = jobs.store.job_dir(name, build["id"])
     persisted = json.loads((directory / "job.json").read_text())
-    assert persisted["status"] == "partial"
-    assert persisted["gate"]["status"] == "blocked"
-    assert not (directory / "files" / "manufacturing-submission.zip").exists()
+    archive = directory / "files" / "manufacturing-submission.zip"
+    if withdraw:
+        assert persisted["status"] == "partial"
+        assert persisted["gate"]["status"] == "blocked"
+        assert any("Release inputs changed during the build" in blocker["message"]
+                   for blocker in persisted["gate"]["blockers"])
+        assert not archive.exists()
+    else:
+        assert persisted["status"] == "ready"
+        assert persisted["gate"]["status"] == "eligible"
+        assert archive.read_bytes() == b"stale"
 
 
 def test_firmware_override_cannot_clear_a_later_failure_or_another_image(board):

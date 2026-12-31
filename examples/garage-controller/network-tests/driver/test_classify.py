@@ -1,5 +1,6 @@
 import pytest
 from driver.observe import (
+    MAX_DISCOVERY_TOPICS,
     ObservationRefused,
     body_class,
     classify_uart,
@@ -35,6 +36,22 @@ def test_classifies_the_firmware_lines(raw, expected):
 def test_a_status_never_keeps_a_free_text_value():
     cls, fields = classify_uart(b'{"connected":true,"version":"x y"}')
     assert cls == "status" and fields["dropped"] == ["version"]
+
+
+@pytest.mark.parametrize(("address", "expected"), [
+    ("127.0.0.1", False),
+    ("169.254.1.1", False),
+    ("224.0.0.1", False),
+    ("255.255.255.255", False),
+    ("192.168.1.2", True),
+    ("8.8.8.8", True),
+    ("not-an-address", None),
+])
+def test_ip_classification(address, expected):
+    cls, fields = classify_uart(f'{{"connected":true,"ip":"{address}"}}'.encode())
+    assert cls == "status"
+    assert fields == ({"connected": True, "dropped": ["ip"]} if expected is None else
+                      {"connected": True, "ip_assigned": expected})
 
 
 def test_topic_labels_and_payload_views():
@@ -97,6 +114,13 @@ def test_discovery_rows_keep_only_known_topics():
                               ["homeassistant/x/y/config: extra entity"], [])
     assert fields == {"topics": ["homeassistant/button/garage_controller_door/config"], "problem_count": 1,
                       "problem_codes": ["unexpected-entity"]}
+
+
+def test_discovery_topic_limit():
+    topic = "homeassistant/button/garage_controller_door/config"
+    assert len(discovery_fields([topic] * MAX_DISCOVERY_TOPICS, [], [])["topics"]) == MAX_DISCOVERY_TOPICS
+    with pytest.raises(ObservationRefused, match="too many discovery topics"):
+        discovery_fields([topic] * (MAX_DISCOVERY_TOPICS + 1), [], [])
 
 
 def test_problem_codes_are_closed():

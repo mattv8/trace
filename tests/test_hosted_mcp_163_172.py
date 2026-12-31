@@ -473,7 +473,8 @@ def test_http_batch_permissions_follow_run_and_read(identity_db, tmp_path, monke
     monkeypatch.setenv("TRACE_PUBLIC_URL", "http://localhost")
     password = "a synthetic test password"
     bootstrap(identity_db, "owner@example.org", password, "Owner")
-    app = create_app(Store(tmp_path), None, identity_db=identity_db)
+    project_store = Store(tmp_path)
+    app = create_app(project_store, None, identity_db=identity_db)
     owner, viewer, editor = [TestClient(app, base_url="http://localhost", headers={"X-Trace-Request": "1"})
                              for _ in range(3)]
     assert owner.post("/api/auth/login", json={"email": "owner@example.org", "password": password}).is_success
@@ -488,6 +489,18 @@ def test_http_batch_permissions_follow_run_and_read(identity_db, tmp_path, monke
     batch = "/api/projects/led-circuit/lab/fields/batch"
     assert viewer.post(batch, json={"results": ["a" * 64]}).status_code == 403
     assert editor.post(batch, json={"results": []}).status_code == 400
+    from tracecad import field_store
+
+    batch_id = "b" * 32
+    with field_store.transaction(project_store, "led-circuit") as db:
+        field_batch._tables(db)
+        db.execute("INSERT INTO field_batches VALUES (?, ?, ?, ?)", (batch_id, 0, 0, "{}"))
+        db.execute("INSERT INTO field_batch_items (batch_id, ordinal, result) VALUES (?, ?, ?)",
+                   (batch_id, 0, "a" * 64))
+    for member in (viewer, editor):
+        response = member.get(f"{batch}/{batch_id}")
+        assert response.status_code == 200
+        assert response.json()["id"] == batch_id
     missing = f"{batch}/{'c' * 32}"
     assert viewer.get(missing).status_code == 404
     assert editor.get(missing).status_code == 404
@@ -498,3 +511,4 @@ def test_http_batch_permissions_follow_run_and_read(identity_db, tmp_path, monke
     assert outsider.post("/api/auth/login", json={"email": "outsider@example.org", "password": password}).is_success
     assert outsider.post(batch, json={"results": ["a" * 64]}).status_code == 404  # Strangers see no project.
     assert outsider.get(missing).status_code == 404
+    assert outsider.get(f"{batch}/{batch_id}").status_code == 404

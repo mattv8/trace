@@ -27,7 +27,9 @@ describe('createPresser', () => {
     expect(onChange.mock.calls.map(([set]) => [...set])).toEqual([['SW1'], []])
     await flush()
     expect(send.mock.calls).toEqual([[0, 0]])
-    await vi.advanceTimersByTimeAsync(MIN_HOLD_MS)
+    await vi.advanceTimersByTimeAsync(MIN_HOLD_MS - 1)
+    expect(send.mock.calls).toEqual([[0, 0]])
+    await vi.advanceTimersByTimeAsync(1)
     expect(send.mock.calls).toEqual([[0, 0], [0, 1]])
   })
   it('suppresses releases after a failed press and reports errors', async () => {

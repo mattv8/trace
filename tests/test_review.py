@@ -319,15 +319,23 @@ def test_old_gate_requires_rebuilding(project):
 
 
 def test_superseded_package_is_not_eligible(project):
+    from tracecad.fabrication import REQUIRED_STEPS, target_of
     from tracecad.review import read
 
     store, jobs, revision = project
-    save_job(store, revision, kind="manufacturing", gate={"status": "eligible", "steps": [], "blockers": [],
-                                                          "required_evidence": []})
     design = store.inspect("board")["design"]
+    firmware = jobs._firmware("board", revision)
+    gate = {"status": "eligible", "steps": [
+        {"id": step, "status": "pass", "revision": revision} for step in REQUIRED_STEPS
+    ], "blockers": [], "required_evidence": [], "fabrication": target_of(design),
+        "firmware_binding": firmware, "firmware": firmware["evaluation"]}
+    save_job(store, revision, kind="manufacturing", gate=gate)
+    assert read(store, jobs, "board", revision)["package"]["state"] == "eligible"
     design["notes"] = ["another revision"]
     store.save(design, revision)
-    assert read(store, jobs, "board", revision)["package"]["state"] == "blocked"
+    package = read(store, jobs, "board", revision)["package"]
+    assert package["state"] == "blocked"
+    assert any("newer revision" in item["message"] for item in package["blockers"])
 
 
 def test_prior_resolution_is_shown_when_a_record_reopens(project):

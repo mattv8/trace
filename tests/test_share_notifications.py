@@ -106,12 +106,30 @@ def test_unconfigured_invalid_recipient_and_role(identity_db, delivery, monkeypa
 
 @pytest.mark.parametrize("limit", ["actor", "recipient"])
 def test_rate_limits(identity_db, delivery, monkeypatch, limit):
+    workers = []
+    messages = []
+
+    def thread(*args, **kwargs):
+        worker = threading.Thread(*args, **kwargs)
+        workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(notifications, "Thread", thread)
+    monkeypatch.setattr(mail, "send_message", lambda *args: messages.append(args))
     monkeypatch.setattr(notifications, "ACTOR_LIMIT" if limit == "actor" else "RECIPIENT_LIMIT", 2)
     with connect(identity_db, write=True) as conn:
         for _ in range(2):
             audit(conn, delivery["actor_id"], "project.notification.queue", project_id="project",
                   target_id=delivery["recipient_id"])
     assert notifications.queue_project_shared(identity_db, **delivery, role="viewer") == "skipped"
+    for worker in workers:
+        worker.join(5)
+        assert not worker.is_alive()
+    assert messages == []
+    with connect(identity_db) as conn:
+        assert conn.execute(
+            "SELECT count(*) AS n FROM audit_events WHERE action='project.notification.queue'"
+        ).fetchone()["n"] == 2
 
 
 def test_delivery_failure_releases_slot(identity_db, delivery, monkeypatch, caplog):
@@ -163,6 +181,16 @@ def test_notification_slots_are_separate(identity_db, delivery):
 
 def test_bookkeeping_database_error_releases_slot(identity_db, delivery, monkeypatch, caplog):
     slots = threading.BoundedSemaphore(1)
+    workers = []
+    messages = []
+
+    def thread(*args, **kwargs):
+        worker = threading.Thread(*args, **kwargs)
+        workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(notifications, "Thread", thread)
+    monkeypatch.setattr(mail, "send_message", lambda *args: messages.append(args))
     monkeypatch.setattr(notifications, "_delivery_slots", slots)
 
     def fail(*args, **kwargs):
@@ -170,6 +198,10 @@ def test_bookkeeping_database_error_releases_slot(identity_db, delivery, monkeyp
 
     monkeypatch.setattr(notifications, "connect", fail)
     assert notifications.queue_project_transferred(identity_db, **delivery) == "skipped"
+    for worker in workers:
+        worker.join(5)
+        assert not worker.is_alive()
+    assert messages == []
     assert slots.acquire(timeout=5)
     slots.release()
     assert "secret recipient and credentials" not in caplog.text

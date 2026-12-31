@@ -127,10 +127,11 @@ def test_pad_has_multiple_available_connection_cells():
 
 def test_fine_pitch_pad_anchors_are_on_actual_roundrect_copper():
     # U3 pad 2's envelope and roundrect copper at the garage example's alignment.
+    roundrect = box(23.79, 25.355, 23.99, 25.925).buffer(0.05)
     pad = {"net": "VCC", "shape": box(23.74, 25.305, 24.04, 25.975),
+           "copper_shape": roundrect,
            "center": (23.89, 25.64), "front": True, "through": False}
     router = _Router([pad], [], 40, 30)
-    roundrect = box(23.79, 25.355, 23.99, 25.925).buffer(0.05)
     anchors = router._anchors("VCC", pad)
     assert anchors
     assert all(layer == 0 and roundrect.contains(Point(x * 0.1, y * 0.1))

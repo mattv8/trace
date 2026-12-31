@@ -203,10 +203,13 @@ def test_firmware_ignores_private_and_generated_files(repo):
     (repo / "src" / ".env").write_text("secret")
     (repo / "src" / "private.key").write_text("key")
     (repo / "src" / "main.c").write_text("source")
+    (repo / "src" / "build").mkdir()
+    (repo / "src" / "build" / "output.bin").write_text("generated")
     git(repo, "add", "-f", "src")
     initialize(repo, snapshot(), ["U1:.:esp32"])
     (repo / "src" / ".env").write_text("changed")
     (repo / "src" / "private.key").write_text("changed")
+    (repo / "src" / "build" / "output.bin").write_text("changed")
     check(repo)
 
 

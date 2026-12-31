@@ -27,6 +27,12 @@ def test_generated_identities_and_provision(tmp_path):
     assert broker.public_key().public_numbers() == broker_key.public_key().public_numbers()
     assert broker.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName) == ["broker.netsim.test"]
     device = x509.load_pem_x509_certificate((tmp_path / "device.crt").read_bytes())
+    assert ca.extensions.get_extension_for_class(x509.BasicConstraints).value.ca is True
+    for leaf in (broker, device):
+        assert leaf.extensions.get_extension_for_class(x509.BasicConstraints).value.ca is False
+    assert broker.issuer == ca.subject
+    assert device.issuer == device.subject
+    device.public_key().verify(device.signature, device.tbs_certificate_bytes, ec.ECDSA(hashes.SHA256()))
     key = serialization.load_pem_private_key((tmp_path / "device.key").read_bytes(), None)
     assert isinstance(key.curve, ec.SECP256R1)
     assert device.public_key().public_numbers() == key.public_key().public_numbers()

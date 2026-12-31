@@ -878,13 +878,18 @@ def test_fault_gate_rejects_impossible_claims(defect):
     elif defect == "zero-window":
         item["closures"][0].update(window_ns=0, closure_ns=0)
     elif defect == "runs":
-        item["runs"] = 6
+        for scenario in data["scenarios"]:
+            scenario["runs"] = 6
     elif defect == "environment":
         data["interventions"][0]["count"] = 1
     else:
         poke = next(entry for entry in data["interventions"] if entry["id"] == "A9-gpio-out-fault-0-poke")
         poke["count" if defect == "count" else "confirmed_by"] = 2 if defect == "count" else "not a W"
-    assert not evidence.evaluate("firmware-faults", data).passed
+    result = evidence.evaluate("firmware-faults", data)
+    assert not result.passed
+    if defect == "runs":
+        assert any("requires three to five fault runs" in blocker for blocker in result.blockers)
+        assert not any("share one run count" in blocker for blocker in result.blockers)
 
 
 def test_fault_gate_allows_zero_duration_but_refuses_negative():
@@ -934,8 +939,13 @@ def test_fault_gate_enforces_closure_window_and_capacity(change):
     if change == "window":
         closures[0]["window_ns"] = 20_000_000_001
     else:
+        closures[0]["closure_ns"] = 0
         closures.extend(copy.deepcopy(closures[0]) for _ in range(256))
-    assert not evidence.evaluate("firmware-faults", data).passed
+    result = evidence.evaluate("firmware-faults", data)
+    assert not result.passed
+    expected = "fault run bound" if change == "window" else "exceeds the closure row limit"
+    assert any(expected in blocker for blocker in result.blockers)
+    assert not any("overlapping closures" in blocker for blocker in result.blockers)
 
 
 def test_subject_accepts_new_profile_kind_and_unknown_target():

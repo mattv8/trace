@@ -23,13 +23,14 @@ def run(tmp_path):
             '  [ -z "$INSPECT_ERROR" ] || { echo "$INSPECT_ERROR" >&2; exit 1; }\n'
             '  echo "$DIGEST" ;;\nesac',
         )
-        executable("cosign", f"exit {cosign_exit}")
+        executable("cosign", f'printf "%s\\n" "$@" > "$COSIGN_LOG"\nexit {cosign_exit}')
         log, github_env = tmp_path / "log", tmp_path / "env"
         github_env.touch()
         env = {
             **os.environ,
             "PATH": f"{tmp_path}:{os.environ['PATH']}",
             "LOG": str(log),
+            "COSIGN_LOG": str(tmp_path / "cosign-log"),
             "GITHUB_ENV": str(github_env),
             "INSPECT_ERROR": inspect_error,
             "DIGEST": DIGEST,
@@ -41,6 +42,14 @@ def run(tmp_path):
         process = subprocess.run(
             ["bash", str(SCRIPT)], check=False, env=env, capture_output=True, text=True
         )
+        if not inspect_error:
+            assert (tmp_path / "cosign-log").read_text().splitlines() == [
+                "verify", f"{IMAGE}@{DIGEST}",
+                "--certificate-identity",
+                "https://github.com/mattv8/trace/.github/workflows/release.yml@refs/tags/v1.0.0",
+                "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
+                "--certificate-github-workflow-sha", "b" * 40,
+            ]
         return process, github_env.read_text(), log.read_text()
 
     return _run

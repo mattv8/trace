@@ -150,16 +150,33 @@ def test_project_api_reads_malformed_job_revisions(tmp_path):
 
 
 def test_get_ignores_a_manufacturing_attempt_with_malformed_timestamp(tmp_path, monkeypatch):
-    store = Store(tmp_path)
+    from tracecad.cli import example
+    from tracecad.fabrication import REQUIRED_STEPS, target_of
+    from tracecad.store import Store as ProjectStore
+
+    store = ProjectStore(tmp_path)
+    project = store.save(example("led-circuit"), None)
     jobs = Jobs(store)
-    job = jobs.submit("project", store.revision, "manufacturing")
-    job.update(status="ready", files=[], gate={"status": "eligible"})
-    (store.job_dir("project", job["id"]) / "job.json").write_text(json.dumps(job))
+    name, revision = project["name"], project["revision"]
+    job = jobs.submit(name, revision, "manufacturing")
+    firmware = jobs._firmware(name, revision)
+    gate = {"status": "eligible", "steps": [
+        {"id": step, "status": "pass", "revision": revision} for step in REQUIRED_STEPS
+    ], "fabrication": target_of(project["design"]), "firmware_binding": firmware,
+        "firmware": firmware["evaluation"]}
+    job.update(status="ready", files=[], gate=gate)
+    (store.job_dir(name, job["id"]) / "job.json").write_text(json.dumps(job))
+    assert jobs.get(name, job["id"])["gate"]["status"] == "eligible"
     monkeypatch.setattr(jobs, "_jobs", lambda _: iter([
-        {"id": "other", "kind": "manufacturing", "revision": store.revision, "created_at": []},
+        {"id": "other", "kind": "manufacturing", "revision": revision, "created_at": []},
     ]))
-    monkeypatch.setattr(jobs, "_firmware", lambda *_: (_ for _ in ()).throw(ValueError("unavailable")))
-    assert jobs.get("project", job["id"])["gate"]["status"] == "blocked"
+    assert jobs.get(name, job["id"])["gate"]["status"] == "eligible"
+    monkeypatch.setattr(jobs, "_jobs", lambda _: iter([
+        {"id": "other", "kind": "manufacturing", "revision": revision, "created_at": job["created_at"]},
+    ]))
+    gate = jobs.get(name, job["id"])["gate"]
+    assert gate["status"] == "blocked"
+    assert any("newer revision or manufacturing attempt" in blocker["message"] for blocker in gate["blockers"])
 
 
 def test_queue_runs_and_serves_only_safe_artifacts(tmp_path, monkeypatch):

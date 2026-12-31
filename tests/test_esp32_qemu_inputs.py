@@ -206,8 +206,8 @@ class TestPatchRunner(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
-            if not expected:
-                self.assertEqual((tree / "file").read_text(), original)
+            contents = "a\nB\nc\n" if expected and patch_text else original
+            self.assertEqual((tree / "file").read_text(), contents)
 
     def test_clean_and_empty_series(self):
         patch = "--- a/file\n+++ b/file\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n"

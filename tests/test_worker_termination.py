@@ -3,6 +3,7 @@ import io
 import json
 import logging
 import subprocess
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,15 +52,27 @@ def test_command_failure_diagnostics(tmp_path, monkeypatch, caplog, code, counts
 
 
 def test_timeout(tmp_path, monkeypatch):
-    job = worker._Job("kicad", tmp_path, tmp_path)
-    monkeypatch.setattr(worker.subprocess, "Popen", lambda *a, **kw: Process())
+    job = worker._Job(sys.executable, tmp_path, tmp_path)
+    processes = []
+    popen = subprocess.Popen
 
-    def timeout(process):
-        raise subprocess.TimeoutExpired(process.args, 1)
+    def spawn(*args, **kwargs):
+        process = popen(*args, **kwargs)
+        processes.append(process)
+        return process
 
-    monkeypatch.setattr(job, "_wait", timeout)
-    assert not job.command([], "parity.json")
-    assert job.termination == {"kind": "timeout", "step": "parity.json", "transient": False}
+    monkeypatch.setattr(worker.subprocess, "Popen", spawn)
+    monkeypatch.setattr(worker, "TIMEOUT_SECONDS", 0.1)
+    try:
+        assert not job.command(["-c", "import time; time.sleep(60)"], "parity.json")
+        assert job.termination == {"kind": "timeout", "step": "parity.json", "transient": False}
+        assert len(processes) == 1
+        assert processes[0].returncode is not None
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
 
 
 def test_nontransient_failure_overrides_prior_signal(tmp_path, monkeypatch):

@@ -57,8 +57,10 @@ def test_refuses_an_extra_key(tmp_path):
 
 def test_refuses_a_repeated_key(tmp_path):
     path = tmp_path / "scenario.json"
-    path.write_text('{"schema":"trace.network-scenario/1","schema":"trace.network-scenario/1"}')
-    with pytest.raises(ScenarioError):
+    path.write_text('{"schema":"trace.network-scenario/1","id":"hello","id":"hello",'
+                    '"end_ns":1,"suite_sha256":"' + DIGEST
+                    + '","firmware_version":null,"manifest_target":null}')
+    with pytest.raises(ScenarioError, match="scenario file cannot be read or parsed"):
         load(path)
 
 

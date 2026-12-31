@@ -41,6 +41,11 @@ def profile():
     return parse_profile((ROOT / "firmware/esp32_profile_example/acceptance.json").read_bytes())
 
 
+def assert_blocker(result, expected):
+    assert not result.passed
+    assert any(expected in blocker for blocker in result.blockers), result.blockers
+
+
 def pulse_record():
     from tracecad.esp32.record import BuildRecord, build_record_intervention
 
@@ -75,15 +80,15 @@ def test_profile_pulses_pass_and_reject_legacy_gate():
     data = pulse_record()
     result = evidence.evaluate("firmware-profile-pulses", data)
     assert result.passed, result.blockers
-    assert not evidence.evaluate("firmware-pulses", data).passed
-    assert not evidence.evaluate("firmware-profile-faults", data).passed
+    assert_blocker(evidence.evaluate("firmware-pulses", data), "Profile evidence cannot satisfy a legacy gate")
+    assert_blocker(evidence.evaluate("firmware-profile-faults", data), "Acceptance profile binding is missing or inconsistent")
 
 
 @pytest.mark.parametrize("sources", [{"other.cpp": "e" * 64}, {"src/main.cpp": "e" * 64, "extra.cpp": "f" * 64}])
 def test_profile_source_set_must_match_subject_sources(sources):
     data = pulse_record()
     data["subject"]["controller_sources_sha256"] = sources
-    assert not evidence.evaluate("firmware-profile-pulses", data).passed
+    assert_blocker(evidence.evaluate("firmware-profile-pulses", data), "Acceptance profile sources do not match")
 
 
 def test_legacy_build_record_may_say_no_acceptance_profile_was_used():
@@ -97,13 +102,13 @@ def test_malformed_build_profile_digest_is_still_a_marker():
     data = record("emulated-peripheral", "fixture", list(evidence.PULSE_CHECKS), "shape")
     data["interventions"] = [{"id": "build-record", "kind": "environment",
                               "description": "acceptance profile sha256 malformed;"}]
-    assert not evidence.evaluate("firmware-pulses", data).passed
+    assert_blocker(evidence.evaluate("firmware-pulses", data), "Profile evidence cannot satisfy a legacy gate")
 
 
 @pytest.mark.parametrize("gate", ["firmware-pulses", "firmware-faults"])
 def test_firmware_gates_cannot_evaluate_stimulus(gate):
     item = {"method": "emulated-peripheral", "sha256": "a" * 64, "interventions": []}
-    assert not evidence.evaluate_stimulus(gate, [item]).passed
+    assert_blocker(evidence.evaluate_stimulus(gate, [item]), "Firmware gate requires evaluate")
 
 
 def test_profile_tampering_with_rewritten_profile_digests_rejects_original_build_binding():
@@ -112,7 +117,7 @@ def test_profile_tampering_with_rewritten_profile_digests_rejects_original_build
     changed = evidence.FirmwareEvidence.model_validate(data).acceptance_profile.sha256
     data["acceptance_profile_sha256"] = changed
     data["interventions"][1]["image_sha256"] = changed
-    assert not evidence.evaluate("firmware-profile-pulses", data).passed
+    assert_blocker(evidence.evaluate("firmware-profile-pulses", data), "matching build-record profile digest")
 
 
 @pytest.mark.parametrize("change", ["missing", "overlong", "duplicate"])
@@ -122,14 +127,14 @@ def test_profile_requires_one_exact_build_profile_digest(change):
     data["interventions"][0]["description"] = {
         "missing": "no profile digest", "overlong": token + "0;", "duplicate": token + "; " + token + ";",
     }[change]
-    assert not evidence.evaluate("firmware-profile-pulses", data).passed
+    assert_blocker(evidence.evaluate("firmware-profile-pulses", data), "matching build-record profile digest")
 
 
 def test_stripped_profile_with_only_build_digest_rejects_legacy_gate():
     data = record("emulated-peripheral", "fixture", list(evidence.PULSE_CHECKS), "shape")
     data["interventions"] = [{"id": "build-record", "kind": "environment",
                               "description": f"checked against it, acceptance profile sha256 {profile().sha256};"}]
-    assert not evidence.evaluate("firmware-pulses", data).passed
+    assert_blocker(evidence.evaluate("firmware-pulses", data), "Profile evidence cannot satisfy a legacy gate")
 
 
 @pytest.mark.parametrize("change", ["profile", "digest", "kind", "intervention", "target", "checks"])
@@ -147,7 +152,15 @@ def test_profile_pulses_reject_inconsistent_binding(change):
         data["subject"]["target"] = "tinypico"
     else:
         data["scenarios"][0]["checks"].pop()
-    assert not evidence.evaluate("firmware-profile-pulses", data).passed
+    expected = {
+        "profile": "Acceptance profile binding is missing or inconsistent",
+        "digest": "Acceptance profile binding is missing or inconsistent",
+        "kind": "Acceptance profile binding is missing or inconsistent",
+        "intervention": "Acceptance profile intervention is missing or inconsistent",
+        "target": "Acceptance profile binding is missing or inconsistent",
+        "checks": "checks are not the profile pulse policy checks",
+    }[change]
+    assert_blocker(evidence.evaluate("firmware-profile-pulses", data), expected)
 
 
 def test_stripped_profile_marker_in_target_rejects_legacy_gate():
@@ -155,7 +168,7 @@ def test_stripped_profile_marker_in_target_rejects_legacy_gate():
     for key in ("acceptance_profile", "acceptance_profile_sha256", "acceptance_kind"):
         data.pop(key)
     data["interventions"].pop()
-    assert not evidence.evaluate("firmware-pulses", data).passed
+    assert_blocker(evidence.evaluate("firmware-pulses", data), "Profile evidence cannot satisfy a legacy gate")
 
 
 def fault_record():
@@ -182,7 +195,7 @@ def test_profile_faults_pass_and_reject_wrong_trigger_closure():
     result = evidence.evaluate("firmware-profile-faults", data)
     assert result.passed, result.blockers
     data["scenarios"][0]["closures"][0]["gpio"] = 19
-    assert not evidence.evaluate("firmware-profile-faults", data).passed
+    assert_blocker(evidence.evaluate("firmware-profile-faults", data), "first closure is not the trigger closure")
 
 
 def test_diagnostic_profile_requires_a_defined_case():
@@ -218,20 +231,26 @@ def test_profile_diagnostic_is_derived_from_action_and_keeps_integrity_checks():
         damaged = copy.deepcopy(data)
         check = next(item for item in damaged["scenarios"][-1]["checks"] if item["name"] == check_name)
         check["status"] = "fail"
-        assert not evidence.evaluate("firmware-profile-faults", damaged).passed, check_name
+        assert_blocker(evidence.evaluate("firmware-profile-faults", damaged), f"check {check_name} is fail")
     for field in ("pin_trace_sha256", "shape_sha256", "cpu_time_spread_ns"):
         damaged = copy.deepcopy(data)
         damaged["scenarios"][-1][field] = None
-        assert not evidence.evaluate("firmware-profile-faults", damaged).passed, field
+        assert_blocker(evidence.evaluate("firmware-profile-faults", damaged), f"requires {field}")
     damaged = copy.deepcopy(data)
     damaged["acceptance_profile_sha256"] = "0" * 64
-    assert not evidence.evaluate("firmware-profile-faults", damaged).passed
+    assert_blocker(evidence.evaluate("firmware-profile-faults", damaged), "Acceptance profile binding is missing or inconsistent")
     data["scenarios"].pop()
-    assert not evidence.evaluate("firmware-profile-faults", data).passed
+    assert_blocker(evidence.evaluate("firmware-profile-faults", data), "Scenario custom-probe must appear exactly once")
 
 
 @pytest.mark.parametrize("field", ["id", "description", "confirmed_by", "image_sha256"])
 def test_profile_faults_reject_altered_intervention(field):
     data = fault_record()
     data["interventions"][-1][field] = "wrong"
-    assert not evidence.evaluate("firmware-profile-faults", data).passed
+    expected = {
+        "id": "requires its fault intervention",
+        "description": "fault schedule does not match the profile",
+        "confirmed_by": "fault confirmation is invalid",
+        "image_sha256": "image_sha256 must be a valid SHA-256",
+    }[field]
+    assert_blocker(evidence.evaluate("firmware-profile-faults", data), expected)

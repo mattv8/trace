@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 
 import pytest
 
@@ -23,13 +24,17 @@ def test_worker_records_execution_timestamps(tmp_path, monkeypatch):
     store = Store(tmp_path)
     jobs = Jobs(store)
     job = jobs.submit("project", store.revision, "checks")
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args: {"status": "ready", "findings": []})
+    def run(*args):
+        time.sleep(0.02)
+        return {"status": "ready", "findings": []}
+
+    monkeypatch.setattr("tracecad.jobs.run_job", run)
 
     assert jobs.run_once()
     result = json.loads((store.job_dir("project", job["id"]) / "job.json").read_text())
     assert isinstance(result["started_at"], int)
     assert result["finished_at"] >= result["started_at"]
-    assert result["duration_ms"] >= 0
+    assert result["duration_ms"] >= 20
 
 
 @pytest.fixture
@@ -59,7 +64,11 @@ def test_queued_limit_reconciles_completed_offline_jobs(tmp_path, monkeypatch, a
 
     store = Store(tmp_path)
     jobs = Jobs(store)
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args: {"status": "ready", "findings": []})
+    def run(*args):
+        time.sleep(0.02)
+        return {"status": "ready", "findings": []}
+
+    monkeypatch.setattr("tracecad.jobs.run_job", run)
     with bind(account):
         jobs.submit("project", store.revision, "checks")
         jobs.submit("project", store.revision, "checks")
@@ -70,7 +79,8 @@ def test_queued_limit_reconciles_completed_offline_jobs(tmp_path, monkeypatch, a
     with connect(account.db) as conn:
         row = conn.execute("SELECT * FROM job_usage WHERE status = 'ready'").fetchone()
         assert row["status"] == "ready"
-        assert row["duration_ms"] is not None
+        result = json.loads((store.job_dir("project", row["job_id"]) / "job.json").read_text())
+        assert row["duration_ms"] == result["duration_ms"] >= 20
 
 
 def _simulations(account):

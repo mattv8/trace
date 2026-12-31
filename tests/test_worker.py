@@ -497,7 +497,8 @@ def test_native_preview_fits_schematic_and_pcb_content(tmp_path, name):
     store = Store(tmp_path / "store")
     saved = store.save(example(name), None)
     output = tmp_path / "out"
-    run_job(store.source(saved["name"], saved["revision"]), output, "preview")
+    result = run_job(store.source(saved["name"], saved["revision"]), output, "preview")
+    assert result["status"] in {"ready", "partial"}, result
     svg = ET.parse(output / "schematic.svg").getroot()
     x, y, width, height = map(float, svg.attrib["viewBox"].split())
     source = store.source(saved["name"], saved["revision"]) / "board.kicad_sch"
