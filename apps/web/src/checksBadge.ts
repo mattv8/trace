@@ -28,7 +28,7 @@ function errorBadge(count: number): ActionBadge | null {
   return count ? { count, tone: 'fail', label: plural(count, 'error finding'), noticeText: plural(count, 'error') } : null
 }
 
-export function checksActionBadge({ blockerCount, groupedFindings }: Omit<ChecksState, 'pkg'> & { blockerCount: number }): ActionBadge | null {
+export function checksActionBadge({ blockerCount, groupedFindings }: Pick<ChecksState, 'groupedFindings'> & { blockerCount: number }): ActionBadge | null {
   return releaseBadge(blockerCount) ?? errorBadge(errorFindingCount(groupedFindings))
 }
 

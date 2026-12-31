@@ -201,7 +201,7 @@ export const REST_TARGET_SESSION: PackageTargetSession = {
 type PackageTargetProps = {
   project: Project
   session: PackageTargetSession
-  /** Only the owner of the latest revision can change the target. */
+  /** Whether the caller can edit the current revision's target. */
   canChange: boolean
   /** Why the target cannot change now, while a build or another job runs. Null when it can. */
   busyReason: string | null

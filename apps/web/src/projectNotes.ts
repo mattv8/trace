@@ -72,20 +72,43 @@ export function accountLabel(writer: NoteWriter): string | null {
   return writer.kind === 'agent' && !writer.mine && writer.name ? `for ${writer.name}` : null
 }
 
-function matches(note: ProjectNote, search: string): boolean {
+function matcher(search: string): (note: ProjectNote) => boolean {
   const query = search.trim().toLowerCase()
-  return !query || [note.text, writerLabel(note.author, 'title'), note.author.client, note.author.name]
+  return note => !query || [note.text, writerLabel(note.author, 'title'), note.author.client, note.author.name]
     .some(value => value?.toLowerCase().includes(query))
 }
 
-export function visibleNotes(state: NotesState): ProjectNote[] {
-  const notes = [...(state.notes ?? [])]
+function matches(note: ProjectNote, search: string): boolean {
+  return matcher(search)(note)
+}
+
+interface SearchResult {
+  count: number
+  visible: ProjectNote[]
+}
+
+let searched: { notes: ProjectNote[] | null; search: string; edited: ProjectNote | null | undefined; result: SearchResult } | null = null
+
+/** One pass over the notes per change of notes, search or open note. The toolbar, live region and list share it. */
+function searchResult(state: NotesState): SearchResult {
   const edited = state.form?.note
-  if (edited && !notes.some(note => note.id === edited.id)) {
+  if (searched?.notes === state.notes && searched.search === state.search && searched.edited === edited) return searched.result
+  const matching = matcher(state.search)
+  const base = state.notes ?? []
+  const hits = new Set<ProjectNote>()
+  for (const note of base) if (matching(note)) hits.add(note)
+  const notes = [...base]
+  if (edited && !base.some(note => note.id === edited.id)) {
     const index = notes.findIndex(note => note.created < edited.created)
     notes.splice(index < 0 ? notes.length : index, 0, edited)
   }
-  return notes.filter(note => note.id === edited?.id || matches(note, state.search))
+  const result = { count: hits.size, visible: notes.filter(note => note.id === edited?.id || hits.has(note)) }
+  searched = { notes: state.notes, search: state.search, edited, result }
+  return result
+}
+
+export function visibleNotes(state: NotesState): readonly ProjectNote[] {
+  return searchResult(state).visible
 }
 
 export function canSave(state: NotesState): boolean {
@@ -106,19 +129,15 @@ export function lengthHint(text: string, limit = MAX_NOTE_LENGTH, from = 500): s
 
 export function countLabel(state: NotesState): string {
   const total = state.notes?.length ?? 0
-  const count = state.search.trim() ? `${matchingCount(state)} of ${total}` : `${total}`
+  const count = state.search.trim() ? `${searchResult(state).count} of ${total}` : `${total}`
   return `${count} ${total === 1 ? 'note' : 'notes'}`
 }
 
 export function statusMessage(state: NotesState): string {
   if (state.message) return state.message
   if (!state.search.trim()) return ''
-  const count = matchingCount(state)
+  const count = searchResult(state).count
   return count === 0 ? 'No notes match' : count === 1 ? '1 note matches' : `${count} notes match`
-}
-
-function matchingCount(state: NotesState): number {
-  return (state.notes ?? []).filter(note => matches(note, state.search)).length
 }
 
 function errorText(error: unknown): string {

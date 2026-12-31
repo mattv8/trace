@@ -31,7 +31,6 @@ export function harnessClients(signInAvailable: boolean): typeof HARNESS_CLIENTS
 }
 
 export const TRACE_SERVER_NAME = 'trace'
-export const TRACE_TOKEN_ENV = 'TRACE_MCP_TOKEN'
 export const TRACE_TOKEN_PLACEHOLDER = '<YOUR_TRACE_TOKEN>'
 export const TRACE_HEADERS_FILE_PLACEHOLDER = '/ABSOLUTE/PRIVATE/PATH/trace-headers.txt'
 export const TRACE_REPO_PLACEHOLDER = '/ABSOLUTE/PATH/TO/trace'

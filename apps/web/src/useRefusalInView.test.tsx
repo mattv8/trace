@@ -2,14 +2,14 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { LabPower } from './LabPower.tsx'
 import { LabRecord } from './LabRecord.tsx'
-import { createTestPage, FakeNode } from './reactTestPage'
+import { createTestPage, installTestPage, FakeNode } from './reactTestPage'
 import { useRefusalInView } from './useRefusalInView'
 
 const { globals, place, someTasks } = createTestPage()
 const broughtIntoView: string[] = []
 let root: Root
 beforeEach(() => {
-  for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+  installTestPage({ globals })
   vi.spyOn(FakeNode.prototype, 'scrollIntoView').mockImplementation(function (this: FakeNode) { broughtIntoView.push(this.text) })
   broughtIntoView.length = 0
   root = createRoot(place as unknown as Element)
@@ -46,7 +46,7 @@ it('moves nothing for a refusal that is only shown again', async () => {
 
 it('brings what is wrong with the chip time into view at every press', async () => {
   vi.spyOn(FakeNode.prototype, 'focus')
-  root.render(<LabRecord mcuRef="U1" text="ten" onText={() => {}} longestNs={2 ** 53 - 1} isBlocked={false} isBusy={false} isOn={false} places={7} refusal="" onRecord={() => {}} />)
+  root.render(<LabRecord mcuRef="U1" text="ten" onText={() => {}} longestNs={2 ** 53 - 1} isBlocked={false} isBusy={false} places={7} refusal="" onRecord={() => {}} />)
   await someTasks()
   const press = async () => { place.all().find(node => node.nodeName === 'FORM')!.handlers.onSubmit({ preventDefault: () => {} }); await someTasks() }
   await press()

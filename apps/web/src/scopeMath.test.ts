@@ -205,6 +205,20 @@ it('finds the range of a record of any length', () => {
   expect(valueRange(Float64Array.from({ length: 1000 }, (_, index) => index === 700 ? 9 : 0))).toEqual([0, 9])
 })
 
+it('reuses the whole-record range without rereading its trailing samples', () => {
+  const samples = Array.from({ length: 65 }, (_, index) => index === 64 ? -4 : index === 1 ? 9 : NaN)
+  let reads = 0
+  const record = new Proxy(samples, {
+    get(target, property, receiver) {
+      if (property === '64') reads++
+      return Reflect.get(target, property, receiver)
+    },
+  })
+  expect(valueRange(record)).toEqual([-4, 9])
+  expect(valueRange(record)).toEqual([-4, 9])
+  expect(reads).toBe(1)
+})
+
 describe('measure', () => {
   it('agrees with the formulas of a sine of 2 V around 0.5 V', () => {
     const frequency = 10_000
@@ -296,7 +310,9 @@ describe('spectrum', () => {
   it('shows a 10 MHz square as lines at 10, 30 and 50 MHz of 4 A / (pi n)', () => {
     const result = spectrum(fine.x, fine.y, [0, 4e-6])!
     expect(result.spacing).toBeCloseTo(250e3, 3)
-    strongestLines(result, 3).forEach((line, index) => {
+    const lines = strongestLines(result, 3)
+    expect(lines).toHaveLength(3)
+    lines.forEach((line, index) => {
       const n = 2 * index + 1
       expect(share(line.frequency, n * 1e7)).toBeLessThan(1e-3)
       expect(share(line.amplitude, 4 * amplitude / (Math.PI * n))).toBeLessThan(0.01)

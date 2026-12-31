@@ -53,6 +53,7 @@ export function valueAt(x: Series, y: Series, at: number): number | null {
 
 type Extremes = { low: Float64Array; high: Float64Array; lowIndex: Uint32Array; highIndex: Uint32Array }
 const extremesOfRecord = new WeakMap<object, Extremes>()
+const rangesOfRecord = new WeakMap<object, ScopeWindow>()
 
 /** Lowest and highest value of every 64 samples, kept with the record, so that a redraw need not read each sample again. */
 function blockExtremes(y: Series): Extremes {
@@ -217,7 +218,10 @@ function largestStep(x: Series, y: Series, { reach, direction }: { reach: number
 
 /** The lowest and the highest value of a whole record. */
 export function valueRange(y: Series): ScopeWindow {
+  const known = rangesOfRecord.get(y)
+  if (known) return [...known]
   const [low, high] = rangeExtremes(y, blockExtremes(y), 0, y.length)
+  rangesOfRecord.set(y, [low, high])
   return [low, high]
 }
 

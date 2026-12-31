@@ -35,7 +35,13 @@ export function FirmwareStorage() {
   const records = data?.records ?? []
   const selected = records.filter(record => record.project === selection.project && selection.ids.includes(record.id))
   const estimate = selected.reduce((total, record) => total + record.estimated_bytes, 0)
-  const projects = [...new Set(records.map(record => record.project))]
+  const recordsByProject = new Map<string, StorageRecord[]>()
+  for (const record of records) {
+    const group = recordsByProject.get(record.project)
+    if (group) group.push(record)
+    else recordsByProject.set(record.project, [record])
+  }
+  const projects = [...recordsByProject.keys()]
 
   function cancelReview() {
     setReviewing(false)
@@ -76,7 +82,7 @@ export function FirmwareStorage() {
       <div id="firmware-storage-projects">
         {projects.map(project => <fieldset key={project} data-storage-project={project} disabled={reviewing || action.busy || storage.loading}>
           <legend>{project}</legend>
-          {records.filter(record => record.project === project).map(record => <label key={record.id} data-storage-record={record.id}>
+          {(recordsByProject.get(project) ?? []).map(record => <label key={record.id} data-storage-record={record.id}>
             <input type="checkbox" checked={selection.project === project && selection.ids.includes(record.id)}
               disabled={selection.project === project && selection.ids.length >= MAX_RECORDS && !selection.ids.includes(record.id)}
               onChange={() => setSelection(current => selectionAfterToggle(current, project, record.id))} />

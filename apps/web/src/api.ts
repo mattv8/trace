@@ -1,5 +1,5 @@
 import type { Component, FabricationProfile, FabricationScope, Finding, Job, Project, ProjectNote, ProjectSummary, Release, ReleaseDecisionKind, ReleaseDecisionsView, SystemNotes, SystemNotesText } from './types'
-import type { LabAnyRun, LabInfo, LabResultSummary, LabRun, LabRunAnswer, LabRunDetail, LabRunList, LabRunRequest, LabStoredResult } from './lab'
+import type { LabAnyRun, LabInfo, LabReport, LabResultSummary, LabRun, LabRunAnswer, LabRunDetail, LabRunList, LabRunRequest, LabStoredResult } from './lab'
 import type { FirmwareEvidenceView, PinTraceView } from './labFirmware'
 import { parseFirmwareEvidence, parsePinTrace } from './labFirmwareGuard'
 import { decodeTrace } from './fieldApi'
@@ -96,7 +96,7 @@ export function isUnreachable(error: unknown): boolean {
   return error instanceof ApiError && [502, 503, 504].includes(error.status)
 }
 
-type Answer = Pick<Response, 'status' | 'arrayBuffer' | 'blob' | 'json' | 'text'>
+type Answer = Pick<Response, 'status' | 'arrayBuffer' | 'blob' | 'text'> & { json(): Promise<unknown> }
 
 /** The answer, which tells the signal about each part that arrives while its body is read. */
 function announced(response: Response, signal: AbortSignal): Response {
@@ -172,78 +172,78 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
   // A tab opened by one account must not approve or write personal notes for another.
   const accountHeaders = account ? { 'X-Trace-Account': account } : undefined
   return {
-    retryJob: async (name: string, jobId: string): Promise<Job> => (await request(`${projectPath(name)}/jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST' })).json(),
-    systemNotes: async (signal?: AbortSignal): Promise<SystemNotes> => (await request('/api/system-notes', { headers: accountHeaders, ...(signal ? { signal } : {}) })).json(),
-    systemNotesVersion: async (version: number): Promise<SystemNotesText> => (await request(`/api/system-notes/versions/${version}`, { headers: accountHeaders })).json(),
-    saveSystemNotes: async (text: string, version: number): Promise<SystemNotes> => (await request('/api/system-notes', { method: 'POST', headers: accountHeaders, body: JSON.stringify({ text, version }) }, true)).json(),
+    retryJob: async (name: string, jobId: string): Promise<Job> => (await request(`${projectPath(name)}/jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST' })).json() as Promise<Job>,
+    systemNotes: async (signal?: AbortSignal): Promise<SystemNotes> => (await request('/api/system-notes', { headers: accountHeaders, ...(signal ? { signal } : {}) })).json() as Promise<SystemNotes>,
+    systemNotesVersion: async (version: number): Promise<SystemNotesText> => (await request(`/api/system-notes/versions/${version}`, { headers: accountHeaders })).json() as Promise<SystemNotesText>,
+    saveSystemNotes: async (text: string, version: number): Promise<SystemNotes> => (await request('/api/system-notes', { method: 'POST', headers: accountHeaders, body: JSON.stringify({ text, version }) }, true)).json() as Promise<SystemNotes>,
     notes: async (name: string): Promise<ProjectNote[]> => ((await (await request(`${projectPath(name)}/notes`)).json()) as { notes: ProjectNote[] }).notes,
-    addNote: async (name: string, text: string): Promise<ProjectNote> => (await request(`${projectPath(name)}/notes`, { method: 'POST', body: JSON.stringify({ text }) })).json(),
-    editNote: async (name: string, id: string, text: string, version: number): Promise<ProjectNote> => (await request(`${projectPath(name)}/notes/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify({ text, version }) })).json(),
+    addNote: async (name: string, text: string): Promise<ProjectNote> => (await request(`${projectPath(name)}/notes`, { method: 'POST', body: JSON.stringify({ text }) })).json() as Promise<ProjectNote>,
+    editNote: async (name: string, id: string, text: string, version: number): Promise<ProjectNote> => (await request(`${projectPath(name)}/notes/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify({ text, version }) })).json() as Promise<ProjectNote>,
     removeNote: async (name: string, id: string, version: number): Promise<void> => { await request(`${projectPath(name)}/notes/${encodeURIComponent(id)}?version=${version}`, { method: 'DELETE' }) },
-    onboarding: async (): Promise<OnboardingInfo> => (await request('/api/onboarding')).json(),
-    projects: async (): Promise<ProjectSummary[]> => (await request('/api/projects')).json(),
-    project: async (name: string, revision?: string): Promise<Project> => (await request(`${projectPath(name)}${revision ? `/revisions/${encodeURIComponent(revision)}` : ''}`)).json(),
+    onboarding: async (): Promise<OnboardingInfo> => (await request('/api/onboarding')).json() as Promise<OnboardingInfo>,
+    projects: async (): Promise<ProjectSummary[]> => (await request('/api/projects')).json() as Promise<ProjectSummary[]>,
+    project: async (name: string, revision?: string): Promise<Project> => (await request(`${projectPath(name)}${revision ? `/revisions/${encodeURIComponent(revision)}` : ''}`)).json() as Promise<Project>,
     updateFabrication: async (name: string, body: { expected: string; profile: FabricationProfile; scope: FabricationScope; vendor?: string | null }, signal?: AbortSignal): Promise<Project> =>
-      (await request(`${projectPath(name)}/fabrication`, { method: 'POST', body: JSON.stringify({ expected: body.expected, profile: body.profile, scope: body.scope, vendor: body.profile === 'generic' ? (body.vendor?.trim() || null) : null }), ...(signal ? { signal } : {}) })).json(),
+      (await request(`${projectPath(name)}/fabrication`, { method: 'POST', body: JSON.stringify({ expected: body.expected, profile: body.profile, scope: body.scope, vendor: body.profile === 'generic' ? (body.vendor?.trim() || null) : null }), ...(signal ? { signal } : {}) })).json() as Promise<Project>,
     boardCandidates: async (name: string, revision: string): Promise<import('./BoardCandidates').BoardCandidate[]> => ((await (await request(`${projectPath(name)}/board-candidates?revision=${encodeURIComponent(revision)}`)).json()) as { candidates: import('./BoardCandidates').BoardCandidate[] }).candidates,
     projectReview: async (name: string, revision: string, signal?: AbortSignal): Promise<ProjectReview> =>
-      (await request(`${projectPath(name)}/review?revision=${encodeURIComponent(revision)}`, signal ? { signal } : {})).json(),
+      (await request(`${projectPath(name)}/review?revision=${encodeURIComponent(revision)}`, signal ? { signal } : {})).json() as Promise<ProjectReview>,
     releaseDecisions: async (name: string, revision: string, signal?: AbortSignal): Promise<ReleaseDecisionsView> =>
-      (await request(`${projectPath(name)}/release-decisions?revision=${encodeURIComponent(revision)}`, { headers: accountHeaders, signal })).json(),
+      (await request(`${projectPath(name)}/release-decisions?revision=${encodeURIComponent(revision)}`, { headers: accountHeaders, signal })).json() as Promise<ReleaseDecisionsView>,
     recordReleaseDecision: async (name: string, body: { expected: string; fingerprint: string; item_id: string; kind: ReleaseDecisionKind; reason: string }): Promise<ReleaseDecisionsView> =>
-      (await request(`${projectPath(name)}/release-decisions`, { method: 'POST', headers: accountHeaders, body: JSON.stringify(body) })).json(),
+      (await request(`${projectPath(name)}/release-decisions`, { method: 'POST', headers: accountHeaders, body: JSON.stringify(body) })).json() as Promise<ReleaseDecisionsView>,
     withdrawReleaseDecision: async (name: string, body: { expected: string; fingerprint: string; withdraw: string }): Promise<ReleaseDecisionsView> =>
-      (await request(`${projectPath(name)}/release-decisions`, { method: 'POST', headers: accountHeaders, body: JSON.stringify(body) })).json(),
+      (await request(`${projectPath(name)}/release-decisions`, { method: 'POST', headers: accountHeaders, body: JSON.stringify(body) })).json() as Promise<ReleaseDecisionsView>,
     startJob: async (name: string, revision: string, kind: string, release?: Release): Promise<Job> =>
-      (await request(`${projectPath(name)}/jobs`, { method: 'POST', body: JSON.stringify({ revision, kind, release }) })).json(),
+      (await request(`${projectPath(name)}/jobs`, { method: 'POST', body: JSON.stringify({ revision, kind, release }) })).json() as Promise<Job>,
     file: async (name: string, jobId: string, file: string): Promise<Blob> => (await request(`${projectPath(name)}/jobs/${encodeURIComponent(jobId)}/files/${encodeURIComponent(file)}`)).blob(),
-    labInspect: async (name: string, revision: string): Promise<LabInfo> => (await request(`${projectPath(name)}/lab?revision=${encodeURIComponent(revision)}`)).json(),
+    labInspect: async (name: string, revision: string): Promise<LabInfo> => (await request(`${projectPath(name)}/lab?revision=${encodeURIComponent(revision)}`)).json() as Promise<LabInfo>,
     labCampaigns: async (name: string, revision: string): Promise<LabCampaign[]> => ((await (await request(`${projectPath(name)}/campaigns?revision=${encodeURIComponent(revision)}`)).json()) as { campaigns: LabCampaign[] }).campaigns,
-    labCampaignRun: async (name: string, id: string): Promise<LabCampaign> => (await request(`${projectPath(name)}/campaigns/${encodeURIComponent(id)}/run`, { method: 'POST' })).json(),
+    labCampaignRun: async (name: string, id: string): Promise<LabCampaign> => (await request(`${projectPath(name)}/campaigns/${encodeURIComponent(id)}/run`, { method: 'POST' })).json() as Promise<LabCampaign>,
     labRunStart: async (name: string, body: LabRunRequest, waitS: number, signal?: AbortSignal): Promise<LabRunAnswer> => {
       const response = await request(`${projectPath(name)}/lab?wait=${waitS}`, { method: 'POST', body: JSON.stringify(body), signal })
-      return response.status === HTTP_ACCEPTED ? { run: ((await response.json()) as { run: LabRun }).run } : { report: await response.json() }
+      return response.status === HTTP_ACCEPTED ? { run: ((await response.json()) as { run: LabRun }).run } : { report: (await response.json()) as LabReport }
     },
-    labOpenRuns: async (name: string, signal?: AbortSignal): Promise<LabRunList> => (await request(`${projectPath(name)}/lab/runs`, { signal })).json(),
+    labOpenRuns: async (name: string, signal?: AbortSignal): Promise<LabRunList> => (await request(`${projectPath(name)}/lab/runs`, { signal })).json() as Promise<LabRunList>,
     /** Also for the emulated chip, whose ids begin with `fw-`, like the calls below. */
-    labOpenRun: async (name: string, id: string, signal?: AbortSignal): Promise<LabRunDetail> => (await request(`${projectPath(name)}/lab/runs/${encodeURIComponent(id)}`, { signal })).json(),
+    labOpenRun: async (name: string, id: string, signal?: AbortSignal): Promise<LabRunDetail> => (await request(`${projectPath(name)}/lab/runs/${encodeURIComponent(id)}`, { signal })).json() as Promise<LabRunDetail>,
     labRunStop: async (name: string, id: string, signal?: AbortSignal): Promise<LabAnyRun> => ((await (await request(`${projectPath(name)}/lab/runs/${encodeURIComponent(id)}/stop`, { method: 'POST', signal })).json()) as { run: LabAnyRun }).run,
     /** Without a run the number becomes the project's. With one, that run gets at least this much. Then, and with `raise_only`, the project's number never falls. */
-    labLimit: async (name: string, body: { max_seconds: number; run?: string; raise_only?: boolean }, signal?: AbortSignal): Promise<{ max_seconds: number }> => (await request(`${projectPath(name)}/lab/limit`, { method: 'POST', body: JSON.stringify(body), signal })).json(),
+    labLimit: async (name: string, body: { max_seconds: number; run?: string; raise_only?: boolean }, signal?: AbortSignal): Promise<{ max_seconds: number }> => (await request(`${projectPath(name)}/lab/limit`, { method: 'POST', body: JSON.stringify(body), signal })).json() as Promise<{ max_seconds: number }>,
     labResults: async (name: string, signal?: AbortSignal): Promise<LabResultSummary[]> => ((await (await request(`${projectPath(name)}/lab/results`, { signal })).json()) as { results: LabResultSummary[] }).results,
-    labResult: async (name: string, id: string, signal?: AbortSignal): Promise<LabStoredResult> => (await request(`${projectPath(name)}/lab/results/${encodeURIComponent(id)}`, { signal })).json(),
-    labFields: async (name: string, id: string, signal?: AbortSignal): Promise<FieldAnswer> => (await request(`${resultPath(name, id)}/fields`, { signal })).json(),
-    labFieldsRun: async (name: string, id: string, options: FieldOptions, signal?: AbortSignal): Promise<FieldAnswer> => (await request(`${resultPath(name, id)}/fields`, { method: 'POST', body: JSON.stringify(options), signal })).json(),
-    labFieldsStop: async (name: string, id: string, signal?: AbortSignal): Promise<FieldAnswer> => (await request(`${resultPath(name, id)}/fields/stop`, { method: 'POST', signal })).json(),
+    labResult: async (name: string, id: string, signal?: AbortSignal): Promise<LabStoredResult> => (await request(`${projectPath(name)}/lab/results/${encodeURIComponent(id)}`, { signal })).json() as Promise<LabStoredResult>,
+    labFields: async (name: string, id: string, signal?: AbortSignal): Promise<FieldAnswer> => (await request(`${resultPath(name, id)}/fields`, { signal })).json() as Promise<FieldAnswer>,
+    labFieldsRun: async (name: string, id: string, options: FieldOptions, signal?: AbortSignal): Promise<FieldAnswer> => (await request(`${resultPath(name, id)}/fields`, { method: 'POST', body: JSON.stringify(options), signal })).json() as Promise<FieldAnswer>,
+    labFieldsStop: async (name: string, id: string, signal?: AbortSignal): Promise<FieldAnswer> => (await request(`${resultPath(name, id)}/fields/stop`, { method: 'POST', signal })).json() as Promise<FieldAnswer>,
     /** 404 once the state names other data than this. */
     labFieldsData: async (name: string, id: string, dataId: string, signal?: AbortSignal): Promise<ArrayBuffer> => (await request(`${resultPath(name, id)}/fields/data${withData(dataId)}`, { signal })).arrayBuffer(),
     /** With a data id those of the fields it names, like the calls below. Without one those of the last request. */
-    labTraces: async (name: string, id: string, dataId?: string | null, signal?: AbortSignal): Promise<FieldTraceList> => (await request(`${resultPath(name, id)}/traces${withData(dataId)}`, { signal })).json(),
+    labTraces: async (name: string, id: string, dataId?: string | null, signal?: AbortSignal): Promise<FieldTraceList> => (await request(`${resultPath(name, id)}/traces${withData(dataId)}`, { signal })).json() as Promise<FieldTraceList>,
     labTrace: async (name: string, id: string, trace: Pick<FieldTrace, 'id' | 'points' | 'complex'>, dataId?: string | null, signal?: AbortSignal): Promise<FieldSamples> => decodeTrace(await (await request(`${resultPath(name, id)}/traces/${encodeURIComponent(trace.id)}${withData(dataId)}`, { signal })).arrayBuffer(), trace),
-    labImpedance: async (name: string, id: string, net: string, dataId?: string | null): Promise<ImpedanceAnswer> => (await request(`${resultPath(name, id)}/impedance?net=${encodeURIComponent(net)}${withData(dataId, '&')}`)).json(),
-    labImpedanceRun: async (name: string, id: string, net: string, dataId?: string | null): Promise<ImpedanceAnswer> => (await request(`${resultPath(name, id)}/impedance?net=${encodeURIComponent(net)}${withData(dataId, '&')}`, { method: 'POST' })).json(),
+    labImpedance: async (name: string, id: string, net: string, dataId?: string | null): Promise<ImpedanceAnswer> => (await request(`${resultPath(name, id)}/impedance?net=${encodeURIComponent(net)}${withData(dataId, '&')}`)).json() as Promise<ImpedanceAnswer>,
+    labImpedanceRun: async (name: string, id: string, net: string, dataId?: string | null): Promise<ImpedanceAnswer> => (await request(`${resultPath(name, id)}/impedance?net=${encodeURIComponent(net)}${withData(dataId, '&')}`, { method: 'POST' })).json() as Promise<ImpedanceAnswer>,
     labFirmware: async (name: string, revision: string): Promise<FirmwareEvidenceView | null> => parseFirmwareEvidence(await (await request(`${projectPath(name)}/lab/firmware?revision=${encodeURIComponent(revision)}`)).json()),
     labPinTrace: async (name: string, sha256: string, revision?: string): Promise<PinTraceView> => parsePinTrace(await (await request(`${projectPath(name)}/lab/pin-traces/${encodeURIComponent(sha256)}${revision ? `?revision=${encodeURIComponent(revision)}` : ''}`)).json()),
-    firmwareQualification: async (name: string, revision: string): Promise<FirmwareQualification> => (await request(`${projectPath(name)}/firmware/qualification?revision=${encodeURIComponent(revision)}`)).json(),
-    firmwareCapabilities: async (name: string, revision: string, signal?: AbortSignal): Promise<FirmwareCapabilities> => (await request(`${projectPath(name)}/firmware/capabilities?revision=${encodeURIComponent(revision)}`, { signal })).json(),
-    firmwareRegister: async (name: string, body: { expected: string; ref: string; flash: Uint8Array }): Promise<FirmwareAssignment> => (await request(`${projectPath(name)}/firmware/register`, { method: 'POST', body: JSON.stringify({ expected: body.expected, ref: body.ref, flash_b64: toBase64(body.flash) }) })).json(),
-    firmwareBuild: async (name: string, body: { expected: string; ref: string; bootloader: Uint8Array; partitions: Uint8Array; firmware: Uint8Array }): Promise<FirmwareAssignment> => (await request(`${projectPath(name)}/firmware/build`, { method: 'POST', body: JSON.stringify({ expected: body.expected, ref: body.ref, bootloader_b64: toBase64(body.bootloader), partitions_b64: toBase64(body.partitions), firmware_b64: toBase64(body.firmware) }) })).json(),
-    firmwareHistory: async (name: string, revision: string, signal?: AbortSignal): Promise<FirmwareHistory> => (await request(`${projectPath(name)}/firmware/history?revision=${encodeURIComponent(revision)}`, { signal })).json(),
-    firmwareRun: async (name: string, body: { expected: string; ref: string; scenario_id: string }, signal?: AbortSignal): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/run`, { method: 'POST', body: JSON.stringify(body), signal })).json(),
-    firmwareStart: async (name: string, body: { expected: string; ref: string; end_ns?: number }, signal?: AbortSignal): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/start`, { method: 'POST', body: JSON.stringify(body), signal })).json(),
-    firmwareReuse: async (name: string, body: { expected: string; ref: string; from_revision: string }): Promise<FirmwareReuse> => (await request(`${projectPath(name)}/firmware/reuse`, { method: 'POST', body: JSON.stringify(body) })).json(),
-    firmwareSerial: async (name: string, id: string): Promise<FirmwareSerial> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/serial`)).json(),
+    firmwareQualification: async (name: string, revision: string): Promise<FirmwareQualification> => (await request(`${projectPath(name)}/firmware/qualification?revision=${encodeURIComponent(revision)}`)).json() as Promise<FirmwareQualification>,
+    firmwareCapabilities: async (name: string, revision: string, signal?: AbortSignal): Promise<FirmwareCapabilities> => (await request(`${projectPath(name)}/firmware/capabilities?revision=${encodeURIComponent(revision)}`, { signal })).json() as Promise<FirmwareCapabilities>,
+    firmwareRegister: async (name: string, body: { expected: string; ref: string; flash: Uint8Array }): Promise<FirmwareAssignment> => (await request(`${projectPath(name)}/firmware/register`, { method: 'POST', body: JSON.stringify({ expected: body.expected, ref: body.ref, flash_b64: toBase64(body.flash) }) })).json() as Promise<FirmwareAssignment>,
+    firmwareBuild: async (name: string, body: { expected: string; ref: string; bootloader: Uint8Array; partitions: Uint8Array; firmware: Uint8Array }): Promise<FirmwareAssignment> => (await request(`${projectPath(name)}/firmware/build`, { method: 'POST', body: JSON.stringify({ expected: body.expected, ref: body.ref, bootloader_b64: toBase64(body.bootloader), partitions_b64: toBase64(body.partitions), firmware_b64: toBase64(body.firmware) }) })).json() as Promise<FirmwareAssignment>,
+    firmwareHistory: async (name: string, revision: string, signal?: AbortSignal): Promise<FirmwareHistory> => (await request(`${projectPath(name)}/firmware/history?revision=${encodeURIComponent(revision)}`, { signal })).json() as Promise<FirmwareHistory>,
+    firmwareRun: async (name: string, body: { expected: string; ref: string; scenario_id: string }, signal?: AbortSignal): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/run`, { method: 'POST', body: JSON.stringify(body), signal })).json() as Promise<FirmwareRun>,
+    firmwareStart: async (name: string, body: { expected: string; ref: string; end_ns?: number }, signal?: AbortSignal): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/start`, { method: 'POST', body: JSON.stringify(body), signal })).json() as Promise<FirmwareRun>,
+    firmwareReuse: async (name: string, body: { expected: string; ref: string; from_revision: string }): Promise<FirmwareReuse> => (await request(`${projectPath(name)}/firmware/reuse`, { method: 'POST', body: JSON.stringify(body) })).json() as Promise<FirmwareReuse>,
+    firmwareSerial: async (name: string, id: string): Promise<FirmwareSerial> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/serial`)).json() as Promise<FirmwareSerial>,
     /** Also while the run works. At most 262,144 bytes at once. */
-    firmwareSerialPage: async (name: string, id: string, { after, limit }: { after: number; limit: number }, signal?: AbortSignal): Promise<FirmwareSerialPage> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/serial?after=${after}&limit=${limit}`, { signal })).json(),
-    firmwareLive: async (name: string, body: { expected: string; ref: string }): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/live`, { method: 'POST', body: JSON.stringify(body) })).json(),
-    firmwareStop: async (name: string, runId: string): Promise<{ stopping: boolean }> => (await request(`${projectPath(name)}/firmware/stop`, { method: 'POST', body: JSON.stringify({ run_id: runId }) })).json(),
-    firmwareLivePoll: async (name: string, runId: string, cursor: { eventsAfter: number; serialAfter: number; phase: SessionPhase | '' }, signal?: AbortSignal): Promise<FirmwareLiveAnswer> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(runId)}/live?events_after=${cursor.eventsAfter}&serial_after=${cursor.serialAfter}&phase=${encodeURIComponent(cursor.phase)}&wait=10`, { signal })).json(),
-    firmwareRunStatus: async (name: string, id: string, signal?: AbortSignal): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}`, { signal })).json(),
-    firmwareTrace: async (name: string, id: string, after: number): Promise<FirmwareTrace> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/trace?after=${after}&limit=${EVENTS_PER_PAGE}`)).json(),
+    firmwareSerialPage: async (name: string, id: string, { after, limit }: { after: number; limit: number }, signal?: AbortSignal): Promise<FirmwareSerialPage> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/serial?after=${after}&limit=${limit}`, { signal })).json() as Promise<FirmwareSerialPage>,
+    firmwareLive: async (name: string, body: { expected: string; ref: string }): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/live`, { method: 'POST', body: JSON.stringify(body) })).json() as Promise<FirmwareRun>,
+    firmwareStop: async (name: string, runId: string): Promise<{ stopping: boolean }> => (await request(`${projectPath(name)}/firmware/stop`, { method: 'POST', body: JSON.stringify({ run_id: runId }) })).json() as Promise<{ stopping: boolean }>,
+    firmwareLivePoll: async (name: string, runId: string, cursor: { eventsAfter: number; serialAfter: number; phase: SessionPhase | '' }, signal?: AbortSignal): Promise<FirmwareLiveAnswer> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(runId)}/live?events_after=${cursor.eventsAfter}&serial_after=${cursor.serialAfter}&phase=${encodeURIComponent(cursor.phase)}&wait=10`, { signal })).json() as Promise<FirmwareLiveAnswer>,
+    firmwareRunStatus: async (name: string, id: string, signal?: AbortSignal): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}`, { signal })).json() as Promise<FirmwareRun>,
+    firmwareTrace: async (name: string, id: string, after: number): Promise<FirmwareTrace> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/trace?after=${after}&limit=${EVENTS_PER_PAGE}`)).json() as Promise<FirmwareTrace>,
     /** The events from a chip time on. The next page is one of `firmwareTrace`. */
-    firmwareTraceFrom: async (name: string, id: string, fromNs: number, signal?: AbortSignal): Promise<FirmwareTrace> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/trace?from_ns=${fromNs}&limit=${EVENTS_PER_PAGE}`, { signal })).json(),
-    firmwareMarks: async (name: string, id: string, { fromNs, toNs }: { fromNs: number; toNs: number }, signal?: AbortSignal): Promise<FirmwareMarks> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/marks?from_ns=${fromNs}&to_ns=${toNs}`, { signal })).json(),
-    firmwareExperiment: async (name: string, body: { expected: string; ref: string; scenario_id: string; kind: 'experiment'; source_run?: string }, signal?: AbortSignal): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/run`, { method: 'POST', body: JSON.stringify(body), signal })).json(),
-    firmwareInject: async (name: string, body: { expected: string; run_id: string; gpio: number; level?: 0 | 1; mv?: number }): Promise<{ queued: boolean }> => (await request(`${projectPath(name)}/firmware/inject`, { method: 'POST', body: JSON.stringify(body) })).json(),
+    firmwareTraceFrom: async (name: string, id: string, fromNs: number, signal?: AbortSignal): Promise<FirmwareTrace> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/trace?from_ns=${fromNs}&limit=${EVENTS_PER_PAGE}`, { signal })).json() as Promise<FirmwareTrace>,
+    firmwareMarks: async (name: string, id: string, { fromNs, toNs }: { fromNs: number; toNs: number }, signal?: AbortSignal): Promise<FirmwareMarks> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/marks?from_ns=${fromNs}&to_ns=${toNs}`, { signal })).json() as Promise<FirmwareMarks>,
+    firmwareExperiment: async (name: string, body: { expected: string; ref: string; scenario_id: string; kind: 'experiment'; source_run?: string }, signal?: AbortSignal): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/run`, { method: 'POST', body: JSON.stringify(body), signal })).json() as Promise<FirmwareRun>,
+    firmwareInject: async (name: string, body: { expected: string; run_id: string; gpio: number; level?: 0 | 1; mv?: number }): Promise<{ queued: boolean }> => (await request(`${projectPath(name)}/firmware/inject`, { method: 'POST', body: JSON.stringify(body) })).json() as Promise<{ queued: boolean }>,
   }
 }

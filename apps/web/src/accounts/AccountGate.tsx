@@ -296,6 +296,7 @@ export function AccountGate({ children }: { children: (user: User | null, logout
       if (link) {
         history.replaceState(null, '', `${window.location.pathname}${window.location.search}`)
         setLink(null)
+        setReset(null)
       }
       await refresh()
     } catch (failure) {
@@ -360,6 +361,7 @@ export function AccountGate({ children }: { children: (user: User | null, logout
         ? <button id="account-reset-request" className="btn" data-variant="primary" type="button" disabled={busy} onClick={() => {
           history.replaceState(null, '', `${window.location.pathname}${window.location.search}`)
           setLink(null)
+          setReset(null)
           switchView('forgot')
         }}>Request a new link</button>
         : <p className="account-hint">Ask an administrator for a new reset link.</p>)}

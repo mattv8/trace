@@ -33,7 +33,6 @@ const LANE_WORDS: Record<string, string> = { gpio: 'Set by the chip', input: 'Fr
 const NS_PER_S = 1_000_000_000
 export const LIVE_WINDOW_NS = 60 * NS_PER_S
 export const LIVE_SHORT_WINDOW_NS = 10 * NS_PER_S
-export const LIVE_WINDOW_LENGTHS_NS = [LIVE_SHORT_WINDOW_NS, LIVE_WINDOW_NS]
 const PART_LENGTHS_NS = [100 * NS_PER_S, 10 * NS_PER_S, NS_PER_S, NS_PER_S / 10]
 const DIGITAL_KINDS = new Set(['gpio', 'input', 'feedback'])
 

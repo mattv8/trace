@@ -10,7 +10,8 @@ const item = (state: ReviewItem['state']): ReviewItem => ({
   id: 'supply', label: 'Supply', state, why: null, refusal: null, resolution: null, history_complete: true, accepts: null,
   limits: null, reopens: false, required: false, disposition: null, findings: [], record: null,
 })
-const review = (open: number, kicad: KicadSummary['state'] = 'clean'): State['review'] => ({
+type ReviewState = Parameters<typeof defaultChecksStage>[0]['review']
+const review = (open: number, kicad: KicadSummary['state'] = 'clean'): ReviewState => ({
   status: 'ready',
   review: {
     revision: 'a'.repeat(32), kicad: { state: kicad, erc: 0, drc: 0, parity: 0, problems: [], job_id: null, finished_at: null },
@@ -18,7 +19,7 @@ const review = (open: number, kicad: KicadSummary['state'] = 'clean'): State['re
     package: { state: 'not_run', output: null, firmware: null, steps: [], blockers: [], job_id: null, finished_at: null }, handoff: '',
   } satisfies ProjectReview,
 })
-const unloaded = (status: State['review']['status']): State['review'] => ({ status, review: null })
+const unloaded = (status: ReviewState['status']): ReviewState => ({ status, review: null })
 const pkg = (state: PackageView['state'], blockers = 0): PackageView => ({
   state, summary: '', jobId: '', steps: [], submissionFiles: [], reviewFiles: [],
   blockers: Array.from({ length: blockers }, (): GateBlocker => ({ code: 'c', message: 'm', step: 'checks' })),
@@ -27,18 +28,13 @@ const findings = (...severities: Finding['severity'][]) => severities.map(severi
 
 describe('checksActionBadge', () => {
   it.each<[string, State, ReturnType<typeof checksActionBadge>]>([
-    ['historical open items are not actionable', { review: review(1), blockerCount: 0, groupedFindings: [] }, null],
-    ['blockers take precedence over historical items', { review: review(2), blockerCount: 5, groupedFindings: findings('error') }, { count: 5, tone: 'fail', label: '5 open release blockers', noticeText: '5 blockers' }],
-    ['release blockers before errors', { review: review(0), blockerCount: 1, groupedFindings: findings('error') }, { count: 1, tone: 'fail', label: '1 open release blocker', noticeText: '1 blocker' }],
-    ['several release blockers', { review: review(0), blockerCount: 2, groupedFindings: [] }, { count: 2, tone: 'fail', label: '2 open release blockers', noticeText: '2 blockers' }],
-    ['unique errors only', { review: review(0), blockerCount: 0, groupedFindings: findings('error', 'error', 'warning') }, { count: 2, tone: 'fail', label: '2 error findings', noticeText: '2 errors' }],
-    ['loading: blockers', { review: unloaded('loading'), blockerCount: 2, groupedFindings: findings('error') }, { count: 2, tone: 'fail', label: '2 open release blockers', noticeText: '2 blockers' }],
-    ['loading: blockers', { review: unloaded('loading'), blockerCount: 2, groupedFindings: [] }, { count: 2, tone: 'fail', label: '2 open release blockers', noticeText: '2 blockers' }],
-    ['loading: warnings are advisory', { review: unloaded('loading'), blockerCount: 0, groupedFindings: findings('warning') }, null],
-    ['loading: nothing', { review: unloaded('loading'), blockerCount: 0, groupedFindings: [] }, null],
-    ['failed review: warnings', { review: unloaded('error'), blockerCount: 0, groupedFindings: findings('warning') }, null],
-    ['failed review: errors', { review: unloaded('error'), blockerCount: 0, groupedFindings: findings('error', 'info') }, { count: 1, tone: 'fail', label: '1 error finding', noticeText: '1 error' }],
-    ['failed review: blockers', { review: unloaded('error'), blockerCount: 2, groupedFindings: [] }, { count: 2, tone: 'fail', label: '2 open release blockers', noticeText: '2 blockers' }],
+    ['no blockers or findings', { blockerCount: 0, groupedFindings: [] }, null],
+    ['blockers take precedence over errors', { blockerCount: 5, groupedFindings: findings('error') }, { count: 5, tone: 'fail', label: '5 open release blockers', noticeText: '5 blockers' }],
+    ['release blockers before errors', { blockerCount: 1, groupedFindings: findings('error') }, { count: 1, tone: 'fail', label: '1 open release blocker', noticeText: '1 blocker' }],
+    ['several release blockers', { blockerCount: 2, groupedFindings: [] }, { count: 2, tone: 'fail', label: '2 open release blockers', noticeText: '2 blockers' }],
+    ['unique errors only', { blockerCount: 0, groupedFindings: findings('error', 'error', 'warning') }, { count: 2, tone: 'fail', label: '2 error findings', noticeText: '2 errors' }],
+    ['warnings are advisory', { blockerCount: 0, groupedFindings: findings('warning') }, null],
+    ['one error', { blockerCount: 0, groupedFindings: findings('error', 'info') }, { count: 1, tone: 'fail', label: '1 error finding', noticeText: '1 error' }],
   ])('%s', (_name, state, expected) => {
     expect(checksActionBadge(state)).toEqual(expected)
   })
