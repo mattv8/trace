@@ -18,6 +18,8 @@ If a transient KiCad stop shows **Run checks again**, select it to rerun. Any ti
 
 For a `routed_path` finding, read the **Supply route** and **Return path** summary. When available, select **Show route ↗** to inspect the highlighted path on Layout.
 
+With a PCBWay target, Trace also [checks pad spacing](/docs/pad-spacing/) against PCBWay’s published limits.
+
 Expand **Engineering notes** to see the recorded context for this revision. See [Review engineering warnings](/docs/review/).
 
 ## 3. Review a proposed edit

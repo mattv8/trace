@@ -8,7 +8,7 @@ Select **Checks** and expand **Engineering notes**. When a record has a descript
 
 ![Engineering notes on the selected revision](shot:review)
 
-An assigned action shows what to do, who is responsible and any recorded limit. Check the model’s published range when a note flags a parameter override.
+An assigned action shows what to do, who is responsible and any recorded limit. Check the model’s published range when a note flags a parameter override. For PCBWay warnings, see [pad spacing](/docs/pad-spacing/).
 
 The note also shows which rule calls for the record and what evidence it accepts. Trace evaluates the package profile at the first export. An open record is advisory even when a project rule calls for it.
 

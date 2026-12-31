@@ -3,7 +3,7 @@
 ## Choose the manufacturing target
 
 A manufacturing target sets the fabrication rules, the artifacts and the
-vendor label of a package. It has three parts:
+vendor label of a package. It has these parts:
 
 - `profile`: `generic`, `jlcpcb`, `pcbway` or `oshpark`. Each profile is a peer.
   `generic` is the default.
@@ -12,6 +12,12 @@ vendor label of a package. It has three parts:
   accepts one, and it only labels the package. A name that matches a profile
   (`jlcpcb`, `pcbway`, `oshpark`, `osh park`, `generic`) is rejected. Choose
   the matching profile instead.
+- `pcbway`: optional process, outer copper weight and solder mask color choices,
+  rejected with any other profile. They select the applicable published
+  [pad spacing limit](#pcbway-pad-spacing); they do not change the board.
+  `process` is `standard`, `advanced` or `advanced_prototype`. `outer_copper_oz`
+  is the integer 1, 2 or 3. `solder_mask_color` is `green`, `blue`, `red`,
+  `purple`, `black`, `white`, `yellow`, `matte_black`, `matte_green` or `other`.
 
 The target is saved in `design.json` as `fabrication`. A design without that
 field uses `generic`, `assembly` and no vendor.
@@ -34,11 +40,83 @@ revision**. Saving an unchanged target creates no revision. OSH Park locks the
 scope to **Bare board**.
 
 Agents use `POST /api/projects/{name}/fabrication` with the JSON fields
-`expected`, `profile`, `scope` and `vendor`. With MCP, call
-`pcb_fabrication(name, expected, profile, scope, vendor=None)`. Pass `profile`
-and `scope` on every call. They have no defaults, so a call cannot reset the
+`expected`, `profile`, `scope`, `vendor` and optional `pcbway`. With MCP, call
+`pcb_fabrication(name, expected, profile, scope, vendor=None, pcbway=None)`.
+Pass `profile` and `scope` on every call. They have no defaults, so a call cannot reset the
 profile by omission. A save with a stale `expected` revision returns a conflict
 (HTTP 409). Read the project again before you retry.
+
+For example, the HTTP request body can set all three choices:
+
+```json
+{"expected":"<revision>","profile":"pcbway","scope":"assembly","pcbway":{"process":"standard","outer_copper_oz":1,"solder_mask_color":"black"}}
+```
+
+The equivalent MCP call is:
+
+```text
+pcb_fabrication(name="<project>", expected="<revision>", profile="pcbway", scope="assembly", pcbway={"process":"standard","outer_copper_oz":1,"solder_mask_color":"black"})
+```
+
+Omitting `pcbway` or passing null keeps saved choices when the profile stays
+PCBWay and drops them when it changes. In a `pcbway` object, omitted fields keep
+their saved values; null fields clear them to **Not decided**. When all choices
+are undecided, the stored `fabrication.pcbway` key is absent. An unchanged target,
+including these choices, creates no revision.
+
+### PCBWay pad spacing
+
+Trace compares copper edges of pads on the same part and side with the minimum
+spacing PCBWay publishes for a solder mask bridge. It reports one warning per
+part as `pcbway_pad_spacing`, with evidence ID `pad-spacing-<ref>` using the
+lowercase reference, for example `pad-spacing-u1`. Only pads with both copper and
+a mask opening on the same side count, so paste-only apertures and holes without
+copper are left out. Pads that form one land are left out too: the same pad
+number, a net tie, or touching pads that share a net or have no number. Gaps between two parts are not
+covered.
+When a pad shape cannot be measured exactly, a reported gap is a lower bound:
+the true gap is at least that value. Unreadable outlines are not verified.
+
+The status compares each gap with every published limit that the choices leave
+possible. A gap equal to the limit passes.
+
+- `below`: the gap is under all of them, so no published limit accepts it.
+- `depends`: some accept it and others do not. The open choices decide.
+- `unverified`: PCBWay publishes no limit for the choices, or a pad cannot be
+  measured exactly.
+
+The `pad_spacing` field of the finding holds the affected pairs with their side
+and gap, the choices, the limits that apply, compatible colors and the source.
+Split pads that repeat a number appear once per pair with their tightest exact gap,
+and once more with a lower bound when one of them cannot be measured exactly.
+A saved revision has the finding at once. Checks and manufacturing jobs measure
+the filled board again, and the latest of them decides what the review shows.
+
+The finding is independent of `mask_web_narrow`, which checks the gap between
+mask openings against 0.075 mm. Trace does not change pads or remove a bridge.
+The warning is advisory for automatic production releases; a legacy first
+article requires a sourced decision. A changed target or board reopens the
+decision. When a change removes the warning, its inherited decision goes too;
+earlier revisions keep it.
+
+The following limits were checked against [PCBWay's solder mask capabilities](https://www.pcbway.com/pcb_prototype/PCB_Solder_mask.html)
+on 2026-12-31. All other combinations are unlisted.
+
+| Process | Outer copper | Solder mask color | Minimum pad spacing |
+| --- | --- | --- | --- |
+| Standard PCB | 1 oz | Green, Blue, Red, Purple | 0.19 mm |
+| Standard PCB | 1 oz | All other colors, including Other | 0.22 mm |
+| Standard PCB | 2 oz | Green, Blue, Red, Purple | 0.20 mm |
+| Standard PCB | 2 oz | All other colors, including Other | 0.22 mm |
+| Standard PCB | 3 oz | Green, Blue, Red, Purple | 0.25 mm |
+| Standard PCB | 3 oz | White, Black | 0.30 mm |
+| Standard PCB | 3 oz | Matte black | 0.35 mm |
+| Advanced PCB | 1 oz | Green | 0.1778 mm (7 mil) |
+| Advanced PCB | 1 oz | Black | 0.2286 mm (9 mil) |
+| Advanced PCB | 2 oz | Green | 0.2032 mm (8 mil) |
+| Advanced PCB | 2 oz | Black | 0.2540 mm (10 mil) |
+| Advanced PCB (prototype) | 1 oz | Green | 0.1524 mm (6 mil) |
+| Advanced PCB (prototype) | 1 oz | Black | 0.2032 mm (8 mil) |
 
 ### Scope: assembly or bare board
 
