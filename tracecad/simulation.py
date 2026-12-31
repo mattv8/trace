@@ -26,6 +26,14 @@ def _net(value: object) -> str:
     return value
 
 
+def number(value: object, name: str, minimum: float, maximum: float) -> float:
+    return _number(value, name, minimum, maximum)
+
+
+def net(value: object) -> str:
+    return _net(value)
+
+
 def analyze(design: dict, settings: dict) -> dict:
     """Analyze a two-terminal R/C network; values use ohms and farads."""
     if not isinstance(design, dict) or not isinstance(settings, dict):

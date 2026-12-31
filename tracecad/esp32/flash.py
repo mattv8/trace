@@ -75,6 +75,10 @@ def _write_image(destination: Path, regions: list[tuple[int, int, bytes]], size:
     return bytes(image)
 
 
+def write_image(destination: Path, regions: list[tuple[int, int, bytes]], size: int) -> bytes:
+    return _write_image(destination, regions, size)
+
+
 def assemble(
     destination: Path, bootloader: Path, partitions: Path, firmware: Path,
     *, bootloader_sha256: str, partitions_sha256: str, firmware_sha256: str, size: int = FLASH_BYTES,

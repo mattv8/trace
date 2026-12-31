@@ -190,9 +190,8 @@ class Picture:
         """Narrower calculations that fit this room, when memory alone ended the refinement before a second mesh."""
         if self._scope is None:
             return []
-        scope = self._scope
-        return suggest_recovery_options(scope.design, scope.full_board, scope.full_record, scope.full_placed, self._solution, places,
-                                        self._mesh, self._options, self._room_bytes, scope.first_mesh_s, scope.baseline_bytes)
+        return suggest_recovery_options(self._scope, solution=self._solution, places=places,
+                                        mesh=self._mesh, options=self._options, room_bytes=self._room_bytes)
 
     def _fitting(self, most_bytes: float) -> tuple[_Volts, Drawing]:
         """Voltages, and all copper on triangles. A board whose copper needs more room than that gets fewer patterns."""

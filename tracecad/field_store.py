@@ -143,6 +143,10 @@ def _solver() -> str:
         raise SolverUnknown("ngspice did not say its version. Try again.") from error
 
 
+def solver() -> str:
+    return _solver()
+
+
 def _field_methods() -> str:
     from .fields import METHOD as fields_method
     from .lab_runs.worker import solver_version
@@ -216,6 +220,10 @@ def _as_text(options: dict) -> str:
 
 def _without_limit(row: dict) -> dict:
     return {option: value for option, value in json.loads(row["options"]).items() if option != "max_seconds"}
+
+
+def _same_options(row: dict, options: dict) -> bool:
+    return _without_limit(row) == _without_limit({"options": _as_text(options)})
 
 
 def traces_key(row: dict) -> str:
@@ -499,7 +507,7 @@ def _settled(store, name: str, row: dict | None, options: dict | None) -> bool:
     """Whether a request changes nothing. A Lab run (options None) also keeps what somebody asked for by hand."""
     if row is None or row["state"] in ("none", "evicted"):
         return False
-    if options is not None and _without_limit(row) != _without_limit({"options": _as_text(options)}):
+    if options is not None and not _same_options(row, options):
         return False
     if row["state"] in ACTIVE:
         return held(store, FIELD_LOCK)

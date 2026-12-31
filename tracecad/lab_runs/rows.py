@@ -326,6 +326,10 @@ def _is_free(lock: Path) -> bool:
     return True
 
 
+def is_free(lock: Path) -> bool:
+    return _is_free(lock)
+
+
 def is_alive(store, owner: str) -> bool:
     return not _is_free(Path(store.root) / "locks" / f"lab-{owner}.lock")
 

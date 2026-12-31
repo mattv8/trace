@@ -27,7 +27,7 @@ def encode(order: Order) -> str:
             if model := lab.model_named(order.profile):
                 model.settings.model_validate(order.settings)
             elif order.profile == "passive":
-                _, defaults, _ = lab._profile(order.design)
+                _, defaults, _ = lab.profile(order.design)
                 lab.PassiveSettings.model_validate({**defaults, **order.settings})
         except ValueError as error:
             raise InvalidSettings(texts.invalid_text(error)) from None

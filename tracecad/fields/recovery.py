@@ -179,9 +179,11 @@ def build_scope(options: Options, *, omitted_nets: list[str], full_span_s: tuple
     return scope
 
 
-def suggest_recovery_options(design: dict, full_board: "Board", full_record: "Record", placed: Sequence, solution, places: list[dict],
-                             mesh: dict, options: Options, room_bytes: float, first_mesh_s: float, baseline_bytes: float) -> list[dict]:
+def suggest_recovery_options(scope: ScopeInfo, *, solution, places: list[dict],
+                             mesh: dict, options: Options, room_bytes: float) -> list[dict]:
     """Narrower calculations whose second mesh fits the memory of this room, for a run that memory ended before any second mesh."""
+    design, full_board, full_record, placed = scope.design, scope.full_board, scope.full_record, scope.full_placed
+    first_mesh_s, baseline_bytes = scope.first_mesh_s, scope.baseline_bytes
     if mesh.get("error_pct") is not None or mesh.get("limited_by") != "memory" or full_board is None or full_record is None:
         return []
     if options.nets is not None and options.time_window_s is not None:
@@ -206,7 +208,7 @@ def suggest_recovery_options(design: dict, full_board: "Board", full_record: "Re
         if len(levels) <= plain + 1:
             continue
         first = memory.needed_first(run_c, levels[0][0], room_bytes)
-        transitions = (memory.estimate_scoped_second_mesh(full_record, run_c, solution, *level, () if idx < plain else refine_c, room_bytes)
+        transitions = (memory.estimate_scoped_second_mesh(run_c, solution, *level, () if idx < plain else refine_c, room_bytes)
                        for idx, level in enumerate(levels[1:plain + 2], start=1))
         estimate = max(first, *transitions)
         found.append({

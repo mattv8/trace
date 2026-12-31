@@ -27,7 +27,7 @@ def _policy_state() -> str:
 
 
 def _unretained(store, name: str) -> int:
-    path = lab_results._path(store, name)
+    path = lab_results.path(store, name)
     if not path.is_file():
         return 0
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1)) as db:

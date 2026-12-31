@@ -116,6 +116,10 @@ def _profile(design: dict) -> tuple[str, dict, str]:
     return "unsupported", {}, "No matching electrical model. Inspect part values and connectivity."
 
 
+def profile(design: dict) -> tuple[str, dict, str]:
+    return _profile(design)
+
+
 def _unsupported_part(ref: str) -> dict:
     return {"ref": ref, "model": "Not simulated", "fidelity": "unsupported", "source": "No model"}
 

@@ -8,7 +8,7 @@ from collections import Counter
 from collections.abc import Hashable
 from dataclasses import dataclass
 
-from . import LONG_SECONDS
+from .limits import LONG_SECONDS
 
 MAX_PAUSED = 4  # Runs of one customer. Each keeps a solver, a helper and a thread.
 MAX_BEGUN = 12  # Runs of the process, or twice the places if that is more.
