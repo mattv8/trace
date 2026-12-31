@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  AUTOMATIC, changeSettings, channelOf, differences, firstOfEachUnit, freeNumber, groupLanes, initialSetup, isSameSignal, laneRange, removeChannel, setChannel, shownSignals, toggleChannel, toggleOther, tracesOfOtherUnits, withoutBrokenDifferences, type SampledRecord,
+  AUTOMATIC, changeSettings, channelOf, differences, firstOfEachUnit, freeNumber, groupLanes, initialSetup, isSameSignal, laneRange, otherStyle, removeChannel, setChannel, shownSignals, toggleChannel, toggleOther, tracesOfOtherUnits, withoutBrokenDifferences, type SampledRecord,
 } from './labChannels'
 import type { FieldChannel } from './fieldApi'
 import { scopeRecord } from './LabScopeField'
@@ -21,8 +21,18 @@ describe('channels', () => {
     expect(setup.others).toEqual(['extra'])
     const signals = shownSignals(setup, record)
     expect(signals.map(signal => signal.number)).toEqual([1, 2, 3, 4, null])
-    expect(signals[4].dash).toBeTruthy()
-    expect(signals.slice(0, 4).every(signal => signal.dash === undefined)).toBe(true)
+    expect(signals[4].shape).toBe('square')
+    expect(signals.slice(0, 4).every(signal => signal.shape === undefined)).toBe(true)
+  })
+
+  it('keeps 16 distinct colour and shape pairs in report order', () => {
+    const all = Array.from({ length: 16 }, (_, index) => ({ name: `trace-${index}`, unit: 'V', values: [0] }))
+    const styles = all.map(trace => otherStyle(all, trace.name))
+    expect(new Set(styles.map(({ color, shape }) => `${color} ${shape}`)).size).toBe(16)
+    expect(styles.map(({ color }) => color)).toEqual(all.map((_, index) => `var(--scope-${5 + index % 4})`))
+    expect(styles.map(({ shape }) => shape)).toEqual(all.map((_, index) => ['circle', 'square', 'triangle', 'diamond'][(index + Math.floor(index / 4)) % 4]))
+    const signals = shownSignals({ channels: [], settings: {}, others: all.map(trace => trace.name) }, { x: [0], traces: all, axis: 's' })
+    expect(signals.map(({ color, shape }) => ({ color, shape }))).toEqual(styles.map(({ color, shape }) => ({ color, shape })))
   })
 
   it('keeps the number of a hidden channel, and frees that of a removed one', () => {

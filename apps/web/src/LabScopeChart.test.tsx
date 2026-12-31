@@ -6,13 +6,28 @@ import * as labScope from './labScope'
 import {
   ascendingRecord, formatSi, hertz, keyTarget, likelyTrigger, matches, nextSpan, position, scaleLabel, partWith, scopeUnits, shortestSpan, shownPart, withLimits, zoomed,
 } from './labScope'
-import { LANE_HEIGHT, LANE_TOP, ScopeLanes } from './LabScopeChart.tsx'
+import { ScopeLanes as FramedLanes } from './LabScopeChart.tsx'
+import { LANE_HEIGHT, LANE_TOP, plotColumns, type ScopeLimit } from './scopeGeometry'
+import { laneFrames } from './laneFrames'
+import type { Lane } from './labChannels'
+import type { ScopeUnits } from './labScope'
 import { TriggerControl } from './LabScopeControls.tsx'
 import { measurementTexts } from './LabScopeReadout.tsx'
 import type { ScopeWindow } from './scopeMath'
 
 const seconds = scopeUnits('s', true)
 const plain = (text: string) => text.replaceAll('\u00a0', ' ')
+function ScopeLanes({ lanes, limits, window, width, units }: { lanes: Lane[]; limits: ScopeLimit[]; window: ScopeWindow; width: number; units: ScopeUnits }) {
+  return <FramedLanes frames={laneFrames({ lanes, limits, window, columns: plotColumns(width), units })} window={window} width={width} units={units} />
+}
+
+it('draws solid traces with rounded joins', () => {
+  const traces = [{ name: 'signal', unit: 'V', values: [0, 1] }]
+  const lanes = groupLanes(shownSignals(initialSetup(traces, ['signal']), { x: [0, 1], traces, axis: 's' }))
+  const html = renderToStaticMarkup(<svg><ScopeLanes lanes={lanes} limits={[]} window={[0, 1]} width={800} units={seconds} /></svg>)
+  expect(html).toContain('stroke-linejoin="round"')
+  expect(html).not.toContain('stroke-dasharray')
+})
 
 /** The heights that the line of a trace reaches, in volts, read from the markup. */
 function drawnValues(html: string, name: string): number[] {

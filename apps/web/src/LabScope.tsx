@@ -7,11 +7,12 @@ import type { FieldChannel } from './fieldApi'
 import { channelOf, differenceOf, differences, firstOfEachUnit, freeNumber, groupLanes, initialSetup, isSameSignal, shownSignals, toggleOther, toggleUnnumbered, tracesOfOtherUnits, withoutBrokenDifferences, type ScopeSetup } from './labChannels'
 import { ascendingRecord, groupTraces, initialTraceNames, isOperatingPointTable, nearestIndex, partWith, perDivision, quantity, scopeUnits, shortestSpan, shownPart, type Shown, type Trigger } from './labScope'
 import { ScopeChannels } from './LabScopeChannels.tsx'
-import { ScopeChart, type ScopeLimit, type ScopeView } from './LabScopeChart.tsx'
+import { ScopeChart } from './LabScopeChart.tsx'
 import { TimeBase, TRIGGER_PLACES, TriggerControl } from './LabScopeControls.tsx'
 import { clockInUnit, isFieldOf, useFieldRecords } from './LabScopeField'
 import { ScopeMeasurements, ScopeReadout } from './LabScopeReadout.tsx'
 import { ScopeSpectrum } from './LabScopeSpectrum.tsx'
+import type { ScopeLimit, ScopeView } from './scopeGeometry'
 import type { ScopeWindow, Series } from './scopeMath'
 import { channelFor, MOST_FIRST_CHANNELS, type FieldView } from './useFieldView'
 import { ResizeHandle } from './ResizeHandle'
@@ -229,7 +230,7 @@ export function LabScope({ report, traceMeta, field, general = false, eventsHost
           pads={linked ?? null} isBesideBoard={!!field} stateOf={stateOf} onRetry={records.retry} hint={pads && freeNumber(setup.channels) ? 'Click a pad on the board to add a channel' : ''} />
         {!lanes.length ? <p className="empty-state" data-inline>{setup.channels.some(channel => channel.shown) ? 'No samples to show.' : 'All traces hidden.'}</p> : <>
           {isSpectrum ? <ScopeSpectrum signals={signals} window={measured} width={width} units={units} hintStore={hintStore} hintOf={hintOf} />
-            : <ScopeChart x={samples} lanes={lanes} limits={limits} followsMouse={!field} view={view} width={width} units={units} clock={clock} isPinned={isPinned} cursorB={cursorB} events={placed}
+            : <ScopeChart x={samples} lanes={lanes} limits={limits} followsMouse={!field} view={view} width={width} units={units} traceMeta={traceMeta} clock={clock} isPinned={isPinned} cursorB={cursorB} events={placed}
               onView={onView} onPin={next => change({ isPinned: next })} onCursorB={at => change({ cursorB: at })} />}
           {hasTimeControls && isMeasuring && <ScopeMeasurements signals={signals} window={measured} units={units} hintStore={hintStore} hintOf={hintOf} />}
           {!isSpectrum && <ScopeReadout traceMeta={traceMeta} signals={signals} clock={clock} cursorB={cursorB} view={view} units={units} waiting={waiting} hintStore={hintStore} hintOf={hintOf} hint={field ? 'Click or drag to move the cursor' : isPinned ? 'Cursor pinned, click to release' : 'Click to pin the cursor'} />}

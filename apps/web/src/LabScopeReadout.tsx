@@ -2,11 +2,14 @@ import { memo, useEffect, useMemo, useRef } from 'react'
 import { boardHintProps, type BoardHint, type BoardHintStore } from './boardHint'
 import type { FieldChannel } from './fieldApi'
 import type { FieldClock } from './fieldClock'
-import type { ScopeSignal } from './labChannels'
+import { signalValue, type ScopeSignal } from './labChannels'
 import type { TraceDisplayMeta } from './lab'
 import { hertz, position, quantity, withoutNoise, type ScopeUnits } from './labScope'
-import { signalValue, type TraceHintFn } from './LabScopeChannels.tsx'
-import { ClockText, cursorAt, type ScopeView } from './LabScopeChart.tsx'
+import type { TraceHintFn } from './LabScopeChannels.tsx'
+import { ClockText } from './LabScopeChart.tsx'
+import { cursorAt } from './scopeClock'
+import type { ScopeView } from './scopeGeometry'
+import { signalText } from './scopeReading'
 import { measure, type ScopeWindow } from './scopeMath'
 
 export function SignalName({ signal }: { signal: ScopeSignal }) {
@@ -24,10 +27,7 @@ export function ScopeReadout({ signals, clock, cursorB, view, units, hint, waiti
   const text = (signal: ScopeSignal, at: number) => {
     const value = signalValue(signal, at)
     if (value === null) return 'No value here'
-    const code = Math.round(value)
-    const label = traceMeta?.[signal.name]?.stateLabels?.[code]
-    const words = label?.replace(/_/g, ' ')
-    return words === undefined ? quantity(value, signal.unit, units) : `${code} (${words.charAt(0).toUpperCase() + words.slice(1)})`
+    return signalText(signal, value, units, traceMeta)
   }
   const direction = (signal: ScopeSignal) => traceMeta?.[signal.name]?.direction && <span className="muted"> {traceMeta[signal.name].direction}</span>
   return <div id="lab-readout">

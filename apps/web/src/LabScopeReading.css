@@ -1,0 +1,12 @@
+.lab-scope-plot { position: relative; }
+.lab-scope-reading-overlay { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.lab-scope-reading-marks { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; }
+.lab-scope-reading-card, .lab-scope-reading-time { position: absolute; box-sizing: border-box; max-width: 100%; border: 1px solid var(--color-border-strong); border-radius: var(--radius-control); background: var(--color-widget); color: var(--color-text-secondary); font-size: var(--text-xs); line-height: 16px; }
+.lab-scope-reading-card { padding: 1px 4px; }
+.lab-scope-reading-rows { display: grid; gap: 0 8px; }
+.lab-scope-reading-row { display: flex; align-items: center; gap: 4px; min-width: 0; height: 16px; }
+.lab-scope-reading-row svg { flex: none; }
+.lab-scope-reading-name { min-width: 0; max-width: 100px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lab-scope-reading-value { margin-left: auto; color: var(--color-text-strong); font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
+.lab-scope-reading-more { white-space: nowrap; }
+.lab-scope-reading-time { padding: 0 4px; color: var(--color-text-strong); white-space: nowrap; font-variant-numeric: tabular-nums; text-align: center; }

@@ -74,6 +74,7 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `[data-bench-purpose]`, `[data-result-purpose]`, `[data-lab-purpose-notice]`,
   `#lab-device-provenance` and `[data-device-provenance]`. Device pins and controls: `[data-device-pins]`,
   `[data-device-pin]`, `[data-device-controls]` and `[data-device-control]`.
+- Lab scope reading hooks: `#lab-scope-reading` (the overlay root, with `[data-reading-of]`), `#lab-scope-plot` (the plot that holds the chart and its reading), `#lab-reading-time` (the time tag), `[data-lab-reading]` (a card, by lane key), `[data-reading-signal]` (a row, by signal id), `[data-lab-crossing]` (the mark on a signal, by id), `[data-lab-cursor]` (`A`, `B` or `pointer`), `[data-reading-of]` (the reading, `A`, `B` or `pointer`) and `[data-signal-mark]` (a trace's number or shape, on its mark).
 - Result header: `#lab-result-header` holds one `.lab-result-line`: `#lab-run-summary` (a live region, the
   source and age), `#lab-run-details-toggle` (a `.btn[data-variant='link']` "Run details" link button that shows the
   counts of model corrections and neutral parameter notes and opens **Run details** in `#inspector`), and `#lab-run-stress`, a single dot badge
@@ -282,10 +283,10 @@ Colour tokens use `light-dark(light, dark)`. `tokens.css` is the authority for v
 |---|---|
 | `--color-chrome`, `--color-panel` | app bar and rail; docked panes, section panels, drawers and Inspect |
 | `--color-desk` | ground of `#trace-app`, `#workspace`, ProjectHome, Onboarding, Files, Checks, Notes, Lab and management pages |
-| `--color-editor` | DesignTable pages, `#checks-scroll` table surface and `--scope-lane` |
+| `--color-editor` | DesignTable pages and `#checks-scroll` table surface |
 | `--color-tray`, `--color-tray-hover`, `--color-tab-active` | `.tab-group` tray, `#lab-part-switch` tray; hovered chip and flat `#inspector-toggle` hover; active inset chip |
 | `--color-widget` | menus, zoom bar, inspector peek, overlays, records inside a panel |
-| `--color-canvas` | Schematic, Layout and 3D ground |
+| `--color-canvas` | Schematic, Layout, 3D ground and the Lab scope plot |
 | `--color-hover`, `--color-active` | hover fill; pressed or selected fill |
 | `--color-input-bg`, `--color-border`, `--color-border-strong` | field fill; 1px dividers; control outlines |
 | `--color-text`, `--color-text-strong`, `--color-text-secondary`, `--color-text-muted` | body text; titles; captions and icons; muted equals secondary |
@@ -295,7 +296,7 @@ Colour tokens use `light-dark(light, dark)`. `tokens.css` is the authority for v
 | `--color-success`, `--color-warning`, `--color-error`, `--color-info` | pass, warning, fail, info |
 | `--overlay-mark` | canvas overlay ring |
 | `--route-supply`, `--route-return` | supply route and return path highlights |
-| `--scope-1` to `--scope-4`, `--scope-lane` | Lab traces in order; Lab plot background (`--color-editor`) |
+| `--scope-1` to `--scope-8`, `--scope-lane` | Lab traces: 1 to 4 are channels; 5 to 8 are further traces without a number, told apart by colour and shape, never by dashes, which crawl while scrolling and look like data on dense signals. Their colours stay apart from each other and from 1 to 4 with protanopia and deuteranopia too; check that again before changing one. They are for lines and marks (at least 3:1 on `--color-canvas` and `--color-widget`), not for text. `--scope-lane` fills the pin graphs and lanes and the generator preview |
 | `--term-background` | firmware serial terminal background (`var(--color-panel)`) |
 | `--lab-lamp-red`, `--lab-lamp-green`, `--lab-lamp-blue`, `--lab-lamp-amber` | firmware Board I/O lamp colours |
 | `--field-seq-0` to `--field-seq-8` | results from low to high; dark ground runs dark to bright, light ground the other way |
@@ -768,6 +769,11 @@ button for its form.
 - Part marks on Layout are outlines without a fill, and are invisible at rest.
 - Bottom mirrors the board but not its text.
 - Measure points and the distance read-out use `[data-measure]` and `#measure-distance`.
+- Lab scope motion: columns are fixed to the axis, so a pan only shifts a trace. The lane height holds during a drag, pinch or wheel gesture and refits once after it, over 160ms, or at once with `prefers-reduced-motion: reduce`; a signal that would leave its lane grows the lane once, to the whole record.
+- Lab scope reading: one reading shows at a time, at whatever the person moves. None shows during a drag, pinch or wheel gesture; after a mouse drag or a wheel gesture it returns at the pointer. Hovering beside a board never moves the shared clock.
+- Lab scope cards: one per lane, in the order of the legend, never by value. A dense column reads as "low to high", never as peak, minimum or maximum, because the server may have thinned the record. Marks keep their height within the lane and step sideways when they would cover each other; they never cover a card.
+- Lab scope overlay: `aria-hidden`, with no `[popover]`, so it cannot close the channel settings; `#lab-readout` is its text version. A sideways swipe, or Shift with the wheel, scrolls a zoomed chart; a plain wheel scrolls the page.
+- Lab scope Escape: clears a visible reading before the app's own Escape order runs, except while a `:popover-open` element exists or an editable field elsewhere has the focus.
 
 ## Scrollbars
 

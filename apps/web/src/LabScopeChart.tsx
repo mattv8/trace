@@ -1,42 +1,26 @@
-import { memo, useEffect, useLayoutEffect, useRef, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react'
 import type { FieldClock } from './fieldClock'
-import type { LabEvent } from './lab'
-import { laneRange, type Lane } from './labChannels'
-import { axisScale, decadesBetween, formatSi, keyTarget, nearestIndex, position, quantity, scaleLabel, shownPart, tracePoints, withLimits, zoomed, type ScopeUnits, type Shown } from './labScope'
-import { outline, valueRange, type ScopeWindow, type Series } from './scopeMath'
-
-export const CHART_LEFT = 62
-export const CHART_RIGHT = 10
-export const LANE_TOP = 12
-export const LANE_HEIGHT = 98
-export const LANE_PITCH = 110
-const AXIS_HEIGHT = 26
+import type { LabEvent, TraceDisplayMeta } from './lab'
+import type { Lane } from './labChannels'
+import { axisScale, decadesBetween, formatSi, keyTarget, nearestIndex, position, quantity, scaleLabel, shownPart, tracePoints, zoomed, type ScopeUnits, type Shown } from './labScope'
+import type { ScopeWindow, Series } from './scopeMath'
+import { CHART_LEFT, CHART_RIGHT, LANE_TOP, LANE_HEIGHT, LANE_PITCH, NARROW, plotColumns, chartHeight, type ScopeLimit, type ScopeView } from './scopeGeometry'
+import { cursorAt, useClock } from './scopeClock'
+import { laneFrames, type LaneFrame } from './laneFrames'
+import { useLaneFrames } from './useLaneFrames'
+import { createReadingStore, type ReadingStore } from './scopeReading'
+import { wheelPan, type Swipe } from './scopeWheel'
+import { dragReadingFor, readingFor, sampleInWindow } from './scopeHover'
+import { ScopeReading } from './LabScopeReading'
 const TICK_DIGITS = 4
 /** Longer labels, of a signal that hardly moves, do not fit beside the plot and stand in it. */
 const MARGIN_LETTERS = 9
 /** Least distance between the labels of limits. */
 const LABEL_PITCH = 12
-const NARROW = 460
 const DRAG_START = 4
 export const DECADE_LABEL_WIDTH = 60
 const REACH = { mouse: 6, touch: 22 }
 const WHEEL_SPEED = 0.01
-
-export const plotColumns = (width: number) => Math.max(1, Math.round(width - CHART_LEFT - CHART_RIGHT))
-export const chartHeight = (lanes: number) => lanes * LANE_PITCH + AXIS_HEIGHT
-
-/** The cursor in the unit of the axis, never outside the record. */
-export function cursorAt(clock: FieldClock, [first, last]: ScopeWindow): number {
-  return Math.min(last, Math.max(first, clock.get().value))
-}
-
-/** Runs after each render and each move of the clock. The clock moves up to 60 times a second, so this writes to elements and not through React. */
-export function useClock(clock: FieldClock, show: () => void) {
-  useLayoutEffect(() => {
-    show()
-    return clock.subscribe(show)
-  })
-}
 
 /** A text that follows the clock. */
 export function ClockText({ clock, read, ...attributes }: { clock: FieldClock; read: () => string; className?: string; role?: string }) {
@@ -58,12 +42,10 @@ function LaneGrid({ top, width, columns: shares }: { top: number; width: number;
   return <path className="lab-scope-division" d={[...columns, ...rows].join('')} />
 }
 
-/** A value that a check of the bench declares for a trace. */
-export type ScopeLimit = { trace: string; value: number }
-type LanesProps = { lanes: Lane[]; limits: ScopeLimit[]; window: ScopeWindow; width: number; units: ScopeUnits }
+type LanesProps = { frames: LaneFrame[]; window: ScopeWindow; width: number; units: ScopeUnits }
 
 /** Everything that a moving cursor leaves alone. */
-export const ScopeLanes = memo(function ScopeLanes({ lanes, limits, window, width, units }: LanesProps) {
+export const ScopeLanes = memo(function ScopeLanes({ frames, window, width, units }: LanesProps) {
   const [from, to] = window
   const plotWidth = plotColumns(width)
   const scale = axisScale(units.axis, window)
@@ -74,11 +56,11 @@ export const ScopeLanes = memo(function ScopeLanes({ lanes, limits, window, widt
   const last = to === from ? 0 : width < NARROW ? 2 : 4
   const ticks = Array.from({ length: last + 1 }, (_, index) => from + (to - from) * index / (last || 1))
   return <>
-    {lanes.map((lane, index) => <ScopeLane key={lane.key} lane={lane} limits={limits} columns={columns} top={LANE_TOP + index * LANE_PITCH} window={window} width={width} units={units} />)}
+    {frames.map((frame, index) => <ScopeLane key={frame.lane.key} frame={frame} columns={columns} top={LANE_TOP + index * LANE_PITCH} window={window} width={width} units={units} />)}
     {decades.filter((_, index) => index % every === 0).map(decade => <text key={decade} x={Math.min(width - DECADE_LABEL_WIDTH / 2, CHART_LEFT + plotWidth * share(decade))}
-      y={chartHeight(lanes.length) - 7} textAnchor="middle">{formatSi(10 ** decade, units.axis)}</text>)}
+      y={chartHeight(frames.length) - 7} textAnchor="middle">{formatSi(10 ** decade, units.axis)}</text>)}
     {!scale.isLog && ticks.map((value, index) => <text key={index} x={to === from ? CHART_LEFT + plotWidth / 2 : CHART_LEFT + plotWidth * index / last}
-      y={chartHeight(lanes.length) - 7} textAnchor={index === 0 && last ? 'start' : index === last && last ? 'end' : 'middle'}>{tickLabel(value, window, units, index === last)}</text>)}
+      y={chartHeight(frames.length) - 7} textAnchor={index === 0 && last ? 'start' : index === last && last ? 'end' : 'middle'}>{tickLabel(value, window, units, index === last)}</text>)}
   </>
 })
 
@@ -86,7 +68,8 @@ function tickLabel(value: number, window: ScopeWindow, units: ScopeUnits, isLast
   return scaleLabel(value, window, units.si || isLast ? units.axis : '', units, TICK_DIGITS).trim()
 }
 
-function ScopeLane({ lane, limits, columns, top, window, width, units }: { lane: Lane; limits: ScopeLimit[]; columns: number[]; top: number; window: ScopeWindow; width: number; units: ScopeUnits }) {
+function ScopeLane({ frame, columns, top, window, width, units }: { frame: LaneFrame; columns: number[]; top: number; window: ScopeWindow; width: number; units: ScopeUnits }) {
+  const { lane, lines, range, labels, isManual, limits: own } = frame
   const plotWidth = plotColumns(width)
   if (!lane.signals.length) return <g data-lab-lane={lane.key}>
     <LaneGrid top={top} width={width} columns={columns} />
@@ -94,14 +77,6 @@ function ScopeLane({ lane, limits, columns, top, window, width, units }: { lane:
   </g>
   const scale = axisScale(units.axis, window)
   const shownWindow: ScopeWindow = [scale.on(window[0]), scale.on(window[1])]
-  const lines = lane.signals.map(signal => ({ signal, line: outline(scale.isLog ? Float64Array.from(signal.x, scale.on) : signal.x, signal.values, shownWindow, plotWidth) }))
-  const shown: ScopeWindow = [Math.min(...lines.map(({ line }) => line.low)), Math.max(...lines.map(({ line }) => line.high))]
-  const own = [...new Set(limits.filter(limit => lane.signals.some(signal => signal.id === limit.trace)).map(limit => limit.value))].sort((a, b) => b - a)
-  const records = lane.signals.map(signal => valueRange(signal.values))
-  const wholeSpan = Math.max(...records.map(([, high]) => high)) - Math.min(...records.map(([low]) => low))
-  const range = laneRange(lane.settings, withLimits(shown, own, wholeSpan))
-  const isManual = lane.settings.perDivision !== null || lane.settings.offset !== null
-  const labels = isManual ? range : shown
   const y = (value: number) => top + LANE_HEIGHT * (range[1] - value) / (range[1] - range[0])
   const labelHeights = limitLabels(own.map(y), top)
   const { perDivision } = lane.settings
@@ -111,7 +86,7 @@ function ScopeLane({ lane, limits, columns, top, window, width, units }: { lane:
     {own.map(y).filter(at => at >= top && at <= top + LANE_HEIGHT).map(at => <line key={at} x1={CHART_LEFT} x2={width - CHART_RIGHT} y1={at} y2={at} className="lab-scope-limit" />)}
     <svg x={CHART_LEFT} y={top} width={plotWidth} height={LANE_HEIGHT} viewBox="0 0 100 100" preserveAspectRatio="none" overflow="hidden">
       {lines.map(({ signal, line }) => <polyline key={signal.id} data-lab-trace={signal.name} points={tracePoints(line.x, line.y, shownWindow, range)}
-        fill="none" style={{ stroke: signal.color }} strokeWidth="2" strokeDasharray={signal.dash} vectorEffect="non-scaling-stroke" />)}
+        fill="none" style={{ stroke: signal.color }} strokeWidth="2" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />)}
     </svg>
     {own.map((limit, index) => <LimitLabel key={limit} text={`limit ${quantity(limit, lane.unit, units)}`} y={y(limit)} labelY={labelHeights[index]} top={top} width={width} />)}
     {(labels[0] === labels[1] ? [labels[1]] : [labels[1], labels[0]]).map(value => {
@@ -144,7 +119,6 @@ function LimitLabel({ text, y, labelY, top, width }: { text: string; y: number; 
   return <text data-lab-limit x={width - CHART_RIGHT - 4} y={labelY} textAnchor="end" className="lab-scope-inside">{text}{arrow}</text>
 }
 
-export type ScopeView = { window: ScopeWindow; whole: ScopeWindow; shortest: number; isZoomed: boolean }
 type ChartProps = {
   x: Series
   lanes: Lane[]
@@ -152,6 +126,7 @@ type ChartProps = {
   view: ScopeView
   width: number
   units: ScopeUnits
+  traceMeta?: Record<string, TraceDisplayMeta>
   clock: FieldClock
   isPinned: boolean
   /** The cursor follows the mouse until a click pins it. Beside a board it does not, because it would move the board's picture too. */
@@ -164,7 +139,7 @@ type ChartProps = {
 }
 
 export function ScopeChart(props: ChartProps) {
-  const { x, lanes, limits, view, width, units, clock, isPinned, cursorB, events, onPin, onCursorB } = props
+  const { x, lanes, limits, view, width, units, clock, isPinned, cursorB, events, onPin, onCursorB, traceMeta } = props
   const { window, whole } = view
   const chart = useRef<SVGSVGElement>(null)
   const cursorA = useRef<SVGGElement>(null)
@@ -175,7 +150,11 @@ export function ScopeChart(props: ChartProps) {
   const place = (value: number) => CHART_LEFT + (left === right ? 0.5 : (scale.on(value) - left) / (right - left)) * plotWidth
   const isInside = (value: number) => value >= window[0] && value <= window[1]
   const signals = lanes.reduce((count, lane) => count + lane.signals.length, 0)
-  const pointers = useScopePointers(chart, props)
+  const [isHeld, setHeld] = useState(false)
+  const [store] = useState(createReadingStore)
+  const next = useMemo(() => laneFrames({ lanes, limits, window, columns: plotWidth, units }), [lanes, limits, window, plotWidth, units])
+  const frames = useLaneFrames(next, isHeld)
+  const pointers = useScopePointers(chart, props, store, setHeld)
 
   function onKeyDown(event: KeyboardEvent<SVGSVGElement>) {
     if (event.ctrlKey || event.metaKey || event.altKey) return
@@ -186,6 +165,7 @@ export function ScopeChart(props: ChartProps) {
     if (target === null) return
     const at = x[nearestIndex(positions, target)]
     event.preventDefault()
+    store.set({ of: isB ? 'B' : 'A' })
     if (isB) return onCursorB(at)
     clock.set(at)
     onPin(true)
@@ -198,16 +178,54 @@ export function ScopeChart(props: ChartProps) {
     if (!clock.get().playing) chart.current!.setAttribute('aria-label', label())
   }
   useClock(clock, showCursor)
+  useLayoutEffect(() => {
+    const show = () => {
+      const label = cursorA.current?.querySelector<SVGTextElement>('.lab-scope-cursor-name')
+      if (label) label.style.display = cursorB !== null || store.get()?.of === 'pointer' ? '' : 'none'
+    }
+    show()
+    return store.subscribe(show)
+  }, [store, cursorB])
+  useEffect(() => {
+    const key = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing || !store.get()) return
+      const target = event.target
+      if (target instanceof Element && target.closest('input, textarea, select, [contenteditable="true"]') && !chart.current?.contains(target)) return
+      if (typeof CSS !== 'undefined' && CSS.supports('selector(:popover-open)') && document.querySelector(':popover-open')) return
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      store.set(null)
+    }
+    let listening = false
+    const update = () => {
+      const showing = !!store.get()
+      if (showing === listening) return
+      listening = showing
+      if (showing) globalThis.window.addEventListener('keydown', key, true)
+      else globalThis.window.removeEventListener('keydown', key, true)
+    }
+    const outside = (event: globalThis.PointerEvent) => {
+      if (!chart.current?.contains(event.target as Node)) store.set(null)
+    }
+    const unsubscribe = store.subscribe(update)
+    update()
+    document.addEventListener('pointerdown', outside, true)
+    return () => {
+      unsubscribe()
+      globalThis.window.removeEventListener('keydown', key, true)
+      document.removeEventListener('pointerdown', outside, true)
+    }
+  }, [store])
 
-  return <svg ref={chart} id="lab-waveforms" className="lab-scope-chart lab-scope-screen" viewBox={`0 0 ${width} ${chartHeight(lanes.length)}`}
+  return <div id="lab-scope-plot" className="lab-scope-plot"><svg ref={chart} id="lab-waveforms" className="lab-scope-chart lab-scope-screen" viewBox={`0 0 ${width} ${chartHeight(lanes.length)}`}
     role="group" tabIndex={0} aria-label={label()}
-    data-zoomed={view.isZoomed} onKeyDown={onKeyDown} {...pointers}>
-    <ScopeLanes lanes={lanes} limits={limits} window={window} width={width} units={units} />
+    data-zoomed={view.isZoomed} onKeyDown={onKeyDown} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) store.set(null) }} {...pointers}>
+    <ScopeLanes frames={frames} window={window} width={width} units={units} />
     {events.filter(({ at }) => isInside(at)).map(({ at, event }, index) =>
       <line key={index} x1={place(at)} x2={place(at)} y1={bottom + 2} y2={bottom + 9} className="lab-scope-event"><title>{event.message}</title></line>)}
     <g ref={cursorA} data-lab-cursor="A">
       <line y1="8" y2={bottom + 4} className="lab-scope-cursor" data-pinned={isPinned} />
-      {cursorB !== null && <CursorLabel x={0} name="A" />}
+      <CursorLabel x={0} name="A" hidden />
     </g>
     {cursorB !== null && isInside(cursorB) && <g data-lab-cursor="B" role="slider" tabIndex={0} aria-label="Cursor B" aria-orientation="horizontal"
       aria-valuemin={whole[0]} aria-valuemax={whole[1]} aria-valuenow={cursorB} aria-valuetext={position(cursorB, window[1] - window[0], units)}>
@@ -215,18 +233,29 @@ export function ScopeChart(props: ChartProps) {
       <line x1={place(cursorB)} x2={place(cursorB)} y1="8" y2={bottom + 4} className="lab-scope-cursor" data-cursor-b />
       <CursorLabel x={place(cursorB)} name="B" />
     </g>}
-  </svg>
+  </svg><ScopeReading store={store} frames={frames} view={view} width={width} units={units} clock={clock} cursorB={cursorB} traceMeta={traceMeta} /></div>
 }
 
-function CursorLabel({ x, name }: { x: number; name: string }) {
-  return <text x={x} y="8" textAnchor="middle" className="lab-scope-cursor-name">{name}</text>
+function CursorLabel({ x, name, hidden = false }: { x: number; name: string; hidden?: boolean }) {
+  return <text x={x} y="8" textAnchor="middle" className="lab-scope-cursor-name" style={{ display: hidden ? 'none' : '' }}>{name}</text>
 }
 
 /** Hover moves the cursor, a click pins it, dragging pans a zoomed chart, two fingers or Ctrl and the wheel zoom. */
-function useScopePointers(chart: React.RefObject<SVGSVGElement | null>, { x, view, width, units, clock, isPinned, followsMouse, cursorB, onView, onPin, onCursorB }: ChartProps) {
+function useScopePointers(
+  chart: React.RefObject<SVGSVGElement | null>,
+  props: ChartProps,
+  store: ReadingStore,
+  setHeld: (held: boolean) => void,
+) {
+  const { x, view, width, units, clock, isPinned, followsMouse, cursorB, onView, onPin, onCursorB } = props
   const { window, whole, shortest, isZoomed } = view
   const fingers = useRef(new Map<number, { clientX: number; start: number; at: number }>())
   const drag = useRef<{ span: number; moved: boolean; holdsB: boolean }>({ span: 0, moved: false, holdsB: false })
+  const isTouch = useRef(false)
+  const didPan = useRef(false)
+  const swipe = useRef<Swipe | null>(null)
+  const wheelTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pointer = useRef<{ x: number; y: number } | null>(null)
   const plotWidth = plotColumns(width)
   const fraction = (clientX: number) => {
     const bounds = chart.current!.getBoundingClientRect()
@@ -234,40 +263,89 @@ function useScopePointers(chart: React.RefObject<SVGSVGElement | null>, { x, vie
   }
   const scale = axisScale(units.axis, window)
   const timeAt = (clientX: number) => scale.back(scale.on(window[0]) + fraction(clientX) * (scale.on(window[1]) - scale.on(window[0])))
-  const sampleAt = (clientX: number) => x[nearestIndex(x, Math.min(window[1], Math.max(window[0], timeAt(clientX))))]
+  const sampleAt = (clientX: number) => sampleInWindow(x, window, timeAt(clientX))
 
-  const zoomWithWheel = useRef<(event: WheelEvent) => void>(() => {})
-  zoomWithWheel.current = event => {
-    if (!event.ctrlKey) return
+  function wheelZoom(event: WheelEvent) {
     event.preventDefault()
-    if (scale.isLog) return
+    if (scale.isLog) return false
+    store.set(null)
+    setHeld(true)
     const part = Math.min(1, Math.max(0, fraction(event.clientX)))
     onView(([from, to]) => zoomed([from, to], Math.max(shortest, (to - from) * Math.exp(event.deltaY * WHEEL_SPEED)), from + part * (to - from), whole))
+    return true
+  }
+  function wheelScroll(event: WheelEvent) {
+    if (!isZoomed) return false
+    const result = wheelPan(event, swipe.current)
+    swipe.current = result.swipe
+    if (result.swipe === 'pan') {
+      event.preventDefault()
+      store.set(null)
+      setHeld(true)
+      onView(([from, to]) => {
+        const currentScale = axisScale(units.axis, [from, to])
+        if (currentScale.isLog) {
+          const start = currentScale.on(from)
+          const span = currentScale.on(to) - start
+          const bounds: ScopeWindow = [currentScale.on(whole[0]), currentScale.on(whole[1])]
+          const shifted = shownPart(start + result.pixels * span / plotWidth, span, bounds)
+          return shifted ? [currentScale.back(shifted[0]), currentScale.back(shifted[1])] : null
+        }
+        return shownPart(from + result.pixels * (to - from) / plotWidth, to - from, whole)
+      })
+    }
+    return true
+  }
+  const onWheel = useRef<(event: WheelEvent) => void>(() => {})
+  onWheel.current = event => {
+    if (!(event.ctrlKey ? wheelZoom(event) : wheelScroll(event))) return
+    pointer.current = { x: event.clientX, y: event.clientY }
+    const restore = event.ctrlKey || swipe.current === 'pan'
+    if (wheelTimer.current) clearTimeout(wheelTimer.current)
+    wheelTimer.current = setTimeout(() => {
+      swipe.current = null
+      wheelTimer.current = null
+      if (!fingers.current.size) {
+        setHeld(false)
+        const point = pointer.current
+        const node = chart.current
+        if (restore && point && node && node.contains(document.elementFromPoint(point.x, point.y))) latestHover.current(point.x)
+      }
+    }, 200)
   }
   useEffect(() => {
     const node = chart.current!
-    const listener = (event: WheelEvent) => zoomWithWheel.current(event)
+    const listener = (event: WheelEvent) => onWheel.current(event)
     node.addEventListener('wheel', listener, { passive: false })
-    return () => node.removeEventListener('wheel', listener)
+    return () => {
+      node.removeEventListener('wheel', listener)
+      if (wheelTimer.current) clearTimeout(wheelTimer.current)
+    }
   }, [chart])
 
-  function hold() {
+  function anchorFingers() {
     drag.current.span = window[1] - window[0]
     fingers.current.forEach(finger => { finger.at = timeAt(finger.clientX) })
   }
   function onPointerDown(event: PointerEvent<SVGSVGElement>) {
     if (event.button !== 0) return
+    isTouch.current = event.pointerType === 'touch'
     if (fingers.current.size === 0) {
+      didPan.current = false
       const reach = event.pointerType === 'mouse' ? REACH.mouse : REACH.touch
-      const holdsB = cursorB !== null && Math.abs(fraction(event.clientX) - (cursorB - window[0]) / (window[1] - window[0])) * plotWidth <= reach
+      const holdsB = cursorB !== null && Math.abs(fraction(event.clientX) - (scale.on(cursorB) - scale.on(window[0])) / (scale.on(window[1]) - scale.on(window[0]))) * plotWidth <= reach
       drag.current = { span: 0, moved: false, holdsB }
     }
     fingers.current.set(event.pointerId, { clientX: event.clientX, start: event.clientX, at: 0 })
-    hold()
+    anchorFingers()
   }
   function onPointerMove(event: PointerEvent<SVGSVGElement>) {
-    const wasReleasedOutside = event.pointerType === 'mouse' && event.buttons === 0
-    if (wasReleasedOutside) fingers.current.delete(event.pointerId)
+    const wasReleasedOutside = event.pointerType !== 'touch' && event.buttons === 0
+    if (event.pointerType !== 'touch') pointer.current = { x: event.clientX, y: event.clientY }
+    if (wasReleasedOutside && fingers.current.delete(event.pointerId)) {
+      anchorFingers()
+      if (!fingers.current.size && !wheelTimer.current) setHeld(false)
+    }
     const finger = fingers.current.get(event.pointerId)
     if (finger) {
       finger.clientX = event.clientX
@@ -275,17 +353,47 @@ function useScopePointers(chart: React.RefObject<SVGSVGElement | null>, { x, vie
         drag.current.moved = true
         fingers.current.forEach((_, id) => event.currentTarget.setPointerCapture(id))
       }
-      if (fingers.current.size > 1) return pinch()
-      if (drag.current.holdsB) return drag.current.moved ? onCursorB(sampleAt(event.clientX)) : undefined
-      if (isZoomed) {
-        const { span, moved } = drag.current
-        if (moved) onView(() => shownPart(finger.at - fraction(finger.clientX) * span, span, whole))
+      if (fingers.current.size > 1) {
+        didPan.current = true
+        store.set(null)
+        setHeld(true)
+        return pinch()
+      }
+      if (drag.current.holdsB) {
+        if (drag.current.moved) {
+          store.set({ of: 'B' })
+          onCursorB(sampleAt(event.clientX))
+        }
         return
       }
+      if (isZoomed) {
+        const { span, moved } = drag.current
+        if (moved) {
+          didPan.current = true
+          store.set(null)
+          setHeld(true)
+          onView(() => shownPart(finger.at - fraction(finger.clientX) * span, span, whole))
+        }
+        return
+      }
+      if (drag.current.moved) {
+        const at = sampleAt(event.clientX)
+        const result = dragReadingFor({ followsMouse, isPinned, isTouch: event.pointerType === 'touch', at })
+        if (result.setClock) clock.set(at)
+        store.set(result.reading)
+      }
+      return
     }
-    const isDragged = !!finger && drag.current.moved
-    if (followsMouse ? !isPinned || event.pointerType === 'touch' : isDragged) clock.set(sampleAt(event.clientX))
+    if (!finger && event.pointerType !== 'touch') hover(event.clientX)
   }
+  function hover(clientX: number) {
+    const at = sampleAt(clientX)
+    const result = readingFor({ followsMouse, isPinned, at })
+    if (result.setClock) clock.set(at)
+    store.set(result.reading)
+  }
+  const latestHover = useRef(hover)
+  latestHover.current = hover
   function pinch() {
     const [a, b] = [...fingers.current.values()]
     const first = fraction(a.clientX)
@@ -296,13 +404,25 @@ function useScopePointers(chart: React.RefObject<SVGSVGElement | null>, { x, vie
   }
   function onPointerUp(event: PointerEvent<SVGSVGElement>) {
     fingers.current.delete(event.pointerId)
-    hold()
+    anchorFingers()
+    if (!fingers.current.size) {
+      if (!wheelTimer.current) setHeld(false)
+      if (event.pointerType !== 'touch' && drag.current.moved && !drag.current.holdsB && event.type !== 'pointercancel') {
+        const bounds = event.currentTarget.getBoundingClientRect()
+        if (event.clientX >= bounds.left && event.clientX <= bounds.right && event.clientY >= bounds.top && event.clientY <= bounds.bottom) {
+          hover(event.clientX)
+        }
+      }
+    }
   }
   function onClick(event: MouseEvent<SVGSVGElement>) {
     const { moved, holdsB } = drag.current
-    if (holdsB || (moved && isZoomed)) return
-    clock.set(sampleAt(event.clientX))
-    onPin(!followsMouse || !isPinned)
+    if (holdsB || (moved && didPan.current)) return
+    const at = sampleAt(event.clientX)
+    clock.set(at)
+    const pinned = !followsMouse || !isPinned
+    onPin(pinned)
+    store.set(isTouch.current ? { of: 'A', isTouch: true } : pinned ? { of: 'pointer', at } : { of: 'A' })
   }
-  return { onPointerDown, onPointerMove, onPointerUp, onPointerCancel: onPointerUp, onClick }
+  return { onPointerDown, onPointerMove, onPointerUp, onPointerCancel: onPointerUp, onClick, onPointerLeave: (event: PointerEvent<SVGSVGElement>) => { if (event.pointerType !== 'touch') { pointer.current = null; if (!fingers.current.size) store.set(null) } } }
 }

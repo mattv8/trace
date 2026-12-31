@@ -104,7 +104,7 @@ def test_solve_returns_every_sample_where_the_report_is_reduced():
     solution = solve(design, {})
     assert len(solution.wave["x"]) >= 10_000
     report = run(design, {})
-    assert len(report["x"]) == DISPLAY_POINTS
+    assert DISPLAY_POINTS <= len(report["x"]) < len(solution.wave["x"])
     assert report["waveform_sha256"] == solution.waveform_sha256
     assert report["compiled_sha256"] == solution.compiled_sha256
 

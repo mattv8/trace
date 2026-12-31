@@ -7,7 +7,7 @@ import hashlib
 import json
 import math
 from array import array
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
@@ -18,6 +18,9 @@ from .bench import _integral, _squared_integral, evaluate
 from .stress import evaluate_stress
 
 DISPLAY_POINTS = 2000
+DISPLAY_STRETCHES = 1500
+DISPLAY_NUMBERS = 200_000
+LEAST_STRETCHES = 100
 _PIECE = 16_384  # Rows or numbers that are handled at once. No thread is held up for longer than that takes.
 _NUMBER_BYTES = 8
 # A check copies the axis, its trace and a reference as far as its window reaches.
@@ -42,6 +45,7 @@ class Verdict:
     device_loading: list[dict] = field(default_factory=list)
     probe_summaries: list[dict] = field(default_factory=list)
     stress_advisories: list[dict] = field(default_factory=list)
+    even_places: list[int] = field(default_factory=list)
 
 
 def most_rows(columns: int, is_complex: bool, memory_bytes: int) -> int:
@@ -55,10 +59,13 @@ def judge(bench: dict, compiled: dict, wave: dict, stress_targets=(), *,
           loading_plan: tuple[dict, ...] | list[dict] = (),
           sensed: dict | None = None, corner: dict | None = None) -> Verdict:
     advisories = device_loading.evaluate_loading(loading_plan, wave["x"], sensed or {}, bench, corner or {})
-    return Verdict(display(wave), len(wave["x"]), waveform_digest(wave), checks(bench, compiled, wave),
+    shown = _shown(wave["traces"], len(wave["x"]))
+    even = set(_even(len(wave["x"]))) if len(shown) > DISPLAY_POINTS else set()
+    return Verdict(_display(wave, shown), len(wave["x"]), waveform_digest(wave), checks(bench, compiled, wave),
                    device_loading=advisories,
                    probe_summaries=summarize_probes(bench, wave),
-                   stress_advisories=evaluate_stress(list(stress_targets), wave, bench) if stress_targets else [])
+                   stress_advisories=evaluate_stress(list(stress_targets), wave, bench) if stress_targets else [],
+                   even_places=[place for place, index in enumerate(shown) if index in even])
 
 
 def summarize_probes(bench: dict, wave: dict) -> list[dict]:
@@ -157,12 +164,32 @@ def checks(bench: dict, compiled: dict, wave: dict) -> list[dict]:
     return evaluate(bench, wave, sorted(effects & {bench["analysis"]}))
 
 
+def _even(count: int) -> Sequence[int]:
+    return [index * (count - 1) // (DISPLAY_POINTS - 1) for index in range(DISPLAY_POINTS)]
+
+
+def _shown(traces: list[dict], count: int) -> Sequence[int]:
+    if count <= DISPLAY_POINTS:
+        return range(count)
+    even = _even(count)
+    room = DISPLAY_NUMBERS // (len(traces) + 1) - DISPLAY_POINTS
+    stretches = min(DISPLAY_STRETCHES, room // (2 * len(traces))) if traces else 0
+    if stretches < LEAST_STRETCHES:
+        return even
+    shown = set(even)
+    for stretch in range(stretches):
+        start, end = stretch * count // stretches, (stretch + 1) * count // stretches
+        for trace in traces:
+            part = trace["values"][start:end]
+            shown.update((start + part.index(min(part)), start + part.index(max(part))))
+    return sorted(shown)
+
+
 def display(wave: dict) -> dict:
-    count = len(wave["x"])
-    if count > DISPLAY_POINTS:
-        shown = [index * (count - 1) // (DISPLAY_POINTS - 1) for index in range(DISPLAY_POINTS)]
-    else:
-        shown = range(count)
+    return _display(wave, _shown(wave["traces"], len(wave["x"])))
+
+
+def _display(wave: dict, shown: Sequence[int]) -> dict:
     return {**wave, "x": [wave["x"][index] for index in shown],
             "traces": [{**trace, "values": [trace["values"][index] for index in shown]} for trace in wave["traces"]]}
 

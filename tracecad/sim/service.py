@@ -24,8 +24,10 @@ from .devices.efuse import EFUSE_MODELS, OMITTED_BEHAVIOR_NOTE, inspect_efuse_co
 from .evaluation import DISPLAY_POINTS, Verdict, waveform_digest
 from .firmware import replay
 from .parameter_ranges import check_case_overrides, inspect_design_overrides
+from .tools import THINNED_DISPLAY_NOTE
 
 LIMIT = "Schematic simulation only. Ratings, layout and physical operation require independent review."
+DISPLAY_REDUCTION_NOTE = f"{THINNED_DISPLAY_NOTE}; checks use full solver data."
 Purpose = Literal["release", "diagnostic"]
 
 
@@ -687,8 +689,8 @@ def run(design: dict, settings: dict, allowance: Allowance | None = None, record
     if info["coverage"]["unverified"]:
         limitations.append("Unverified models: results apply to the declared approximations only.")
     limitations = list(dict.fromkeys(limitations))
-    if verdict.samples > DISPLAY_POINTS:
-        limitations.append("Display samples reduced; checks use full solver data.")
+    if verdict.samples > len(wave["x"]):
+        limitations.append(DISPLAY_REDUCTION_NOTE)
     check_spec = suite.model_dump() if compiled.get("purpose") == "diagnostic" and suite else design["simulation_spec"]
     checks = enrich_checks(check_spec, verdict.checks)
     coverage, diagnostics = _bench_coverage(design, info, bench, compiled["models"])
@@ -696,7 +698,7 @@ def run(design: dict, settings: dict, allowance: Allowance | None = None, record
     loading = list(getattr(verdict, "device_loading", ()) or ())
     probe_summaries = getattr(verdict, "probe_summaries", [])
     stress_advisories = getattr(verdict, "stress_advisories", [])
-    return {**wave, "status": "simulated", "waveform_sha256": verdict.waveform_sha256,
+    report = {**wave, "status": "simulated", "waveform_sha256": verdict.waveform_sha256,
             "compiled_sha256": _hash(compiled),
             "models": {ref: model["digest"] for ref, model in compiled["models"].items()},
             "device_provenance": _device_provenance(design, compiled),
@@ -709,3 +711,16 @@ def run(design: dict, settings: dict, allowance: Allowance | None = None, record
             "bench_elements_note": "Explicit bench loads and sources do not stand in for unmodeled behaviors of port-only parts.",
             "diagnostics": diagnostics + device_loading.loading_diagnostics(loading) + (
                 _unmodeled(design, settings, suite, diagnostic_suite_digest) if "generator" in compiled else [])}
+    places = getattr(verdict, "even_places", [])
+    if places:
+        from ..lab_results import MAX_REPORT
+
+        empty = {**report, "x": [], "traces": [{**trace, "values": []} for trace in report["traces"]]}
+        size = len(json.dumps(empty).encode("utf-8")) + 26 * len(report["x"]) * (len(report["traces"]) + 1)
+        if size + 65_536 > MAX_REPORT:
+            report["x"] = [report["x"][index] for index in places]
+            report["traces"] = [{**trace, "values": [trace["values"][index] for index in places]}
+                                for trace in report["traces"]]
+            if DISPLAY_REDUCTION_NOTE not in report["limitations"]:
+                report["limitations"].append(DISPLAY_REDUCTION_NOTE)
+    return report

@@ -3,7 +3,9 @@ import type { FieldClock } from './fieldClock'
 import type { ScopeSignal } from './labChannels'
 import { format, formatSi, likelyTrigger, matches, nextSpan, perDivision, quantity, zoomed, type ScopeUnits, type Shown, type Trigger } from './labScope'
 import { NumberField } from './LabScopeChannels.tsx'
-import { ClockText, cursorAt, type ScopeView } from './LabScopeChart.tsx'
+import { ClockText } from './LabScopeChart.tsx'
+import { cursorAt } from './scopeClock'
+import type { ScopeView } from './scopeGeometry'
 import { lowerBound, upperBound, type ScopeWindow } from './scopeMath'
 
 export function TimeBase({ view, units, clock, onView }: { view: ScopeView; units: ScopeUnits; clock: FieldClock; onView: (next: (window: ScopeWindow) => Shown) => void }) {

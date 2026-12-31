@@ -551,7 +551,7 @@ def test_device_provenance_excludes_private_models(monkeypatch):
     }}
     monkeypatch.setattr(simulation_service, "_inspect", lambda *args: {"coverage": {"unverified": []}, "diagnostics": []})
     monkeypatch.setattr(simulation_service, "current_limitations", lambda model: [])
-    verdict = SimpleNamespace(wave={"limitations": []}, samples=0, waveform_sha256="hash", checks=[])
+    verdict = SimpleNamespace(wave={"limitations": [], "x": []}, samples=0, waveform_sha256="hash", checks=[])
     monkeypatch.setattr(simulation_service, "_judged", lambda *args: ({"id": "dc"}, {"id": "nominal"}, compiled, verdict))
     report = simulation_service.run(design, {})
     assert set(report["device_provenance"]) == {"public"}

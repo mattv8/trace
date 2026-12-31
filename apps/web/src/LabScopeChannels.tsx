@@ -6,27 +6,21 @@ import type { FieldChannel } from './fieldApi'
 import type { FieldClock } from './fieldClock'
 import type { TraceDisplayMeta } from './lab'
 import {
-  AUTOMATIC, changeSettings, channelColor, otherStyle, removeChannel, setChannel, toggleChannel,
+  AUTOMATIC, changeSettings, channelColor, otherStyle, removeChannel, setChannel, signalValue, toggleChannel,
   type ChannelNumber, type ScopeSetup, type ScopeSignal,
 } from './labChannels'
 import { parseQuantity } from './labGenerator'
-import { formatSi, quantity, type ScopeTrace, withoutNoise, type ScopeUnits } from './labScope'
+import { formatSi, quantity, type ScopeTrace, type ScopeUnits } from './labScope'
 import { AddChannel, type PadSource } from './LabScopeAdd.tsx'
-import { ClockText, cursorAt } from './LabScopeChart.tsx'
+import { ClockText } from './LabScopeChart.tsx'
 import type { RecordState } from './LabScopeField'
-import { stepAbove, stepBelow, valueAt, valueRange, type ScopeWindow } from './scopeMath'
+import { cursorAt } from './scopeClock'
+import { stepAbove, stepBelow, valueRange, type ScopeWindow } from './scopeMath'
+import { SignalMark } from './SignalMark'
 
 const BANDWIDTHS = [20e6, 100e6, 500e6]
 const SCALE_NAMES: Record<string, string> = { V: 'Volts per division', A: 'Amperes per division' }
 export type TraceHintFn = (traceId: string, channelNumber?: ChannelNumber) => BoardHint | null
-
-/** The value under a cursor. */
-export function signalValue(signal: ScopeSignal, at: number): number | null {
-  const value = valueAt(signal.x, signal.values, at)
-  if (value === null) return null
-  const [low, high] = valueRange(signal.values)
-  return withoutNoise(value, Math.max(Math.abs(low), Math.abs(high)))
-}
 
 function CursorValue({ signal, clock, whole, units }: { signal: ScopeSignal; clock: FieldClock; whole: ScopeWindow; units: ScopeUnits }) {
   return <ClockText clock={clock} className="num lab-channel-value" read={() => {
@@ -121,12 +115,12 @@ export function ScopeChannels({ traceMeta, setup, onSetup, offersFor, others, on
         <span id="lab-signal-group" className="lab-signal-group">
         {buttons.traces.map(trace => {
           const isShown = setup.others.includes(trace.name)
-          const { color, dash } = otherStyle(traces, trace.name)
+          const { color, shape } = otherStyle(traces, trace.name)
           const direction = traceMeta?.[trace.name]?.direction
           const label = direction ? `${trace.name}. ${direction}` : undefined
           const directionId = `${directionPrefix}-signal-${encodeURIComponent(trace.name)}`
           return <span key={trace.name}><button className="btn lab-legend-button" data-variant="secondary" type="button" aria-pressed={isShown} title={label} aria-describedby={direction ? directionId : undefined} onClick={event => press(trace, event.currentTarget)}>
-            <svg aria-hidden="true" width="22" height="10"><line x1="0" x2="22" y1="5" y2="5" style={{ stroke: color }} strokeWidth="2" strokeDasharray={dash} /></svg>
+            <svg aria-hidden="true" width="24" height="12"><line x1="0" x2="24" y1="6" y2="6" style={{ stroke: color }} strokeWidth="2" /><SignalMark signal={{ number: null, color, shape }} x={12} y={6} /></svg>
             {trace.name}
           </button>{direction && <span id={directionId} className="sr-only">{direction}</span>}</span>
         })}

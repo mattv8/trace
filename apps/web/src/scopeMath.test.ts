@@ -56,7 +56,7 @@ describe('outline', () => {
         const line = outline(x, y, [from, from + span], 800)
         expect(line.high).toBe(5)
         expect(Math.max(...line.y)).toBe(5)
-        expect(line.x.length).toBeLessThanOrEqual(3202)
+        expect(line.x.length).toBeLessThanOrEqual(4 * (800 + 2) + 2)
       }
     }
   })
@@ -67,18 +67,66 @@ describe('outline', () => {
     const columns = 37
     const line = outline(axis, wave, [0, 1], columns)
     for (let column = 0; column < columns; column++) {
-      const inside = (at: number) => Math.min(columns - 1, Math.floor(at * columns)) === column
+      const inside = (at: number) => Math.floor(at * columns) === column
       const samples = [...wave].filter((_, index) => inside(axis[index]))
       const drawn = line.y.filter((_, index) => inside(line.x[index]))
       expect([Math.min(...drawn), Math.max(...drawn)]).toEqual([Math.min(...samples), Math.max(...samples)])
     }
   })
 
-  it('keeps every sample when there are few, and cuts the line at the edges of the window', () => {
+  it('keeps every sample when there are few, and extends to the column edges', () => {
     expect(outline([0, 1, 2, 3], [0, 1, 5, 3], [0, 3], 800)).toMatchObject({ x: [0, 1, 2, 3], y: [0, 1, 5, 3], low: 0, high: 5 })
-    expect(outline([0, 10], [0, 20], [4, 6], 800)).toMatchObject({ x: [4, 6], y: [8, 12] })
+    const edge = outline([0, 10], [0, 20], [4.001, 6.001], 800)
+    expect(edge.x[0]).toBeCloseTo(4, 12)
+    expect(edge.x.at(-1)).toBeCloseTo(6.0025, 12)
     expect(outline([5], [3], [5, 5], 800)).toMatchObject({ x: [5], y: [3] })
     expect(outline([0, 1], [0, 1], [2, 3], 800).x).toEqual([])
+  })
+
+  it('keeps shared points fixed when a dense uneven record pans', () => {
+    const axis = uneven(-10, 20, 10001)
+    const wave = axis.map((at, index) => Math.sin(at * 4) + Math.cos(index * 0.7))
+    const points = (from: number) => {
+      const line = outline(axis, wave, [from, from + 8], 8)
+      return line.x.map((at, index) => [at, line.y[index]]).filter(([at]) => at > 1 && at < 7)
+    }
+    expect(points(0.5)).toEqual(points(0))
+    expect(points(1)).toEqual(points(0))
+  })
+
+  it('keeps real sample positions on a dense ramp and flat columns', () => {
+    const axis = Array.from({ length: 201 }, (_, index) => index / 20)
+    const ramp = axis.map(at => 3 * at - 2)
+    const line = outline(axis, ramp, [0, 10], 10)
+    for (let index = 0; index < line.x.length; index++) {
+      expect(axis).toContain(line.x[index])
+      expect(line.y[index]).toBe(3 * line.x[index] - 2)
+    }
+    const flat = outline(axis, axis.map(() => 4), [0, 10], 10)
+    expect(flat.x).toContain(0.95)
+    expect(flat.x).toContain(1)
+  })
+
+  it('reports only visible extrema and retains zero-width steps and record ends', () => {
+    const line = outline([-1, 0, 1, 1, 2, 3], [100, 0, 0, 5, 5, -100], [0.5, 2.5], 2)
+    expect([line.low, line.high]).toEqual([-47.5, 5])
+    expect(line.x.filter(at => at === 1)).toHaveLength(2)
+    expect(outline([0, 1], [2, 3], [-1, 2], 3)).toMatchObject({ x: [0, 1], y: [2, 3], low: 2, high: 3 })
+    expect(outline([0, 1, 2], [100, 0, -100], [0.5, 1.5], 1)).toMatchObject({ low: -50, high: 50 })
+  })
+
+  it('keeps exact negative column edges and dense block extremes at their own samples', () => {
+    const axis = Array.from({ length: 401 }, (_, index) => (index - 200) / 100)
+    const wave = axis.map((_, index) => index === 85 ? -20 : index === 170 ? 30 : 1)
+    const line = outline(axis, wave, [-1.5, 0.5], 2)
+    for (let index = 0; index < line.x.length; index++) {
+      const sample = axis.indexOf(line.x[index])
+      expect(sample).toBeGreaterThanOrEqual(0)
+      expect(line.y[index]).toBe(wave[sample])
+    }
+    expect(line.x).toContain(-1.15)
+    expect(line.x).toContain(-0.3)
+    expect([line.low, line.high]).toEqual([-20, 30])
   })
 })
 

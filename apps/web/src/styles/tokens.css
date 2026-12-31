@@ -41,6 +41,10 @@
   --scope-2: light-dark(#7a5200, #f2cc60);
   --scope-3: light-dark(#af00db, #c586c0);
   --scope-4: light-dark(#2e7d32, #89d185);
+  --scope-5: light-dark(#642200, #cc8048);
+  --scope-6: light-dark(#319298, #96ebf2);
+  --scope-7: light-dark(#6b1651, #d42c4c);
+  --scope-8: light-dark(#5a5d70, #74758f);
   --scope-lane: var(--color-editor);
   --field-seq-0: light-dark(#fde725, #440154);
   --field-seq-1: light-dark(#addc30, #472d7b);
