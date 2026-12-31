@@ -137,6 +137,20 @@ def _backend_steps(block: list[str]) -> list[dict[str, str]]:
     return steps
 
 
+def _runs_sharded_pytest(script):
+    shard = "--shard ${{ matrix.shard }}/${{ strategy.job-total }}"
+    return any(line.startswith("uv run pytest ") and shard in line
+               for raw in script.splitlines() if (line := raw.strip()) and not line.startswith("#"))
+
+
+@pytest.mark.parametrize("script", [
+    "# uv run pytest --shard ${{ matrix.shard }}/${{ strategy.job-total }}",
+    "echo uv run pytest --shard ${{ matrix.shard }}/${{ strategy.job-total }}",
+])
+def test_sharded_pytest_must_be_an_executable_command(script):
+    assert not _runs_sharded_pytest(script)
+
+
 def test_ci_runs_every_part():
     """A repeated or forgotten number in the list would lose a part without a failing job."""
     block = _backend_job_block(WORKFLOW.read_text())
@@ -151,7 +165,6 @@ def test_ci_runs_every_part():
         assert shard_block is not None
         parts = [int(match) for match in re.findall(r"-\s*(\d+)", shard_block[1])]
     assert parts == list(range(1, len(parts) + 1))
-    steps = [step for step in _backend_steps(block) if
-             "uv run pytest --shard ${{ matrix.shard }}/${{ strategy.job-total }}" in step.get("run", "")]
+    steps = [step for step in _backend_steps(block) if _runs_sharded_pytest(step.get("run", ""))]
     assert len(steps) == 1
     assert "if" not in steps[0]

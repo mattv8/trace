@@ -1,4 +1,4 @@
-import { createElement } from 'react'
+import { act, createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, expect, test, vi } from 'vitest'
@@ -7,12 +7,12 @@ import { AdminPanel, formatBytes, formatDuration, invitationState } from './Admi
 import { AccountPanel } from './AccountPanel'
 import { SharePanel } from './SharePanel'
 import { AdminActivity } from './AdminActivity'
+import { waitFor } from './waitForTest'
 
 let root: Root | undefined
 afterEach(async () => {
-  root?.unmount()
+  await act(async () => root?.unmount())
   root = undefined
-  await new Promise(resolve => setTimeout(resolve, 40))
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -28,8 +28,8 @@ async function mountAdmin(resources: Record<string, unknown>) {
   }))
   vi.stubGlobal('fetch', fetchMock)
   root = createRoot(page.place as unknown as Element)
-  root.render(createElement(AdminPanel, { onClose: () => {} }))
-  await page.someTasks()
+  await act(async () => root!.render(createElement(AdminPanel, { onClose: () => {} })))
+  await waitFor(() => !page.place.text.includes('Loading') && fetchMock.mock.calls.length >= 3)
   return { page, fetchMock }
 }
 
@@ -85,23 +85,22 @@ test('access request displays its identity and waiting state', async () => {
 test('creates invitations and disables then enables a member', async () => {
   const user = { id: 'u1', email: 'a@example.com', display_name: 'Alice', site_role: 'member', status: 'active', last_login_at: null }
   const { page, fetchMock } = await mountAdmin({ '/api/admin/users': [user] })
-  page.place.all().find(node => node.nodeName === 'INPUT')!.handlers.onChange({ target: { value: 'new@example.com' } })
-  await page.someTasks()
-  page.place.all().find(node => node.nodeName === 'FORM')!.handlers.onSubmit({ preventDefault() {} })
-  await page.someTasks()
+  await act(async () => page.place.all().find(node => node.nodeName === 'INPUT')!.handlers.onChange({ target: { value: 'new@example.com' } }))
+  await act(async () => page.place.all().find(node => node.nodeName === 'FORM')!.handlers.onSubmit({ preventDefault() {} }))
+  await waitFor(() => page.place.text.includes('Invitation for new@example.com'))
   expect(fetchMock).toHaveBeenCalledWith('/api/admin/invitations', expect.objectContaining({ method: 'POST', body: JSON.stringify({ email: 'new@example.com' }) }))
   expect(page.place.text).toContain('Invitation for new@example.com')
-  page.press('Disable')
-  await page.someTasks()
-  page.press('Confirm disable')
-  await page.someTasks()
+  await act(async () => page.press('Disable'))
+  await waitFor(() => page.place.text.includes('Confirm disable'))
+  await act(async () => page.press('Confirm disable'))
+  await waitFor(() => fetchMock.mock.calls.some(([path, init]) => path === '/api/admin/users/u1/status' && init.method === 'POST'))
   expect(fetchMock).toHaveBeenCalledWith('/api/admin/users/u1/status', expect.objectContaining({ method: 'POST', body: JSON.stringify({ status: 'disabled' }) }))
   user.status = 'disabled'
   // Reload members by remounting so the changed server state is returned.
-  root!.unmount()
+  await act(async () => root!.unmount())
   const next = await mountAdmin({ '/api/admin/users': [user] })
-  next.page.press('Enable')
-  await next.page.someTasks()
+  await act(async () => next.page.press('Enable'))
+  await waitFor(() => next.fetchMock.mock.calls.some(([path, init]) => path === '/api/admin/users/u1/status' && init.method === 'POST'))
   expect(next.fetchMock).toHaveBeenCalledWith('/api/admin/users/u1/status', expect.objectContaining({ method: 'POST', body: JSON.stringify({ status: 'active' }) }))
 })
 

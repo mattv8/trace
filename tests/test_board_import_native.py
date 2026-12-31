@@ -35,7 +35,7 @@ def native_board(tmp_path, monkeypatch):
     return head["design"], source, output / "board.kicad_pcb", tmp_path
 
 
-@pytest.mark.kicad
+@pytest.mark.kicad(path_fallback=True)
 def test_native_saved_placement_and_copper_round_trip(native_board):
     design, source, base_path, tmp_path = native_board
     base = board_import.parse(base_path.read_text())
@@ -71,7 +71,7 @@ def test_native_saved_placement_and_copper_round_trip(native_board):
     assert candidate["changes"]["nets"] == ["SIGNAL"]
 
 
-@pytest.mark.kicad
+@pytest.mark.kicad(path_fallback=True)
 def test_native_named_net_and_changed_uuids_are_accepted(native_board):
     design, _, base_path, _ = native_board
     base = board_import.parse(base_path.read_text())
@@ -91,7 +91,7 @@ def test_native_named_net_and_changed_uuids_are_accepted(native_board):
     assert board_import.import_board(design, base, edited)["segments"]
 
 
-@pytest.mark.kicad
+@pytest.mark.kicad(path_fallback=True)
 def test_native_saved_via_round_trips_and_rejects_unsupported_drill(native_board):
     design, source, base_path, tmp_path = native_board
     base = board_import.parse(base_path.read_text())
@@ -122,7 +122,7 @@ def test_native_saved_via_round_trips_and_rejects_unsupported_drill(native_board
         board_import.import_board(deepcopy(design), base, saved)
 
 
-@pytest.mark.kicad
+@pytest.mark.kicad(path_fallback=True)
 @pytest.mark.parametrize("tag,field,value", [
     ("pad", "size", [2, 1]),
     ("segment", "width", [0.25]),
@@ -196,7 +196,7 @@ def test_geometry_allows_placement_and_copper_but_rejects_stackup_changes():
         board_import.verify_geometry(base, candidate, set())
 
 
-@pytest.mark.kicad
+@pytest.mark.kicad(path_fallback=True)
 def test_native_geometry_regeneration(native_board):
     design, source, _, tmp_path = native_board
     base = board_import.parse((source / "board.kicad_pcb").read_text())

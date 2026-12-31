@@ -318,7 +318,8 @@ def test_readiness_remains_available_during_write(monkeypatch, operation):
 
     def block():
         started.set()
-        release.wait()
+        completed = release.wait(10)
+        assert completed, "write handler did not release readiness gate (event loop may be blocked)"
         return {"ok": True}
 
     class BlockingStore(StubStore):

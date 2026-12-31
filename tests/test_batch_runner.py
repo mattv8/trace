@@ -1,3 +1,4 @@
+import fcntl
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +26,7 @@ def gate_coordinator_wait(monkeypatch):
 
     class WaitGate:
         def wait(self, timeout):
+            assert timeout > 0
             waiting.set()
             return release.wait(10)
 
@@ -75,12 +77,28 @@ def test_stop_during_publication_cancels_published_run(tmp_path, monkeypatch):
         raise AssertionError("publication did not begin")
     stopping = threading.Event()
     stop = book.stop
+    flock = fcntl.flock
+    stop_thread = threading.local()
+
+    def observed_flock(fd, operation):
+        if getattr(stop_thread, "active", False) and operation == fcntl.LOCK_EX:
+            try:
+                flock(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                stopping.set()
+                return flock(fd, operation)
+            raise AssertionError("stop admission lock was not contended")
+        return flock(fd, operation)
 
     def request_stop(*args, **kwargs):
-        stopping.set()
-        return stop(*args, **kwargs)
+        stop_thread.active = True
+        try:
+            return stop(*args, **kwargs)
+        finally:
+            stop_thread.active = False
 
     monkeypatch.setattr(book, "stop", request_stop)
+    monkeypatch.setattr(fcntl, "flock", observed_flock)
     with ThreadPoolExecutor(1) as pool:
         acknowledged = pool.submit(batch_runner.stop, store, "project", batch)
         try:

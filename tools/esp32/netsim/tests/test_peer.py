@@ -84,6 +84,15 @@ def test_real_paho_reason_codes_drive_connection_and_subscription(peer):
     assert [event for event, *_ in peer._events] == ["connected"]
 
 
+def test_real_granted_qos_one_codes_reach_subscribed(peer):
+    peer._on_connect(peer._client, None, None, ReasonCode(PacketTypes.CONNACK, "Success"), None)
+    granted = ReasonCode(PacketTypes.SUBACK, "Granted QoS 1")
+    peer._on_subscribe(peer._client, None, 1, [granted], None)
+    peer._on_subscribe(peer._client, None, 2, [granted], None)
+    assert peer.subscription_state()[0] is True
+    assert [event for event, *_ in peer._events] == ["connected", "subscribed"]
+
+
 def test_a_disconnect_after_a_session_is_an_event(peer):
     _connect(peer)
     peer._on_disconnect(peer._client, None, None, SimpleNamespace(value=7), None)

@@ -1,14 +1,14 @@
-import { createElement } from 'react'
+import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, expect, test, vi } from 'vitest'
 import { createTestPage } from '../reactTestPage'
 import { AccountGate, githubCallbackState, githubAccountReturn, signInSubtitle } from './AccountGate'
+import { waitFor } from './waitForTest'
 
 let root: Root | undefined
 afterEach(async () => {
-  root?.unmount()
+  await act(async () => root?.unmount())
   root = undefined
-  await new Promise(resolve => setTimeout(resolve, 40))
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -19,8 +19,8 @@ async function mountGate(hash = '') {
   for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
   vi.stubGlobal('history', { replaceState: vi.fn() })
   root = createRoot(page.place as unknown as Element)
-  root.render(createElement(AccountGate, { children: user => createElement('p', null, `Welcome ${user?.email}`) }))
-  await page.someTasks()
+  await act(async () => root!.render(createElement(AccountGate, { children: user => createElement('p', null, `Welcome ${user?.email}`) })))
+  await waitFor(() => page.place.all().some(node => node.nodeName === 'FORM'))
   return page
 }
 
@@ -58,8 +58,8 @@ test('sign-in submits credentials and renders server errors', async () => {
     : { ok: false, status: 401, json: async () => ({ detail: 'Invalid credentials' }) })
   vi.stubGlobal('fetch', fetchMock)
   const page = await mountGate()
-  submitValues(page, { email: 'alice@example.com', password: 'wrong' })
-  await page.someTasks()
+  await act(async () => submitValues(page, { email: 'alice@example.com', password: 'wrong' }))
+  await waitFor(() => page.place.text.includes('Invalid credentials'))
   expect(fetchMock).toHaveBeenCalledWith('/api/auth/login', expect.objectContaining({
     method: 'POST', body: JSON.stringify({ email: 'alice@example.com', password: 'wrong' }),
   }))
@@ -76,8 +76,8 @@ test('invitation submits account details and returns to the signed-in app', asyn
   vi.stubGlobal('fetch', fetchMock)
   const page = await mountGate('#/invite/token-1')
   expect(page.place.text).toContain('Accept invitation')
-  submitValues(page, { display_name: ' Alice ', password: 'long-password-123' })
-  await page.someTasks()
+  await act(async () => submitValues(page, { display_name: ' Alice ', password: 'long-password-123' }))
+  await waitFor(() => page.place.text.includes('Welcome alice@example.com'))
   expect(fetchMock).toHaveBeenCalledWith('/api/auth/accept', expect.objectContaining({
     method: 'POST', body: JSON.stringify({ token: 'token-1', display_name: 'Alice', password: 'long-password-123' }),
   }))

@@ -41,7 +41,8 @@ def cleanup_lab_runs():
 def pytest_runtest_setup(item):
     marker = item.get_closest_marker("kicad")
     if marker:
-        missing = ([] if shutil.which(os.getenv("KICAD_CLI", "")) else ["KICAD_CLI"])
+        cli = os.getenv("KICAD_CLI", "") or ("kicad-cli" if marker.kwargs.get("path_fallback") else "")
+        missing = ([] if shutil.which(cli) else ["KICAD_CLI"])
         missing.extend(name for name in marker.args if not os.getenv(name))
         if missing:
             pytest.skip(f"Set {', '.join(missing)} for KiCad tests")

@@ -154,6 +154,11 @@ def driver_service(project, work):
         control.symlink_to(config["replace_control"], target_is_directory=True)
     for file_name, body in config["burst"].items():
         (control / file_name).write_text(body, encoding="utf-8")
+    def record_refused_done(done):
+        temporary = here / "refused_done_exists.json.tmp"
+        temporary.write_text(json.dumps(done.exists()), encoding="utf-8")
+        os.replace(temporary, here / "refused_done_exists.json")
+
     for index, body in enumerate(config["requests"], 1):
         temporary = work / (str(index) + ".request.tmp")
         temporary.write_text(body, encoding="utf-8")
@@ -162,10 +167,11 @@ def driver_service(project, work):
         deadline = time.monotonic() + config["done_wait_s"]
         while not done.exists() and time.monotonic() < deadline:
             if stop_marker(project).exists():
-                (here / "refused_done_exists.json").write_text(json.dumps(done.exists()), encoding="utf-8")
+                record_refused_done(done)
                 return
             time.sleep(0.02)
         if not done.exists():
+            record_refused_done(done)
             code = 1
             break
         done_modes[str(index)] = oct(os.stat(done).st_mode & 0o777)

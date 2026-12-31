@@ -260,18 +260,19 @@ def test_kicad_error_suppresses_underlying_exception(tmp_path, monkeypatch):
 def test_repeated_timeouts_bound_per_source_workers(monkeypatch):
     release = threading.Event()
     started = threading.Semaphore(0)
-    finished = threading.Semaphore(0)
+    futures = []
 
     class Blocked(FakeSource):
         def search(self, query, limit):
             started.release()
             release.wait()
-            finished.release()
             return [part(self.id)]
 
     collect = lookup._collect_futures
 
     def collect_after_dispatch(results, deadline):
+        if results[0].future is not None:
+            futures.append(results[0].future)
         # Exercise the real timeout without asking the OS to start both workers in 5 ms.
         results[1].future.result(timeout=1)
         if not release.is_set():
@@ -289,11 +290,13 @@ def test_repeated_timeouts_bound_per_source_workers(monkeypatch):
             assert result["sources"][0]["message"] == (lookup._TIMED_OUT if attempt < lookup.SOURCE_JOB_LIMIT else lookup._BUSY)
             assert result["matches"][0]["source"] == "fast"
         release.set()
-        for _ in range(lookup.SOURCE_WORKERS):
-            assert finished.acquire(timeout=5)
+        for future in futures:
+            future.result(timeout=5)
         assert service.find("ABCDE")["sources"][0]["status"] == "ok"
     finally:
         release.set()
+        for executor in service._executors:
+            executor.shutdown(wait=True)
 
 
 def test_waiting_jobs_hold_their_slot_until_a_worker_removes_them(monkeypatch):

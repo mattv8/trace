@@ -23,7 +23,7 @@ def run(tmp_path):
             '  [ -z "$INSPECT_ERROR" ] || { echo "$INSPECT_ERROR" >&2; exit 1; }\n'
             '  echo "$DIGEST" ;;\nesac',
         )
-        executable("cosign", f'printf "%s\\n" "$@" > "$COSIGN_LOG"\nexit {cosign_exit}')
+        executable("cosign", f'echo "cosign $*" >> "$LOG"\nprintf "%s\\n" "$@" > "$COSIGN_LOG"\nexit {cosign_exit}')
         log, github_env = tmp_path / "log", tmp_path / "env"
         github_env.touch()
         env = {
@@ -59,7 +59,10 @@ def test_reuses_a_signed_image(run):
     process, github_env, calls = run()
     assert process.returncode == 0, process.stderr
     assert github_env == f"IMAGE_DIGEST={IMAGE}@{DIGEST}\n"
-    assert f"tag {IMAGE}@{DIGEST} {IMAGE}:v1.0.0" in calls
+    lines = calls.splitlines()
+    verify = next(i for i, line in enumerate(lines) if line.startswith("cosign verify "))
+    tag = lines.index(f"tag {IMAGE}@{DIGEST} {IMAGE}:v1.0.0")
+    assert verify < tag
 
 
 @pytest.mark.parametrize(
@@ -68,9 +71,10 @@ def test_reuses_a_signed_image(run):
     ids=["absent", "unsigned"],
 )
 def test_builds_when_nothing_was_signed(run, outcome):
-    process, github_env, _ = run(**outcome)
+    process, github_env, calls = run(**outcome)
     assert process.returncode == 0, process.stderr
     assert github_env == ""
+    assert not any(line.startswith("tag ") for line in calls.splitlines())
 
 
 @pytest.mark.parametrize(
@@ -79,6 +83,7 @@ def test_builds_when_nothing_was_signed(run, outcome):
     ids=["registry error", "verification error"],
 )
 def test_stops_when_the_answer_is_unclear(run, outcome):
-    process, github_env, _ = run(**outcome)
+    process, github_env, calls = run(**outcome)
     assert process.returncode != 0
     assert github_env == ""
+    assert not any(line.startswith("tag ") for line in calls.splitlines())

@@ -15,20 +15,24 @@ export function recordServer(events: FirmwareEvent[]): RecordSource & { requests
     const index = events.findIndex(event => event.at_ns >= ns)
     return index < 0 ? events.length : index
   }
+  const addLevel = (state: Map<string, FirmwareEvent>, event: FirmwareEvent) => {
+    const key = event.kind === 'reset' ? 'reset'
+      : ['gpio', 'input', 'feedback', 'analog'].includes(event.kind) ? `${event.kind}:${event.gpio ?? event.pin}` : null
+    if (key !== null) { state.delete(key); state.set(key, event) }
+  }
   const stateBefore = (end: number): FirmwareEvent[] => {
-    const state: FirmwareEvent[] = []
-    for (const event of events.slice(0, end)) {
-      const index = state.findIndex(previous =>
-        previous.kind === event.kind && (previous.gpio ?? previous.pin) === (event.gpio ?? event.pin))
-      if (index < 0) state.push(event)
-      else state[index] = event
-    }
-    return state
+    const state = new Map<string, FirmwareEvent>()
+    for (const event of events.slice(0, end)) addLevel(state, event)
+    return [...state.values()]
   }
   const marks = (): FirmwareMark[] => {
     const result: FirmwareMark[] = []
-    for (let seq = EVENTS_PER_MARK; seq <= events.length; seq += EVENTS_PER_MARK) {
-      result.push({ seq, at_ns: events[seq - 1].at_ns, state: stateBefore(seq) })
+    const state = new Map<string, FirmwareEvent>()
+    for (let index = 0; index < events.length; index++) {
+      const event = events[index]
+      addLevel(state, event)
+      const seq = index + 1
+      if (seq % EVENTS_PER_MARK === 0) result.push({ seq, at_ns: event.at_ns, state: [...state.values()] })
     }
     return result
   }

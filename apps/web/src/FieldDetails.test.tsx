@@ -64,19 +64,20 @@ describe('FieldPlaces', () => {
     for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
     const root = createRoot(page.place as unknown as Element)
+    const hint = createBoardHintStore()
+    const other = hintForPin(['X', '1'])
     try {
-      const hint = createBoardHintStore()
       const field = testView({ hint })
       act(() => root.render(<FieldDetails field={field} tab="PCB" revision="v1" hasKicad={false} canRun selectedNet="V5" folds={openFolds} onPlaceNet={() => {}} onOpenLab={() => {}} onChangeLimit={() => {}} />))
       expect(page.place.text).toContain('Places')
       const place = page.place.all().find(node => (node.handlers as unknown as Record<string, unknown> | undefined)?.['data-field-place'] === testSummary.places[0].id)!
       act(() => place.handlers.onPointerEnter({ pointerType: 'mouse', currentTarget: place }))
       expect(hint.get()).not.toBeNull()
-      const other = hintForPin(['X', '1'])
       hint.set(other)
-      act(() => root.unmount())
-      expect(hint.get()).toBe(other)
-    } finally { vi.unstubAllGlobals() }
+    } finally {
+      try { act(() => root.unmount()) } finally { vi.unstubAllGlobals() }
+    }
+    expect(hint.get()).toBe(other)
   })
   it('lists five as full sentences and offers the rest', () => {
     const html = places()

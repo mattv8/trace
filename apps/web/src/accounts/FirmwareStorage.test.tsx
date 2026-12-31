@@ -1,11 +1,12 @@
-import { createElement } from 'react'
+import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, expect, test, vi } from 'vitest'
 import { createTestPage } from '../reactTestPage'
 import { FirmwareStorage, selectionAfterToggle } from './FirmwareStorage'
+import { waitFor } from './waitForTest'
 
 let root: Root | undefined
-afterEach(async () => { root?.unmount(); root = undefined; await new Promise(resolve => setTimeout(resolve, 40)); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+afterEach(async () => { await act(async () => root?.unmount()); root = undefined; vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 test('selection stays within one project and cannot exceed 100 records', () => {
   const first = selectionAfterToggle({ project: '', ids: [] }, 'one', 'a')
@@ -26,16 +27,16 @@ test('loads totals and clears selected records through the real action', async (
   }))
   vi.stubGlobal('fetch', fetchMock)
   root = createRoot(page.place as unknown as Element)
-  root.render(createElement(FirmwareStorage))
-  await page.someTasks()
+  await act(async () => root!.render(createElement(FirmwareStorage)))
+  await waitFor(() => page.place.all().some(node => (node.handlers as unknown as { id?: string })?.id === 'firmware-storage-totals'))
   const totals = page.place.all().find(node => (node.handlers as unknown as { id?: string })?.id === 'firmware-storage-totals')!
   expect(totals.childNodes.map(node => node.text)).toEqual(['Used', '123 B', 'Reserved', '45 B', 'Available', '832 B', 'Limit', '1,000 B'])
-  page.place.all().find(node => node.nodeName === 'INPUT')!.handlers.onChange()
-  await page.someTasks()
-  page.press('Review deletion')
-  await page.someTasks()
-  page.press('Permanently delete records')
-  await page.someTasks()
+  await act(async () => page.place.all().find(node => node.nodeName === 'INPUT')!.handlers.onChange())
+  await waitFor(() => page.place.text.includes('Selected: 1 records'))
+  await act(async () => page.press('Review deletion'))
+  await waitFor(() => page.place.text.includes('Permanently delete records'))
+  await act(async () => page.press('Permanently delete records'))
+  await waitFor(() => page.place.text.includes('Cleared records from alpha. Freed 23 B.'))
   expect(fetchMock).toHaveBeenCalledWith('/api/account/firmware-storage/clear', expect.objectContaining({
     method: 'POST', body: JSON.stringify({ project: 'alpha', ids: ['run-1'] }),
   }))

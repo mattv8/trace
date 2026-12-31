@@ -7,11 +7,19 @@ import sexpdata
 from tracecad.kicad_libraries import (
     EDGE_ESP,
     EDGE_USB,
+    _referenced_footprints,
     edge_footprint,
     prepare_libraries,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_deeply_nested_schematic_footprint():
+    node = [sexpdata.Symbol("symbol"), [sexpdata.Symbol("property"), "Footprint", "Parts:Deep"]]
+    for _ in range(2000):
+        node = [sexpdata.Symbol("nested"), node]
+    assert _referenced_footprints({}, [], node) == {"Parts": {"Deep"}}
 
 
 def test_libraries_are_derived_from_trusted_roots_and_embedded_symbols(tmp_path, monkeypatch):

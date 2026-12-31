@@ -117,7 +117,9 @@ def test_axes_behind_visits_each_shared_definition_once(monkeypatch):
     monkeypatch.setattr(Derived, "inputs", property(counted_inputs))
     space = Space(study_plan)
     assert space.axes_behind(previous) == {0}
-    assert set(visits) == {item.id for item in study_plan.derived}
+    expected = [item.id for item in study_plan.derived]
+    assert len(visits) == len(expected) == 64
+    assert sorted(visits) == sorted(expected)
 
 
 def test_derived_values_follow_temperature_and_another_parameter():

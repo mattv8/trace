@@ -144,7 +144,15 @@ TEST_LISTS = ("qtests.txt", "unittests.txt")
 TEST_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 
 
+def valid_test_list(data):
+    if b"\r" in data or (data and not data.endswith(b"\n")):
+        return False
+    names = data.decode("ascii").split("\n")[:-1] if data else []
+    return all(TEST_NAME.fullmatch(entry) for entry in names) and len(names) == len(set(names))
+
+
 def test_test_lists_are_well_formed():
+    assert not valid_test_list(b"one\r\n")
     assert (ROOT / "qtests.txt").is_file()
     for name in TEST_LISTS:
         path = ROOT / name
@@ -152,10 +160,7 @@ def test_test_lists_are_well_formed():
             # The Dockerfile treats a missing unittests.txt as no unit tests.
             continue
         data = path.read_bytes()
-        assert not data or data.endswith(b"\n"), name
-        names = data.decode("ascii").splitlines()
-        assert all(TEST_NAME.fullmatch(entry) for entry in names), name
-        assert len(names) == len(set(names)), name
+        assert valid_test_list(data), name
 
 
 def test_added_files_have_licence_header():

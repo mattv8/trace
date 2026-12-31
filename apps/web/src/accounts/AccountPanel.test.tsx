@@ -1,16 +1,16 @@
-import { createElement } from 'react'
+import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, expect, test, vi } from 'vitest'
 import { createTestPage } from '../reactTestPage'
 import { AccountPanel, PasswordPanel } from './AccountPanel'
 import { SignInMethods, verificationIsFresh } from './SignInMethods'
+import { waitFor } from './waitForTest'
 
 let root: Root | undefined
 afterEach(async () => {
-  root?.unmount()
+  await act(async () => root?.unmount())
   root = undefined
-  await new Promise(resolve => setTimeout(resolve, 40))
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -34,8 +34,8 @@ async function mountAccount(resources: Record<string, unknown> = {}, search = ''
   }))
   vi.stubGlobal('fetch', fetchMock)
   root = createRoot(page.place as unknown as Element)
-  root.render(createElement(AccountPanel, { email: 'a@example.com', onClose: () => {}, onProjectRestored: () => {} }))
-  await page.someTasks()
+  await act(async () => root!.render(createElement(AccountPanel, { email: 'a@example.com', onClose: () => {}, onProjectRestored: () => {} })))
+  await waitFor(() => page.place.text.includes('Client') && !page.place.text.includes('Loading'))
   return { page, fetchMock, dispatchEvent }
 }
 
@@ -70,28 +70,26 @@ test('open password form retains its hooks and constraints', () => {
 test('sign out and disconnect a connected client use real actions', async () => {
   const { page, fetchMock, dispatchEvent } = await mountAccount()
   expect(page.place.text).toContain('Signed in as a@example.com')
-  page.press('Disconnect')
-  await page.someTasks()
-  page.press('Confirm disconnect')
-  await page.someTasks()
+  await act(async () => page.press('Disconnect'))
+  await waitFor(() => page.place.text.includes('Confirm disconnect'))
+  await act(async () => page.press('Confirm disconnect'))
+  await waitFor(() => fetchMock.mock.calls.some(([path, init]) => path === '/api/auth/grants/g' && init.method === 'DELETE'))
   expect(fetchMock).toHaveBeenCalledWith('/api/auth/grants/g', expect.objectContaining({ method: 'DELETE' }))
-  page.press('Sign out')
-  await page.someTasks()
+  await act(async () => page.press('Sign out'))
+  await waitFor(() => dispatchEvent.mock.calls.length > 0)
   expect(fetchMock).toHaveBeenCalledWith('/api/auth/logout', expect.objectContaining({ method: 'POST' }))
   expect(dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'trace:unauthorized' }))
 })
 
 test('password change submits both passwords and signs out', async () => {
   const { page, fetchMock, dispatchEvent } = await mountAccount()
-  page.press('Change password')
-  await page.someTasks()
+  await act(async () => page.press('Change password'))
+  await waitFor(() => page.place.all().some(node => props(node)?.id === 'account-password-form'))
   const inputs = page.place.all().filter(node => node.nodeName === 'INPUT' && props(node)?.type === 'password')
-  inputs[0].handlers.onChange({ target: { value: 'old-password' } })
-  await page.someTasks()
-  inputs[1].handlers.onChange({ target: { value: 'new-password-123' } })
-  await page.someTasks()
-  page.place.all().find(node => props(node)?.id === 'account-password-form')!.handlers.onSubmit({ preventDefault() {} })
-  await page.someTasks()
+  await act(async () => inputs[0].handlers.onChange({ target: { value: 'old-password' } }))
+  await act(async () => inputs[1].handlers.onChange({ target: { value: 'new-password-123' } }))
+  await act(async () => page.place.all().find(node => props(node)?.id === 'account-password-form')!.handlers.onSubmit({ preventDefault() {} }))
+  await waitFor(() => dispatchEvent.mock.calls.length > 0)
   expect(fetchMock).toHaveBeenCalledWith('/api/auth/password', expect.objectContaining({
     method: 'POST', body: JSON.stringify({ current_password: 'old-password', password: 'new-password-123' }),
   }))
@@ -144,10 +142,10 @@ test.each([
 test('incorrect current password is shown under the password field', async () => {
   const { page } = await mountAccount()
   vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 400, json: async () => ({ detail: 'Current password is incorrect' }) })))
-  page.press('Change password')
-  await page.someTasks()
-  page.place.all().find(node => props(node)?.id === 'account-password-form')!.handlers.onSubmit({ preventDefault() {} })
-  await page.someTasks()
+  await act(async () => page.press('Change password'))
+  await waitFor(() => page.place.all().some(node => props(node)?.id === 'account-password-form'))
+  await act(async () => page.place.all().find(node => props(node)?.id === 'account-password-form')!.handlers.onSubmit({ preventDefault() {} }))
+  await waitFor(() => page.place.text.includes('Current password is incorrect.'))
   expect(page.place.text).toContain('Current password is incorrect.')
   expect(page.place.all().some(node => props(node)?.['aria-invalid'] === true)).toBe(true)
 })

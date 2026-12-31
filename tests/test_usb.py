@@ -15,6 +15,26 @@ def components():
     return {part["ref"]: part for part in json.loads(USB.read_text())["components"]}
 
 
+def test_cc_pulldowns_and_esd_pin_nets():
+    parts = components()
+    assert {pin: parts["J3"]["pins"][pin] for pin in ("A5", "B5")} == {
+        "A5": "USB_CC1", "B5": "USB_CC2",
+    }
+    for ref, net in (("R20", "USB_CC1"), ("R21", "USB_CC2")):
+        assert parts[ref]["value"] == "5.1k"
+        assert parts[ref]["pins"] == {"1": net, "2": "GND"}
+    assert parts["D1"]["pins"] == {
+        "1": "USB_DP", "2": "GND", "3": "USB_DM",
+        "4": "USB_DM", "5": "USB_5V", "6": "USB_DP",
+    }
+    assert {pin: parts["J3"]["pins"][pin] for pin in ("A6", "A7", "B6", "B7")} == {
+        "A6": "USB_DP", "A7": "USB_DM", "B6": "USB_DP", "B7": "USB_DM",
+    }
+    assert {pin: parts["U4"]["pins"][pin] for pin in ("3", "4")} == {
+        "3": "USB_DP", "4": "USB_DM",
+    }
+
+
 @pytest.mark.kicad("KICAD10_FOOTPRINT_DIR")
 def test_part_footprints_exist_and_all_connected_pads_exist():
     library = Path(os.environ["KICAD10_FOOTPRINT_DIR"])

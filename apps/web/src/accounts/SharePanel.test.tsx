@@ -1,10 +1,11 @@
-import { createElement } from 'react'
+import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, expect, test, vi } from 'vitest'
 import { createTestPage } from '../reactTestPage'
 import { friendlyShareError, SharePanel } from './SharePanel'
 import { ArchivedPanel } from './ArchivedPanel'
+import { waitFor } from './waitForTest'
 
 const owner = { user_id: 'owner', email: 'owner@example.com', display_name: 'Owner', role: 'owner' as const }
 const member = { user_id: 'member', email: 'member@example.com', display_name: 'Member', role: 'viewer' as const, status: 'disabled' as const }
@@ -12,9 +13,8 @@ const data = { name: 'bench', role: 'owner' as const, direct_role: null, access_
 let root: Root | undefined
 
 afterEach(async () => {
-  root?.unmount()
+  await act(async () => root?.unmount())
   root = undefined
-  await new Promise(resolve => setTimeout(resolve, 40))
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -36,8 +36,8 @@ async function mountShare(value: unknown = data, listRole?: 'owner' | 'editor' |
   vi.stubGlobal('fetch', fetchMock)
   const onChanged = vi.fn()
   root = createRoot(page.place as unknown as Element)
-  root.render(createElement(SharePanel, { name: 'bench', currentUserId: 'owner', listRole, listAccessSource, onClose: () => {}, onChanged, onArchived: () => {}, onLeft: () => {} }))
-  await page.someTasks()
+  await act(async () => root!.render(createElement(SharePanel, { name: 'bench', currentUserId: 'owner', listRole, listAccessSource, onClose: () => {}, onChanged, onArchived: () => {}, onLeft: () => {} })))
+  await waitFor(() => !page.place.text.includes('Loading sharing') && fetchMock.mock.calls.length > 0)
   return { page, fetchMock, onChanged }
 }
 
@@ -65,24 +65,23 @@ test('initial render uses a neutral loading subtitle', () => {
 test('owner shares, changes role, and removes a member through real actions', async () => {
   const { page, fetchMock, onChanged } = await mountShare()
   const picker = page.place.all().find(node => props(node)?.id === 'share-member-picker')!
-  picker.handlers.onChange({ target: { value: 'new@example.com' } })
-  await page.someTasks()
-  page.place.all().find(node => props(node)?.id === 'share-form')!.handlers.onSubmit({ preventDefault() {} })
-  await page.someTasks()
+  await act(async () => picker.handlers.onChange({ target: { value: 'new@example.com' } }))
+  await act(async () => page.place.all().find(node => props(node)?.id === 'share-form')!.handlers.onSubmit({ preventDefault() {} }))
+  await waitFor(() => page.place.text.includes('Email notification queued.'))
   expect(fetchMock).toHaveBeenCalledWith('/api/projects/bench/members', expect.objectContaining({
     method: 'POST', body: JSON.stringify({ email: 'new@example.com', role: 'viewer', notify: true }),
   }))
   expect(page.place.text).toContain('Email notification queued.')
-  page.place.all().find(node => props(node)?.['aria-label'] === 'Access for member@example.com')!.handlers.onChange({ target: { value: 'editor' } })
-  await page.someTasks()
+  await act(async () => page.place.all().find(node => props(node)?.['aria-label'] === 'Access for member@example.com')!.handlers.onChange({ target: { value: 'editor' } }))
+  await waitFor(() => onChanged.mock.calls.length >= 2)
   expect(fetchMock).toHaveBeenCalledWith('/api/projects/bench/members', expect.objectContaining({
     method: 'POST', body: JSON.stringify({ email: 'member@example.com', role: 'editor', notify: false }),
   }))
-  page.press('Remove')
-  await page.someTasks()
+  await act(async () => page.press('Remove'))
+  await waitFor(() => page.place.text.includes('member@example.com loses access.'))
   expect(page.place.text).toContain('member@example.com loses access.')
-  page.press('Confirm remove')
-  await page.someTasks()
+  await act(async () => page.press('Confirm remove'))
+  await waitFor(() => onChanged.mock.calls.length >= 3)
   expect(fetchMock).toHaveBeenCalledWith('/api/projects/bench/members/member', expect.objectContaining({ method: 'DELETE' }))
   expect(onChanged).toHaveBeenCalledTimes(3)
 })
@@ -108,8 +107,8 @@ test('a failed refresh retains sharing data and offers retry', async () => {
   vi.stubGlobal('fetch', vi.fn(async (_path: string, init: RequestInit) => init.method === 'GET'
     ? { ok: false, status: 503, statusText: 'Offline', json: async () => ({ detail: 'Offline' }) }
     : { ok: true, json: async () => ({}) }))
-  page.place.all().find(node => props(node)?.['aria-label'] === 'Access for member@example.com')!.handlers.onChange({ target: { value: 'editor' } })
-  await page.someTasks()
+  await act(async () => page.place.all().find(node => props(node)?.['aria-label'] === 'Access for member@example.com')!.handlers.onChange({ target: { value: 'editor' } }))
+  await waitFor(() => page.place.text.includes('Offline'))
   expect(page.place.text).toContain('Offline')
   expect(page.place.text).toContain('Retry')
   expect(page.place.text).toContain('member@example.com')
@@ -136,8 +135,8 @@ test.each(['private', 'viewer'] as const)('direct collaborator can leave with %s
 
 test.each(['viewer', 'editor'] as const)('removal explains retained workspace %s access', async general_access => {
   const { page } = await mountShare({ ...data, general_access })
-  page.press('Remove')
-  await page.someTasks()
+  await act(async () => page.press('Remove'))
+  await waitFor(() => page.place.text.includes('They will still have'))
   expect(page.place.text).toContain(`They will still have ${general_access === 'editor' ? 'edit' : 'view'} access because all Trace members have it.`)
 })
 

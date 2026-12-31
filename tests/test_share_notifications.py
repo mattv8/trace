@@ -118,9 +118,18 @@ def test_rate_limits(identity_db, delivery, monkeypatch, limit):
     monkeypatch.setattr(mail, "send_message", lambda *args: messages.append(args))
     monkeypatch.setattr(notifications, "ACTOR_LIMIT" if limit == "actor" else "RECIPIENT_LIMIT", 2)
     with connect(identity_db, write=True) as conn:
-        for _ in range(2):
-            audit(conn, delivery["actor_id"], "project.notification.queue", project_id="project",
-                  target_id=delivery["recipient_id"])
+        for index in range(2):
+            actor = delivery["actor_id"] if limit == "actor" else f"actor-{index}"
+            recipient = f"recipient-{index}" if limit == "actor" else delivery["recipient_id"]
+            if limit == "recipient":
+                email = f"{actor}@example.com"
+                conn.execute(
+                    "INSERT INTO users (id,email,email_normalized,display_name,password_hash,site_role,status,"
+                    "created_at,updated_at) SELECT %s,%s,%s,display_name,password_hash,site_role,status,"
+                    "created_at,updated_at FROM users WHERE id=%s",
+                    (actor, email, email, delivery["actor_id"]),
+                )
+            audit(conn, actor, "project.notification.queue", project_id="project", target_id=recipient)
     assert notifications.queue_project_shared(identity_db, **delivery, role="viewer") == "skipped"
     for worker in workers:
         worker.join(5)

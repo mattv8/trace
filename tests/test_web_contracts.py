@@ -3,7 +3,9 @@
 import json
 from pathlib import Path
 
+from parasitics_boards import BoardText
 from test_evidence import GATE_CASES, record
+from test_fields_exceptions import STEP, _record, _summary
 from test_pintrace import trace_data
 
 from tracecad import evidence, lab_evidence, pintrace
@@ -57,3 +59,10 @@ def test_pin_trace_view_matches_web_contract(tmp_path):
 
 def test_field_default_heights_match_web_contract():
     assert list(field_options.HEIGHTS_MM) == CONTRACTS["field_heights_mm"]
+
+
+def test_field_summary_matches_web_contract(tmp_path):
+    board = BoardText().part("J1", p1=("SIG", 3, 5)).part("R1", p1=("SIG", 5, 5))
+    board.track("SIG", (3, 5), (5, 5))
+    summary = _summary(tmp_path, _record({("J1", "1"): STEP, ("R1", "1"): -STEP}), board, mesh_mm=0.4)
+    assert set(CONTRACTS["field_summary_required_keys"]) <= summary.keys()

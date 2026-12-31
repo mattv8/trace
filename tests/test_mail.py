@@ -154,6 +154,15 @@ def test_smtp_plain_authentication_over_loopback_tls(monkeypatch, tmp_path, secu
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
+            self.connection.settimeout(5.0)
+            try:
+                self.handle_client()
+            finally:
+                self.rfile.close()
+                self.wfile.close()
+                self.connection.close()
+
+        def handle_client(self):
             secure = security == "tls"
             if secure:
                 self.connection = context.wrap_socket(self.connection, server_side=True)

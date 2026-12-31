@@ -1259,6 +1259,17 @@ def exercise_system_notes(admin: Page, member: Page, url: str) -> None:
     expect(edit).to_be_focused()
 
     draft = second + "\n- Boards: ENIG"
+    edit.click()
+    field.fill(draft)
+    panel.get_by_role("button", name="Close").click()
+    menu(admin, "Account…")
+    expect(admin.locator("#account-panel")).to_be_visible()
+    admin.locator("#account-panel").get_by_role("button", name="Close").click()
+    menu(admin, "System notes…")
+    expect(field).to_have_value(draft)
+    admin.get_by_role("button", name="Cancel", exact=True).click()
+    admin.get_by_role("button", name="Discard changes").click()
+    expect(edit).to_be_visible()
 
     result = agent_note_result(url, token, tool="system_notes")
     assert not result.get("isError"), result
