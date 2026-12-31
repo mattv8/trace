@@ -11,6 +11,8 @@ import { LabSerial } from './LabSerial.tsx'
 import { readParts, type IoReading } from './labHumanIo'
 import { createPresser, type Presser } from './labPress'
 import type { LabFirmwareRun } from './lab'
+import { isActive } from './labFirmwareState'
+import { firmwareSerialMode } from './labRunLayout'
 import { problemText } from './labProblems'
 import type { RunEnding } from './labRuns'
 import { pressBlock, serialParts, serialView } from './labRunView'
@@ -217,6 +219,8 @@ export function LabRunView({ api, name, revision, revisionMeta, history, now, cu
   const boardState: BoardState = { readings, live: following, pressed, blocked, onPress, onRelease, restart, linkedGpios, onHoverGpio: setHoveredGpio }
   const choose = (change: Partial<typeof chosen>) => setChosen({ runId, position, partNs, ...change })
   const serial = serialView({ session: followed, serial: data?.serial ?? null, run, loading: loaded.loading || (!!followed && !data && followed.phase === 'off'), hasFailed: !!loaded.problem })
+  const hasSerialText = Boolean(serial.text?.length) || Boolean(serial.tail?.blocks.some(block => block.bytes.length > 0))
+  const serialMode = firmwareSerialMode({ serialReadable: canWrite, isLive: following, isOpen: Boolean(open) || isActive(run), isLoading: Boolean(serial.isLoading), hasText: hasSerialText, hasPages: partCount > 1 })
   const serialText = useMemo(() => linkedGpios.size ? serial.text ?? (serial.tail ? serial.tail.blocks.map(blockText).join('') : '') : '', [linkedGpios, serial.text, serial.tail])
   const serialLinked = [...linkedGpios].some(gpio => {
     const tokens = new Set<string>([`GPIO${gpio}`, `GPIO ${gpio}`])
@@ -234,12 +238,12 @@ export function LabRunView({ api, name, revision, revisionMeta, history, now, cu
     return [...tokens].some(token => new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(token)}(?![A-Za-z0-9_])`, 'i').test(serialText))
   })
 
-  return <LabRunDetail revisionMeta={revisionMeta} run={run} times={times} now={now} revision={revision} history={history} problem={loaded.problem ? problemText(loaded.problem, 'run') : ''} onRetry={loaded.retry} serialReadable={canWrite} open={open} ending={ending} namesDevice={namesDevice} hideSummary={following} linkedGpios={linkedGpios} onHoverGpio={setHoveredGpio} pinLabels={sameRevision ? labels : undefined}
+  return <LabRunDetail revisionMeta={revisionMeta} run={run} times={times} now={now} revision={revision} history={history} problem={loaded.problem ? problemText(loaded.problem, 'run') : ''} onRetry={loaded.retry} serialReadable={canWrite} serialMode={serialMode} ioCount={sameRevision ? readings.length : 0} open={open} ending={ending} namesDevice={namesDevice} hideSummary={following} linkedGpios={linkedGpios} onHoverGpio={setHoveredGpio} pinLabels={sameRevision ? labels : undefined}
     io={sameRevision ? <LabHumanIo {...boardState} board={board?.(boardState) ?? null} view={view} onView={setView} problem={pressProblem} injectableAnalog={injectableAnalog} onAnalog={onAnalog} onDragAnalog={setDraggingAnalog} /> : null}
     serial={partCount > 1
-      ? <LabSerial key={runId} text={serialPart.text} live={false} caption="Not on the time axis" pages={serialPart.pages} allowed={canWrite} resolvedTheme={resolved} linked={serialLinked} />
-      : <LabSerial key={runId} {...serial} note={loaded.problem && !serial.note ? 'Serial output is unavailable.' : serial.note} allowed={canWrite} resolvedTheme={resolved} linked={serialLinked} />}
-    pins={<LabPins key={runId} {...pins} position={position} onPosition={value => choose({ position: value !== null && value < pins.reachedNs ? value : null })} partNs={partNs} onPart={value => choose({ partNs: value })} labels={sameRevision ? labels : {}} liveWindowNs={liveWindowNs} onLiveWindow={setLiveWindowNs} optimistic={optimistic} optimisticAnalog={optimisticAnalog} draggingAnalog={draggingAnalog} linkedGpios={linkedGpios} onHoverGpio={setHoveredGpio} />}
+      ? <LabSerial key={`serial:${runId}`} mode={serialMode} text={serialPart.text} live={false} caption="Not on the time axis" pages={serialPart.pages} allowed={canWrite} resolvedTheme={resolved} linked={serialLinked} />
+      : <LabSerial key={`serial:${runId}`} {...serial} mode={serialMode} note={loaded.problem && !serial.note ? 'Serial output is unavailable.' : serial.note} allowed={canWrite} resolvedTheme={resolved} linked={serialLinked} />}
+    pins={<LabPins key={`pins:${runId}`} {...pins} position={position} onPosition={value => choose({ position: value !== null && value < pins.reachedNs ? value : null })} partNs={partNs} onPart={value => choose({ partNs: value })} labels={sameRevision ? labels : {}} liveWindowNs={liveWindowNs} onLiveWindow={setLiveWindowNs} optimistic={optimistic} optimisticAnalog={optimisticAnalog} draggingAnalog={draggingAnalog} linkedGpios={linkedGpios} onHoverGpio={setHoveredGpio} />}
     experiment={<LabExperiment run={run} pins={capabilities.mcus.find(mcu => mcu.ref === run.ref)?.pins ?? {}} current={current} canWrite={canWrite} unavailable={firmwareUnavailableReason(capabilities)} busy={actionState.busy} notice={actionState.notice} problem={actionState.problem || repeatProblem} onStart={() => void perform(repeat)} onInject={(gpio, level) => void perform(() => inject(gpio, level))} />}
   />
 }

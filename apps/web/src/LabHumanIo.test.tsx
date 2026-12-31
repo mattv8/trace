@@ -94,7 +94,15 @@ describe('LabHumanIo', () => {
     expect(html).toContain('Released')
     expect(html).not.toContain('Press Boot')
     expect(html).not.toContain('Buttons work while the device is on.')
-    expect(html).toContain('Follows the time axis below.')
+    expect(html).toContain('Follows the replay time in Pins.')
+    expect(html).toContain('data-replay="true"')
+    expect(html).toContain('class="lab-io-readout-body"')
+  })
+  it('omits replay markers in live mode and marks an empty board', () => {
+    const live = renderToStaticMarkup(<LabHumanIo {...base} live />)
+    expect(live).not.toContain('data-replay')
+    expect(renderToStaticMarkup(<LabHumanIo {...base} readings={[]} />)).toContain('data-empty="true"')
+    expect(renderToStaticMarkup(<LabHumanIo {...base} />)).not.toContain('data-empty')
   })
   it('shows held, blocked, reset and live guidance', () => {
     const readings = [reading, { ...reading, part: { ...part, ref: 'SW2', label: 'Other' } }, { ...reading, part: { ...part, ref: 'SW3', kind: 'reset' as const } }]

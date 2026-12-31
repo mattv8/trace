@@ -103,6 +103,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
   const shownEntry = open.firmware.find(run => run.firmware.run === shown?.id && isOpen(run)) ?? null
   const hasWorkbench = Boolean(capabilities && (found?.length || shown || runs.length))
   const hasDevices = Boolean(found?.length)
+  const isIdle = !shown && Boolean(found?.length)
   useLayoutEffect(() => {
     const ref = powerFocusRef.current
     if (!ref) return
@@ -257,7 +258,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     {lab.loadProblem && <div role="alert" className="banner" data-tone="error">{lab.loadProblem} <button type="button" className="btn" data-variant="link" onClick={lab.retry}>Retry</button></div>}
     {!capabilities && !lab.loadProblem && <div className="panel"><p className="empty-state" data-inline>Loading firmware…</p></div>}
     {found?.length === 0 && <div className="panel"><p className="empty-state" data-inline>This design has no microcontroller. Firmware needs one.</p></div>}
-    {capabilities && hasWorkbench && <div ref={workbenchRef} className="lab-firmware-workbench" data-firmware-workbench data-live={isLiveBench || undefined} data-resizable={benchSplit.active && !isLiveBench || undefined}
+    {capabilities && hasWorkbench && <div ref={workbenchRef} className="lab-firmware-workbench" data-firmware-workbench data-live={isLiveBench || undefined} data-idle={isIdle || undefined} data-resizable={benchSplit.active && !isLiveBench || undefined}
       style={benchSplit.hasCustomSize ? { '--lab-bench-size': `${benchSplit.value}px` } as CSSProperties : undefined}>
       {(!isLiveBench || hasOtherOpenRuns) && <div id="lab-firmware-bench" ref={benchRef} className="lab-firmware-bench"
         data-runs-resizable={hasDevices && runsSplit.active ? 'true' : undefined}
@@ -273,7 +274,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
       {benchSplit.active && <ResizeHandle id="lab-firmware-bench-resize" controls="lab-firmware-bench" direction="horizontal" ariaLabel="Resize Bench and Instrument"
         value={benchSplit.value} defaultValue={benchSplit.defaultValue} min={benchSplit.min} max={benchSplit.max} valueUnit="pixels"
         onResize={benchSplit.onResize} onResizeTo={benchSplit.onResizeTo} onResizeEnd={benchSplit.onResizeEnd} onResizeCancel={benchSplit.onResizeCancel} onResizeReset={benchSplit.onResizeReset} stickyGrip />}
-      <div id="lab-firmware-instrument" className="lab-firmware-instrument">
+      <div id="lab-firmware-instrument" className="lab-firmware-instrument" data-idle={isIdle || undefined}>
       {isLiveBench && liveMcu && <LabPower mcuRef={liveMcu.ref} namesDevice={namesDevice}
         power={devicePower({ mcu: liveMcu, capabilities, session: live.session, listed: listedLive, places: open.places, busy: !!live.busy, canWrite, current, now: now.getTime() })}
         problem={powerProblemOf(liveMcu.ref)} isOwnPress={!powered.isRestart} onPower={action => void power(liveMcu.ref, action)}
@@ -282,7 +283,12 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
       {shown ? <LabRunView revisionMeta={project} api={api} name={name} revision={revision} history={project.history} current={current} canWrite={canWrite}
         runId={shown.id} listed={shown} now={now} times={times[shown.id]} capabilities={capabilities} namesDevice={namesDevice} labels={pinLabels(capabilities, shown.ref, { injectableAnalog: live.session?.runId === shown.id ? live.session.injectableAnalog : undefined })}
         live={{ ...live, restart }} board={board} visible={visible} onCreated={show} onRepeat={repeatRecord} repeatProblem={problemAt(lab.note(shown.ref), `experiment ${shown.id}`)} onUnauthorized={onError} open={shownEntry}
-        ending={{ code: endings[shown.id], limitS: open.limitS, canRun: canWrite, isCurrentRevision: current && shown.revision === revision, isStarting: lab.isStarting, problem: problemAt(lab.note(shown.ref), `again ${shown.id}`), onAgain: (run, limitS) => void repeat(run, limitS) }} /> : found?.length ? <section id="lab-firmware-idle" className="panel"><p className="empty-state" data-inline>Power on{namesDevice ? ` ${found[0].ref}` : ''} for a live session, or run a scenario.</p></section> : null}
+        ending={{ code: endings[shown.id], limitS: open.limitS, canRun: canWrite, isCurrentRevision: current && shown.revision === revision, isStarting: lab.isStarting, problem: problemAt(lab.note(shown.ref), `again ${shown.id}`), onAgain: (run, limitS) => void repeat(run, limitS) }} /> : found?.length ? <section id="lab-firmware-idle" className="panel" aria-labelledby="lab-firmware-idle-title">
+          <div className="empty-state">
+            <p id="lab-firmware-idle-title" className="empty-state-title">No firmware runs yet</p>
+            <p>Power on{namesDevice ? ` ${found[0].ref}` : ''} for a live session, or run a scenario.</p>
+          </div>
+        </section> : null}
       </div>
     </div>}
     {!isLiveBench && <StoredRecords firmware={firmware} opened={!!openTrace}>

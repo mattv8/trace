@@ -156,15 +156,17 @@ function Readout({ reading }: { reading: IoReading }) {
   const { part, word, line, mv, scaled } = reading
   return <div className="lab-io-readout">
     {part.kind !== 'analog' && <Glyph reading={reading} />}
-    <span><span className="mono">{part.ref}</span> {part.label}</span>
-    <span className="lab-io-state">{part.kind === 'analog' && mv !== undefined ? `${scaled ? `${scaled} ` : ''}${mv} mV` : part.kind === 'reset' ? 'Reset' : word}</span>
-    {line && <span className="muted">{line}</span>}
-    {part.kind === 'button' && part.strap && <span className="muted">Can't be held at power-on.</span>}
+    <div className="lab-io-readout-body">
+      <span><span className="mono">{part.ref}</span> {part.label}</span>
+      <span className="lab-io-state">{part.kind === 'analog' && mv !== undefined ? `${scaled ? `${scaled} ` : ''}${mv} mV` : part.kind === 'reset' ? 'Reset' : word}</span>
+      {line && <span className="muted">{line}</span>}
+      {part.kind === 'button' && part.strap && <span className="muted">Can't be held at power-on.</span>}
+    </div>
   </div>
 }
 
 export function LabHumanIo({ readings, live, pressed, blocked, onPress, onRelease, restart, board, view, onView, problem, injectableAnalog, onAnalog, onDragAnalog, linkedGpios, onHoverGpio }: Props) {
-  return <section id="lab-io" className="panel" aria-labelledby="lab-io-title">
+  return <section id="lab-io" className="panel" aria-labelledby="lab-io-title" data-replay={!live || undefined} data-empty={!readings.length || undefined}>
     <div className="lab-io-head">
       <h3 id="lab-io-title" className="section-title">Board I/O</h3>
       <div className="segmented" role="group" aria-label="Board I/O view">
@@ -188,7 +190,7 @@ export function LabHumanIo({ readings, live, pressed, blocked, onPress, onReleas
                   : <Readout reading={reading} />}
           </li>
         })}</ul>
-        <p className="muted">{live ? 'Shown about 1 s behind the device.' : 'Follows the time axis below.'} Displays, buzzers and addressable LEDs aren't shown.</p>
+        <p className="muted">{live ? 'Shown about 1 s behind the device.' : 'Follows the replay time in Pins.'} Displays, buzzers and addressable LEDs aren't shown.</p>
       </> : <p>No lamps, buttons, relays or analog inputs found that connect to a pin.</p>}
       {!readings.length && <p className="muted">Displays, buzzers and addressable LEDs aren't shown.</p>}
     </>}

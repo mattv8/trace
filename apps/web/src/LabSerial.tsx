@@ -4,6 +4,7 @@ import type { Terminal } from '@xterm/xterm'
 import { CopyButton } from './CopyButton'
 import { plainText, terminalTheme } from './labSerial'
 import { blockText, type SerialTail } from './serialTail'
+import { firmwareSerialMode, type FirmwareSerialMode } from './labRunLayout'
 import './LabSerial.css'
 
 type SerialProps = {
@@ -20,6 +21,8 @@ type SerialProps = {
   isLoading?: boolean
   /** For a text that is too long to show at once. Parts are counted from 1. */
   pages?: SerialPages
+  /** Overrides the mode that the run state gives. */
+  mode?: FirmwareSerialMode
 }
 
 /** `wanted` is a part that is not shown yet, because it loads or could not be loaded. */
@@ -81,7 +84,7 @@ function SerialPager({ part, count, wanted, hasProblem, onPart, onOpen }: Serial
   </form>
 }
 
-export function LabSerial({ text, tail, live, caption, note, linked, allowed, resolvedTheme, isLoading, pages }: SerialProps) {
+export function LabSerial({ text, tail, live, caption, note, linked, allowed, resolvedTheme, isLoading, pages, mode }: SerialProps) {
   const container = useRef<HTMLDivElement>(null)
   const layer = useRef<HTMLDivElement>(null)
   const plain = useRef<HTMLPreElement>(null)
@@ -95,7 +98,16 @@ export function LabSerial({ text, tail, live, caption, note, linked, allowed, re
     ? [{ from: 0, text: plainText(text) }]
     : (tail?.blocks ?? []).map(block => ({ from: block.from, text: blockText(block) })), [text, tail])
   const shown = plainBlocks.map(block => <Fragment key={block.from}>{block.text}</Fragment>)
-  const empty = !isLoading && !pages && !plainBlocks.some(block => block.text.length > 0)
+  const hasText = plainBlocks.some(block => block.text.length > 0)
+  const empty = !isLoading && !pages && !hasText
+  const resolvedMode = mode ?? firmwareSerialMode({
+    serialReadable: allowed,
+    isLive: live,
+    isOpen: false,
+    isLoading: Boolean(isLoading),
+    hasText,
+    hasPages: Boolean(pages),
+  })
 
   function scrollTerminal(event: KeyboardEvent<HTMLDivElement>) {
     const term = terminal.current
@@ -201,7 +213,7 @@ export function LabSerial({ text, tail, live, caption, note, linked, allowed, re
     if (terminal.current && container.current) terminal.current.options.theme = readTheme(container.current)
   }, [resolvedTheme])
 
-  return <section id="firmware-serial" className="panel" data-linked={linked ? 'true' : undefined} aria-labelledby="firmware-serial-title">
+  return <section id="firmware-serial" className="panel" data-serial-mode={resolvedMode} data-linked={linked ? 'true' : undefined} aria-labelledby="firmware-serial-title">
     <div className="lab-serial-head" data-serial-head>
       <h3 id="firmware-serial-title" className="section-title">Serial output</h3>
       <span className="muted">{caption}</span>

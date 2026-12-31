@@ -1,10 +1,37 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { applyResizeDelta, clampSize, clearPanelSize, designNotesBounds, drawersBounds, hasUsableRange, inspectorBounds, labCircuitSidebarBounds, labEventsBounds, labFirmwareBenchBounds, labIoBounds, labNewSimulationBounds, PANEL_SIZES_STORAGE_KEY, readPanelSize, readPanelSizes, viewPanelBounds, writePanelSize } from './panelSizes';
+import { applyResizeDelta, clampSize, clearPanelSize, designNotesBounds, drawersBounds, firmwarePinsColPx, hasUsableRange, inspectorBounds, labCircuitSidebarBounds, labEventsBounds, labFirmwareBenchBounds, labIoBounds, labNewSimulationBounds, PANEL_SIZES_STORAGE_KEY, readPanelSize, readPanelSizes, viewPanelBounds, writePanelSize } from './panelSizes';
 import { labBenchEventsBounds, labBoardHeightBounds, labPlacesHeightBounds, labResultListBounds, notesComposerBounds, labFirmwareRunsBounds, labRunColumnsBounds, labScopeHeightBounds, labEventsStackBounds, readTokenPx } from './panelSizes';
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe('panel sizing', () => {
+  it('clamps the firmware pins column to its CSS bounds', () => {
+    expect(firmwarePinsColPx(1000)).toBe(460);
+    expect(firmwarePinsColPx(1360)).toBe(460);
+    expect(firmwarePinsColPx(1422)).toBe(492);
+    expect(firmwarePinsColPx(1902)).toBe(756);
+    expect(firmwarePinsColPx(2200)).toBe(760);
+  });
+
+  it('bounds firmware I/O beside the pins column at ultrawide widths', () => {
+    expect(labIoBounds({ containerWidth: 1359, hasPinsCol: true }).active).toBe(false);
+    for (const [containerWidth, spanPx, maxPx] of [[1360, 882, 522], [1422, 912, 552], [1902, 1128, 560]]) {
+      const min = 334 / spanPx * 100;
+      const max = maxPx / spanPx * 100;
+      expect(labIoBounds({ containerWidth, hasPinsCol: true })).toEqual({
+        active: true, min, max, defaultValue: clampSize(clampSize(containerWidth * 0.24, 334, 460) / spanPx * 100, min, max), spanPx,
+      });
+    }
+  });
+
+  it.each([[720, 334], [1200, 500], [1359, 500], [1360, 334], [1422, 341.28], [1902, 456.48]])(
+    'matches the CSS I/O default at %i pixels', (containerWidth, defaultPx) => {
+      const hasPinsCol = containerWidth >= 1360;
+      const bounds = labIoBounds({ containerWidth, hasPinsCol });
+      expect(bounds.defaultValue).toBeCloseTo(defaultPx / bounds.spanPx * 100, 8);
+    },
+  );
+
   it('bounds the notes composer against its toolbar and list', () => {
     const params = { viewportWidth: 720, toolbarHeight: 40, panelHeight: 462 };
     expect(notesComposerBounds(params)).toEqual({ active: true, min: 160, max: 224, defaultValue: 224, spanPx: 462 });
@@ -27,6 +54,8 @@ describe('panel sizing', () => {
     expect(labRunColumnsBounds(params)).toEqual({ active: true, min: 220, max: 750, defaultValue: 380, spanPx: 1000 });
     expect(labRunColumnsBounds({ ...params, viewportHeight: 100 }).max).toBe(480);
     expect(labRunColumnsBounds({ ...params, viewportHeight: 2000 }).max).toBe(760);
+    expect(labRunColumnsBounds({ ...params, naturalHeight: 900.4 })).toEqual({ active: true, min: 220, max: 900, defaultValue: 380, spanPx: 1000 });
+    expect(labRunColumnsBounds({ ...params, viewportWidth: 719, naturalHeight: 900 }).active).toBe(false);
     expect(labRunColumnsBounds({ ...params, viewportWidth: 719 }).active).toBe(false);
     expect(labRunColumnsBounds({ ...params, viewportHeight: 0 }).active).toBe(false);
     expect(labRunColumnsBounds({ ...params, containerWidth: 0 }).active).toBe(false);
@@ -134,9 +163,9 @@ describe('panel sizing', () => {
     expect(applyResizeDelta({ current: 40, deltaPx: 1, min: 0, max: 100, unit: 'percent', spanPx: 2400 })).toBeCloseTo(40.0416667);
   });
 
-  it('resizes the I/O columns from 600 pixels', () => {
-    expect(labIoBounds({ containerWidth: 599 }).active).toBe(false);
-    expect(labIoBounds({ containerWidth: 600 }).active).toBe(true);
+  it('resizes the I/O columns from 720 pixels', () => {
+    expect(labIoBounds({ containerWidth: 719 }).active).toBe(false);
+    expect(labIoBounds({ containerWidth: 720 })).toEqual({ active: true, min: 334 / 711 * 100, max: 401 / 711 * 100, defaultValue: 334 / 711 * 100, spanPx: 711 });
   });
 
   it('validates stored values and preserves other entries', () => {
@@ -187,7 +216,7 @@ describe('panel sizing', () => {
     const notes = (viewportWidth: number, panelHeight: number) => designNotesBounds({ viewportWidth, panelHeight, keptHeights: [40], notesSummaryHeight: 40 });
     const simulation = (containerWidth: number, budgetHeight: number) => labNewSimulationBounds({ containerWidth, budgetHeight, summaryHeight: 40, viewportWidth: 0, viewportHeight: 0, contentHeight: 0 });
     for (const bounds of [inspector(719, 1600), drawers(1023, 1200), view(719, 1000), notes(719, 1000), simulation(959, 1000), labFirmwareBenchBounds({ containerWidth: 959 }), labCircuitSidebarBounds({ containerWidth: 959 }), labEventsBounds({ containerWidth: 879 })]) expect(bounds.active).toBe(false);
-    for (const bounds of [inspector(720, 1600), drawers(1024, 1200), view(720, 1000), notes(720, 1000), simulation(960, 1000), labFirmwareBenchBounds({ containerWidth: 960 }), labCircuitSidebarBounds({ containerWidth: 960 }), labEventsBounds({ containerWidth: 880 }), labIoBounds({ containerWidth: 600 })]) expect(bounds.active).toBe(true);
+    for (const bounds of [inspector(720, 1600), drawers(1024, 1200), view(720, 1000), notes(720, 1000), simulation(960, 1000), labFirmwareBenchBounds({ containerWidth: 960 }), labCircuitSidebarBounds({ containerWidth: 960 }), labEventsBounds({ containerWidth: 880 }), labIoBounds({ containerWidth: 720 })]) expect(bounds.active).toBe(true);
     for (const bounds of [inspector(1024, 700), drawers(1024, 700), view(720, 300), notes(720, 400), simulation(960, 300), labIoBounds({ containerWidth: 500 })]) {
       expect(bounds.active).toBe(false);
       expect(bounds.max).toBeGreaterThanOrEqual(bounds.min);
@@ -222,7 +251,7 @@ describe('panel sizing', () => {
     expect(labCircuitSidebarBounds({ containerWidth: 1800 }).active).toBe(true);
     expect(labEventsBounds({ containerWidth: 880 }).active).toBe(true);
     expect(labEventsBounds({ containerWidth: 1800 }).active).toBe(true);
-    expect(labIoBounds({ containerWidth: 599 }).active).toBe(false);
+    expect(labIoBounds({ containerWidth: 719 }).active).toBe(false);
     expect(labIoBounds({ containerWidth: 2000 }).active).toBe(true);
     expect(notesComposerBounds({ viewportWidth: 720, panelHeight: 1000, toolbarHeight: 40 }).active).toBe(true);
     expect(labFirmwareRunsBounds({ containerWidth: 1600, budgetHeight: 1000 }).active).toBe(true);
