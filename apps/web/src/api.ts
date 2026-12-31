@@ -1,4 +1,5 @@
-import type { Component, FabricationProfile, FabricationScope, Finding, Job, Project, ProjectNote, ProjectSummary, Release, ReleaseDecisionKind, ReleaseDecisionsView, SystemNotes, SystemNotesText } from './types'
+import type { Component, FabricationProfile, FabricationScope, Finding, Job, PcbwayChoices, Project, ProjectNote, ProjectSummary, Release, ReleaseDecisionKind, ReleaseDecisionsView, SystemNotes, SystemNotesText } from './types'
+import { PAD_SPACING_CODE } from './padSpacingData'
 import type { LabAnyRun, LabInfo, LabReport, LabResultSummary, LabRun, LabRunAnswer, LabRunDetail, LabRunList, LabRunRequest, LabStoredResult } from './lab'
 import type { FirmwareEvidenceView, PinTraceView } from './labFirmware'
 import { parseFirmwareEvidence, parsePinTrace } from './labFirmwareGuard'
@@ -34,8 +35,12 @@ export function currentFindings(project: Project | null): Finding[] {
   const completed = project.jobs.filter(item => item.revision === project.revision && item.status !== 'queued' && item.status !== 'running')
   const job = completed[0]
   const authoritative = completed.find(item => AUTHORITATIVE_KINDS.includes(item.kind))
-  const routed = authoritative && authoritative !== job ? authoritative.findings.filter(finding => finding.code === 'routed_path') : []
-  return [...project.findings, ...(job?.findings ?? []), ...routed]
+  const routed = authoritative && authoritative !== job
+    ? authoritative.findings.filter(finding => finding.code === 'routed_path') : []
+  const spacing = (completed.find(item => item.pad_spacing_checked)?.findings ?? project.findings).filter(finding => finding.code === PAD_SPACING_CODE)
+  const otherFindings = [...project.findings, ...(job?.findings ?? []), ...routed]
+    .filter(finding => finding.code !== PAD_SPACING_CODE)
+  return [...otherFindings, ...spacing]
 }
 
 export function viewerProject(project: Project): Project {
@@ -183,8 +188,8 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     onboarding: async (): Promise<OnboardingInfo> => (await request('/api/onboarding')).json() as Promise<OnboardingInfo>,
     projects: async (): Promise<ProjectSummary[]> => (await request('/api/projects')).json() as Promise<ProjectSummary[]>,
     project: async (name: string, revision?: string): Promise<Project> => (await request(`${projectPath(name)}${revision ? `/revisions/${encodeURIComponent(revision)}` : ''}`)).json() as Promise<Project>,
-    updateFabrication: async (name: string, body: { expected: string; profile: FabricationProfile; scope: FabricationScope; vendor?: string | null }, signal?: AbortSignal): Promise<Project> =>
-      (await request(`${projectPath(name)}/fabrication`, { method: 'POST', body: JSON.stringify({ expected: body.expected, profile: body.profile, scope: body.scope, vendor: body.profile === 'generic' ? (body.vendor?.trim() || null) : null }), ...(signal ? { signal } : {}) })).json() as Promise<Project>,
+    updateFabrication: async (name: string, body: { expected: string; profile: FabricationProfile; scope: FabricationScope; vendor?: string | null; pcbway?: PcbwayChoices | null }, signal?: AbortSignal): Promise<Project> =>
+      (await request(`${projectPath(name)}/fabrication`, { method: 'POST', body: JSON.stringify({ expected: body.expected, profile: body.profile, scope: body.scope, vendor: body.profile === 'generic' ? (body.vendor?.trim() || null) : null, ...(body.profile === 'pcbway' && body.pcbway !== undefined ? { pcbway: body.pcbway } : {}) }), ...(signal ? { signal } : {}) })).json() as Promise<Project>,
     boardCandidates: async (name: string, revision: string): Promise<import('./BoardCandidates').BoardCandidate[]> => ((await (await request(`${projectPath(name)}/board-candidates?revision=${encodeURIComponent(revision)}`)).json()) as { candidates: import('./BoardCandidates').BoardCandidate[] }).candidates,
     projectReview: async (name: string, revision: string, signal?: AbortSignal): Promise<ProjectReview> =>
       (await request(`${projectPath(name)}/review?revision=${encodeURIComponent(revision)}`, signal ? { signal } : {})).json() as Promise<ProjectReview>,

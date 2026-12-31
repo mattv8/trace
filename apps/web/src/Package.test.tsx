@@ -644,6 +644,14 @@ describe('manufacturing target at rest', () => {
     }
   })
 
+  it('shows only undecided PCBWay choices at rest', () => {
+    const target = (profile: 'pcbway' | 'generic', pcbway?: { process: 'standard'; outer_copper_oz: 1 }) =>
+      ({ ...project, design: { ...project.design, fabrication: { profile, scope: 'assembly', pcbway } } }) as unknown as Project
+    expect(render({ project: target('pcbway') })).toContain('Not decided: process, outer copper weight, solder mask color.')
+    expect(render({ project: target('pcbway', { process: 'standard', outer_copper_oz: 1 }) })).toContain('Not decided: solder mask color.')
+    expect(render({ project: target('generic') })).not.toContain('package-target-undecided')
+  })
+
   it('omits the excluded parts and the disclaimer on a generic bare board', () => {
     const bare = { ...project, design: { ...project.design, fabrication: { profile: 'generic', scope: 'bare_board', vendor: null } } } as unknown as Project
     const html = render({ project: bare, view: viewOf({ state: 'eligible', submissionFiles: ['manufacturing-submission.zip'], excluded: ['H1'] }) })
@@ -756,6 +764,25 @@ describe('manufacturing target editor', () => {
     expect(api.updateFabrication).toHaveBeenCalledWith('board', { profile: 'jlcpcb', scope: 'assembly', vendor: null, expected: 'r' }, expect.any(AbortSignal))
   })
 
+  it('keeps PCBWay choices across profile switches and sends all three on save', async () => {
+    api.updateFabrication.mockResolvedValue(latest)
+    await openEditor()
+    expect(has('package-target-process')).toBe(false)
+    await pick('package-target-profile', 'pcbway')
+    await pick('package-target-process', 'standard')
+    await pick('package-target-copper-weight', '1')
+    await pick('package-target-mask-color', 'black')
+    await pick('package-target-profile', 'generic')
+    expect(has('package-target-process')).toBe(false)
+    expect(holder.session!.dirty).toBe(false)
+    await pick('package-target-profile', 'pcbway')
+    expect(props('package-target-process').value).toBe('standard')
+    await press('Save as new revision')
+    expect(api.updateFabrication).toHaveBeenCalledWith('board', expect.objectContaining({
+      pcbway: { process: 'standard', outer_copper_oz: 1, solder_mask_color: 'black' },
+    }), expect.any(AbortSignal))
+  })
+
   it('blocks Save for a manufacturer name typed as a generic vendor', async () => {
     await openEditor()
     await pick('package-target-vendor', 'OSH Park')
@@ -809,6 +836,35 @@ describe('manufacturing target editor', () => {
     expect(api.updateFabrication).toHaveBeenLastCalledWith('board', { profile: 'jlcpcb', scope: 'assembly', vendor: null, expected: 'r2' }, expect.any(AbortSignal))
     expect(has('package-target-conflict')).toBe(false)
     expect(onProjectUpdated).toHaveBeenCalledWith(saved)
+  })
+
+  it('retries the same PCBWay choices after an unrelated revision', async () => {
+    api.updateFabrication.mockRejectedValueOnce(new ApiError(409, 'conflict')).mockResolvedValueOnce(latest)
+    api.project.mockResolvedValue(latest)
+    await openEditor()
+    await pick('package-target-profile', 'pcbway')
+    await pick('package-target-process', 'standard')
+    await pick('package-target-copper-weight', '1')
+    await pick('package-target-mask-color', 'black')
+    await press('Save as new revision')
+    const choices = { process: 'standard', outer_copper_oz: 1, solder_mask_color: 'black' }
+    expect(api.updateFabrication).toHaveBeenCalledTimes(2)
+    expect(api.updateFabrication).toHaveBeenNthCalledWith(1, 'board', expect.objectContaining({ expected: 'r', pcbway: choices }), expect.any(AbortSignal))
+    expect(api.updateFabrication).toHaveBeenNthCalledWith(2, 'board', expect.objectContaining({ expected: 'r2', pcbway: choices }), expect.any(AbortSignal))
+  })
+
+  it('names newer PCBWay choices in a target conflict', async () => {
+    const newer = { ...project, revision: 'r2', design: { components: [], fabrication: {
+      profile: 'pcbway', scope: 'assembly', pcbway: { process: 'standard', outer_copper_oz: 1, solder_mask_color: 'black' },
+    } } } as unknown as Project
+    api.updateFabrication.mockRejectedValue(new ApiError(409, 'conflict'))
+    api.project.mockResolvedValue(newer)
+    await openEditor()
+    await pick('package-target-profile', 'pcbway')
+    await pick('package-target-mask-color', 'green')
+    await press('Save as new revision')
+    expect(field('package-target-conflict')!.text).toContain('PCBWay, Standard PCB, 1 oz, Black mask')
+    expect(props('package-target-mask-color').value).toBe('green')
   })
 
   it('keeps the choice and shows the conflict when the newer revision changed the target', async () => {

@@ -1,21 +1,57 @@
-import type { FabricationProfile, FabricationScope, FabricationTarget, Finding, Gate, GateAction, GateBlocker, GateFailedCases, GateNativeChecks, GateSkippedGroup, GateStep, GateStepId, GateStepStatus, Job, JobTermination, Project, Release, ReleaseDecisionsView, ResolvedFabricationTarget } from './types'
+import type { FabricationProfile, FabricationScope, FabricationTarget, Finding, Gate, GateAction, GateBlocker, GateFailedCases, GateNativeChecks, GateSkippedGroup, GateStep, GateStepId, GateStepStatus, Job, JobTermination, PcbwayChoices, PcbwayColor, PcbwayProcess, Project, Release, ReleaseDecisionsView, ResolvedFabricationTarget } from './types'
 import type { ProjectReview } from './engineeringReview'
 import type { FirmwareQualification } from './firmwareLive'
 import { formatRevision } from './RevisionSelect'
 
 export const PROFILE_LABELS: Record<FabricationProfile, string> = { generic: 'Generic', jlcpcb: 'JLCPCB', pcbway: 'PCBWay', oshpark: 'OSH Park' }
+export const PCBWAY_PROCESS_OPTIONS: ReadonlyArray<readonly [PcbwayProcess, string]> = [
+  ['standard', 'Standard PCB'], ['advanced', 'Advanced PCB'], ['advanced_prototype', 'Advanced PCB (prototype)'],
+]
+export const PCBWAY_COPPER_OPTIONS = [1, 2, 3] as const
+export const PCBWAY_COLOR_OPTIONS: ReadonlyArray<readonly [PcbwayColor, string]> = [
+  ['green', 'Green'], ['blue', 'Blue'], ['red', 'Red'], ['purple', 'Purple'], ['black', 'Black'],
+  ['white', 'White'], ['yellow', 'Yellow'], ['matte_black', 'Matte black'], ['matte_green', 'Matte green'], ['other', 'Other'],
+]
 export const SCOPE_LABELS: Record<FabricationScope, string> = { assembly: 'Fabrication & assembly', bare_board: 'Bare board' }
 export const SCOPE_ARIA_LABELS: Record<FabricationScope, string> = { assembly: 'Fabrication and assembly', bare_board: 'Bare board' }
+
+export function normalizedPcbwayChoices(choices: PcbwayChoices | null | undefined): Required<PcbwayChoices> {
+  return { process: choices?.process ?? null, outer_copper_oz: choices?.outer_copper_oz ?? null, solder_mask_color: choices?.solder_mask_color ?? null }
+}
+
+export function undecidedPcbwayChoices(choices: PcbwayChoices | null | undefined): string[] {
+  const normalized = normalizedPcbwayChoices(choices)
+  return [
+    !normalized.process && 'process',
+    !normalized.outer_copper_oz && 'outer copper weight',
+    !normalized.solder_mask_color && 'solder mask color',
+  ].filter((value): value is string => Boolean(value))
+}
+
+export function pcbwaySummary(target: Pick<ResolvedFabricationTarget, 'profile' | 'pcbway'>): string[] {
+  const choices = target.profile === 'pcbway' ? target.pcbway : null
+  if (!choices) return []
+  const process = PCBWAY_PROCESS_OPTIONS.find(([value]) => value === choices.process)?.[1]
+  const color = PCBWAY_COLOR_OPTIONS.find(([value]) => value === choices.solder_mask_color)?.[1]
+  return [
+    ...(process ? [process] : []),
+    ...(choices.outer_copper_oz ? [`${choices.outer_copper_oz} oz`] : []),
+    ...(color ? [choices.solder_mask_color === 'other' ? 'Other mask color' : `${color} mask`] : []),
+  ]
+}
 
 export function resolveFabricationTarget(design?: { fabrication?: FabricationTarget | null }): ResolvedFabricationTarget {
   const target = design?.fabrication
   return target
-    ? { profile: target.profile, scope: target.scope, vendor: target.vendor ?? null, is_default: false }
+    ? { profile: target.profile, scope: target.scope, vendor: target.vendor ?? null, is_default: false, ...(target.pcbway ? { pcbway: target.pcbway } : {}) }
     : { profile: 'generic', scope: 'assembly', vendor: null, is_default: true }
 }
 
-export function sameFabricationTarget(a: Pick<ResolvedFabricationTarget, 'profile' | 'scope' | 'vendor'>, b: Pick<ResolvedFabricationTarget, 'profile' | 'scope' | 'vendor'>): boolean {
-  return a.profile === b.profile && a.scope === b.scope && a.vendor === b.vendor
+export function sameFabricationTarget(a: Pick<ResolvedFabricationTarget, 'profile' | 'scope' | 'vendor' | 'pcbway'>, b: Pick<ResolvedFabricationTarget, 'profile' | 'scope' | 'vendor' | 'pcbway'>): boolean {
+  const left = normalizedPcbwayChoices(a.pcbway)
+  const right = normalizedPcbwayChoices(b.pcbway)
+  return a.profile === b.profile && a.scope === b.scope && a.vendor === b.vendor && (a.profile !== 'pcbway' ||
+    left.process === right.process && left.outer_copper_oz === right.outer_copper_oz && left.solder_mask_color === right.solder_mask_color)
 }
 
 /** The vendor that labels a generic target. A named profile carries its own label, so it has none. */
@@ -25,12 +61,12 @@ export function displayVendor(target: Pick<ResolvedFabricationTarget, 'profile' 
 
 export function fabricationSummaryItems(target: ResolvedFabricationTarget, options?: { includeDefault?: boolean }): string[] {
   const vendor = displayVendor(target)
-  return [PROFILE_LABELS[target.profile], ...(vendor ? [vendor] : []), SCOPE_LABELS[target.scope], ...(options?.includeDefault && target.is_default ? ['Default'] : [])]
+  return [PROFILE_LABELS[target.profile], ...(vendor ? [vendor] : []), ...pcbwaySummary(target), SCOPE_LABELS[target.scope], ...(options?.includeDefault && target.is_default ? ['Default'] : [])]
 }
 
 export function fabricationAriaSummary(target: ResolvedFabricationTarget): string {
   const vendor = displayVendor(target)
-  return [PROFILE_LABELS[target.profile], ...(vendor ? [vendor] : []), SCOPE_ARIA_LABELS[target.scope]].join(', ')
+  return [PROFILE_LABELS[target.profile], ...(vendor ? [vendor] : []), ...pcbwaySummary(target), SCOPE_ARIA_LABELS[target.scope]].join(', ')
 }
 
 export function isReservedProfileVendor(vendor: string): boolean {

@@ -1,6 +1,8 @@
 import type { KeyboardEvent, ReactNode } from 'react'
 import type { ChecksStage } from './checksBadge'
 import { MetaRow } from './MetaRow'
+import { PadSpacing } from './PadSpacing'
+import { PAD_SPACING_CODE, padSpacingLead } from './padSpacingData'
 import { acceptsSourceLabel, formatAcceptsList, isCheckItem, kicadPart, packagePart, requiredByLabel, stageForKey, type KicadSummary, type PackageProgress, type ReviewFinding, type ReviewItem, type SummaryPart } from './engineeringReview'
 import type { EngineeringReviewState } from './useEngineeringReview'
 import { needsLabel, type PackageView } from './package'
@@ -86,10 +88,11 @@ export function RunChecksButton({ running, busy, readOnly, onRun }: Required<Run
   return <button className="btn" data-variant="secondary" type="button" disabled={busy || running || readOnly} aria-describedby={readOnly ? 'checks-read-only' : undefined} onClick={onRun}>{running ? 'Running…' : 'Run checks'}</button>
 }
 
-function noteFindings(findings: ReviewFinding[]) {
+function noteFindings(findings: ReviewFinding[], onOpenTarget?: () => void) {
   const unique = new Map(findings.map(finding => [JSON.stringify(finding), finding]))
   return Array.from(unique, ([key, finding]) => <li key={key} data-note-finding={finding.code}>
-    <span>{finding.code}{finding.ref && ` · ${finding.ref}`}: {finding.message}</span>
+    <span>{finding.code}{finding.ref && ` · ${finding.ref}`}: {padSpacingLead(finding)}</span>
+    {finding.code === PAD_SPACING_CODE && <PadSpacing refName={finding.ref} value={finding.pad_spacing} onOpenTarget={onOpenTarget} />}
     {finding.rule_id && <div>Rule: {finding.rule_id}</div>}
     {finding.routed_path && <div>{`${finding.routed_path.from_pad} → ${finding.routed_path.to_pad}: ${finding.routed_path.status}`}</div>}
     {!!finding.benches?.length && <div>Benches: {finding.benches.join(', ')}</div>}
@@ -102,7 +105,7 @@ function hasRequirementContext(item: ReviewItem): boolean {
     || item.accepts != null || !!item.accepts_sources?.length)
 }
 
-export function EngineeringNotes({ review }: { review: EngineeringReviewState }) {
+export function EngineeringNotes({ review, onOpenTarget }: { review: EngineeringReviewState; onOpenTarget?: () => void }) {
   const items = review.review?.items.filter(item =>
     !isCheckItem(item) || item.record || item.disposition || item.limits || item.footprint_source
     || item.findings.some(finding => finding.code === 'PARAMETER_RANGE') || hasRequirementContext(item)) ?? []
@@ -137,10 +140,10 @@ export function EngineeringNotes({ review }: { review: EngineeringReviewState })
           </dl>}
           {item.findings.some(finding => finding.code === 'PARAMETER_RANGE') && <section data-review-section="parameter-ranges" aria-label="Parameter ranges">
             <strong>Parameter ranges</strong>
-            <ul data-note-findings="ranges">{noteFindings(item.findings.filter(finding => finding.code === 'PARAMETER_RANGE'))}</ul>
+            <ul data-note-findings="ranges">{noteFindings(item.findings.filter(finding => finding.code === 'PARAMETER_RANGE'), onOpenTarget)}</ul>
           </section>}
           {!isCheckItem(item) && item.findings.some(finding => finding.code !== 'PARAMETER_RANGE') && <ul data-note-findings="other">
-            {noteFindings(item.findings.filter(finding => finding.code !== 'PARAMETER_RANGE'))}
+            {noteFindings(item.findings.filter(finding => finding.code !== 'PARAMETER_RANGE'), onOpenTarget)}
           </ul>}
           {item.footprint_source && <p>Drawing source: {item.footprint_source}</p>}
           {item.record && <div data-note-evidence>

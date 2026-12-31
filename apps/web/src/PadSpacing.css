@@ -1,0 +1,18 @@
+.pad-spacing {
+  display: grid;
+  gap: var(--space-2);
+  margin-block-start: var(--space-1);
+  min-width: 0;
+}
+
+.pad-spacing > .badge { justify-self: start; }
+.pad-spacing .kv, .pad-spacing ul { margin: 0; }
+.pad-spacing ul { padding-inline-start: var(--space-4); }
+.pad-spacing summary { cursor: pointer; }
+
+@media (pointer: coarse) {
+  .pad-spacing summary, .pad-spacing a.btn, .pad-spacing button {
+    min-height: var(--h-touch);
+  }
+  .pad-spacing summary { align-content: center; }
+}

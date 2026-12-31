@@ -28,6 +28,26 @@ const ready = (data: ProjectReview): EngineeringReviewState => ({ status: 'ready
 const summaryHtml = (props: Partial<ComponentProps<typeof ReviewSummary>>) =>
   renderToStaticMarkup(<ReviewSummary review={ready(review([]))} pkg={null} running={false} stage="kicad" onSelectStage={() => {}} findingCount={0} errorFindingCount={0} packageProgress={{ blockerCount: 0 }} {...props} />)
 
+it('renders pad spacing under its engineering label and falls back for malformed data', () => {
+  const finding = { code: 'pcbway_pad_spacing', severity: 'warning' as const, ref: 'IC1', accepted: false, message: 'First sentence. Remaining detail.' }
+  const entry = item({ id: 'pad-spacing-ic1', label: 'Pad spacing for a solder mask bridge',
+    findings: [{ ...finding, pad_spacing: { status: 'below' } }] })
+  const fallback = renderToStaticMarkup(<EngineeringNotes review={ready(review([entry]))} />)
+  expect(fallback).toContain('Pad spacing for a solder mask bridge')
+  expect(fallback).toContain('First sentence. Remaining detail.')
+  expect(fallback).not.toContain('data-pad-spacing=')
+  entry.findings[0].pad_spacing = {
+    status: 'unverified', pairs: [], unmeasured_pads: ['1'],
+    choices: { process: null, outer_copper_oz: null, solder_mask_color: null },
+    minimum_mm: null, limits: [], compatible_colors: [], source: 'https://example.com', verified_on: '2026-12-31',
+  }
+  const structured = renderToStaticMarkup(<EngineeringNotes review={ready(review([entry]))} />)
+  expect(structured).toContain('Pad spacing for a solder mask bridge')
+  expect(structured).toContain('data-pad-spacing="IC1"')
+  expect(structured).toContain('First sentence.')
+  expect(structured).not.toContain('Remaining detail.')
+})
+
 it('shows advisory history as plain text without action controls', () => {
   const data = review([
     item({ id: 'a', label: 'Pins', record: { category: 'decision', text: '<b>Evidence</b>', source: 'javascript:bad' } }),

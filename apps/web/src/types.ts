@@ -28,11 +28,14 @@ export interface RoutedPathResult {
   return_path: RoutedPathReturn
   revision: string | null
 }
-export interface Finding { severity: 'error' | 'warning' | 'info'; code: string; message: string; ref?: string; evidence?: string; rule_id?: string; routed_path?: RoutedPathResult }
+export interface Finding { severity: 'error' | 'warning' | 'info'; code: string; message: string; ref?: string; evidence?: string; rule_id?: string; routed_path?: RoutedPathResult; pad_spacing?: unknown }
 export type FabricationProfile = 'generic' | 'jlcpcb' | 'pcbway' | 'oshpark'
 export type FabricationScope = 'assembly' | 'bare_board'
-export interface FabricationTarget { profile: FabricationProfile; scope: FabricationScope; vendor?: string | null }
-export interface ResolvedFabricationTarget { profile: FabricationProfile; scope: FabricationScope; vendor: string | null; is_default: boolean }
+export type PcbwayProcess = 'standard' | 'advanced' | 'advanced_prototype'
+export type PcbwayColor = 'green' | 'blue' | 'red' | 'purple' | 'black' | 'white' | 'yellow' | 'matte_black' | 'matte_green' | 'other'
+export interface PcbwayChoices { process?: PcbwayProcess | null; outer_copper_oz?: 1 | 2 | 3 | null; solder_mask_color?: PcbwayColor | null }
+export interface FabricationTarget { profile: FabricationProfile; scope: FabricationScope; vendor?: string | null; pcbway?: PcbwayChoices | null }
+export interface ResolvedFabricationTarget { profile: FabricationProfile; scope: FabricationScope; vendor: string | null; is_default: boolean; pcbway?: PcbwayChoices | null }
 export type GateStepId = 'checks' | 'simulation' | 'firmware' | 'manufacturing_rules' | 'review_package' | 'submission_package'
 export type GateStepStatus = 'pass' | 'fail' | 'partial' | 'unsupported' | 'stale' | 'unverified' | 'skipped' | 'queued' | 'running'
 export interface JobTermination { kind: 'timeout' | 'memory' | 'signal' | 'cancelled' | 'exit'; step: string; transient: boolean; signal?: number; exit_code?: number; contended?: boolean; retry_advised?: boolean; elapsed_ms?: number }
@@ -209,7 +212,7 @@ export interface Gate {
   job_id: string
   firmware?: { status: string }
 }
-export interface Job { id: string; revision: string; kind: string; release?: Release; status: 'queued' | 'running' | 'ready' | 'partial' | 'failed'; created_at?: string; findings: Finding[]; files: string[]; gate?: Gate; termination?: JobTermination; routed_paths?: { revision: string | null; board_sha256: string; rules: RoutedPathResult[] } }
+export interface Job { id: string; revision: string; kind: string; release?: Release; status: 'queued' | 'running' | 'ready' | 'partial' | 'failed'; created_at?: string; findings: Finding[]; files: string[]; gate?: Gate; termination?: JobTermination; pad_spacing_checked?: boolean; routed_paths?: { revision: string | null; board_sha256: string; rules: RoutedPathResult[] } }
 export interface NoteWriter { kind: 'agent' | 'person'; client: string | null; name: string | null; mine: boolean }
 export type SystemNotesWriter = Pick<NoteWriter, 'kind' | 'client'>
 export interface SystemNotesVersion { version: number; saved: string; writer: SystemNotesWriter }
