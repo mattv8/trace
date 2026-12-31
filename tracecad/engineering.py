@@ -416,27 +416,6 @@ def rule_states(design: dict) -> list[RuleState]:
     return [*own, *(replace(state, origin=CIRCUIT_MODEL_RULE) for state in model)]
 
 
-def explaining_records(finding: dict, rules: Sequence[RuleState]) -> list[str]:
-    """The records that explain a finding, or none if only the design can settle it."""
-    if finding.get("evidence"):
-        return [finding["evidence"]]
-    settled = settled_by(finding)
-    if settled:
-        return [settled]
-    if finding.get("code") == "unverified_assumptions":
-        return list(dict.fromkeys(rule.id for rule in rules if rule.is_unverified))
-    return []
-
-
-def record_title(identifier: str, rules: Sequence[RuleState], required: Sequence[dict] = ()) -> str:
-    """What a record is about: the words of its rule, of the package, of a built-in review, or its ID."""
-    builtin = built_in_review(identifier)
-    title = (next((rule.about for rule in rules if rule.id == identifier), None)
-             or next((row["about"] for row in required if row.get("id") == identifier and row.get("about")), None)
-             or (builtin.about if builtin else identifier.replace("-", " ")))
-    return title[0].upper() + title[1:] if title else identifier
-
-
 def is_review_finding(finding: dict) -> bool:
     """Whether engine.review_findings derives this finding from the design alone."""
     code = str(finding.get("code", ""))

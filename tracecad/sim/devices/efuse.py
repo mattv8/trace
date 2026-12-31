@@ -4,7 +4,20 @@ import math
 from typing import ClassVar
 
 from ..connectivity import Element
-from .decisions import decision, doubt, doubt_guard, held, reference, state, yes
+from .decisions import (
+    _all,
+    _any,
+    _hysteresis,
+    _not,
+    _smooth_gate,
+    _yes,
+    decision,
+    doubt,
+    doubt_guard,
+    held,
+    reference,
+    state,
+)
 from .power_path import _validate
 
 EFUSE_MODELS = frozenset({"efuse_qod", "efuse_flt"})
@@ -13,7 +26,6 @@ OMITTED_BEHAVIOR_NOTE = (
     "overvoltage clamp, thermal shutdown, and active reverse blocking are not modeled."
 )
 
-_OPEN_CUT = 0.1
 _FINISHED = 1.1
 _DECISION_PART = 1 / 200
 _LONGEST_DECISION_S = 50e-9
@@ -107,38 +119,6 @@ def body_diode_current_a(rev_v: float, body_diode_v: float, on_resistance: float
     soft_x = sc + mc * (x - _BODY_EXP_CAP) if x > _BODY_EXP_CAP else math.log1p(math.exp(x))
     onset_v = _BODY_KNEE_V * (soft_x - s0 - m0 * (x - x0))
     return onset_v / max(on_resistance, _MIN_BODY_OHM)
-
-
-def _not(condition: str) -> str:
-    return f"!({condition})"
-
-
-def _yes(node: str) -> str:
-    return f"({yes(node)})"
-
-
-def _all(*conditions: str) -> str:
-    expression = conditions[-1]
-    for condition in reversed(conditions[:-1]):
-        expression = f"({condition} ? {expression} : 0)"
-    return expression
-
-
-def _any(*conditions: str) -> str:
-    expression = conditions[-1]
-    for condition in reversed(conditions[:-1]):
-        expression = f"({condition} ? 1 : {expression})"
-    return expression
-
-
-def _hysteresis(signal: str, low: float, high: float, between: str) -> str:
-    return f"({signal}>={high:.17g} ? 1 : ({signal}<={low:.17g} ? 0 : {between}))"
-
-
-def _smooth_gate(done: str) -> str:
-    offset = f"({done}-{_OPEN_CUT})"
-    travel = f"({offset}/{1 - 2 * _OPEN_CUT:g})"
-    return f"({offset}<=0 ? 0 : ({travel}>=1 ? 1 : {travel}^2*(3-2*{travel})))"
 
 
 def _validate_base(parameters: dict, bounds: dict[str, tuple[float, float]]) -> None:

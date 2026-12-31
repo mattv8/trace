@@ -4,13 +4,11 @@ import json
 
 from fastapi import HTTPException, Request
 
+from tracecad.http_body import read_limited_body
+
 
 async def payload(request: Request) -> dict:
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > 16384:
-            raise HTTPException(413, "Request too large")
-        body.extend(chunk)
+    body = await read_limited_body(request, 16384)
     try:
         value = json.loads(body)
     except (ValueError, RecursionError):

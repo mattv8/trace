@@ -27,7 +27,6 @@ from .context import Principal, current, require
 from .db import audit, connect, now, uid
 from .policy import effective_role, project_access
 
-OFFLINE_KINDS = ("preview", "checks", "manufacturing")
 MONTH_SECONDS = 30 * 24 * 60 * 60
 MAX_PENDING_RUNS = 4  # Of a member: a long one, one of an agent, a live view and a short one.
 PENDING_JOBS = 2

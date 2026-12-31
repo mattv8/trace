@@ -5,6 +5,7 @@ no charge. If it changes within a step, everything that depends on it counts the
 step is. `decision` makes the solver repeat such a step until it is short.
 """
 
+_OPEN_CUT = 0.1
 _YES_V = 10
 _LONGEST_DOUBT = 2.0
 _FIRST_STEPS = 100  # The first step of a run is a hundredth of the time to the first corner of a source.
@@ -14,6 +15,38 @@ _LAGS = 4  # What lasts for three lags is seen, at the latest 2.3 lags after it 
 _REFERENCE_V = -1e5
 _REFERENCE_LOAD_A = 1000
 _FARAD = 1e-15
+
+
+def _not(condition: str) -> str:
+    return f"!({condition})"
+
+
+def _yes(node: str) -> str:
+    return f"({yes(node)})"
+
+
+def _all(*conditions: str) -> str:
+    expression = conditions[-1]
+    for condition in reversed(conditions[:-1]):
+        expression = f"({condition} ? {expression} : 0)"
+    return expression
+
+
+def _any(*conditions: str) -> str:
+    expression = conditions[-1]
+    for condition in reversed(conditions[:-1]):
+        expression = f"({condition} ? 1 : {expression})"
+    return expression
+
+
+def _hysteresis(signal: str, low: float, high: float, between: str) -> str:
+    return f"({signal}>={high:.17g} ? 1 : ({signal}<={low:.17g} ? 0 : {between}))"
+
+
+def _smooth_gate(done: str) -> str:
+    offset = f"({done}-{_OPEN_CUT})"
+    travel = f"({offset}/{1 - 2 * _OPEN_CUT:g})"
+    return f"({offset}<=0 ? 0 : ({travel}>=1 ? 1 : {travel}^2*(3-2*{travel})))"
 
 
 def reference(node: str, within_s: float) -> list[str]:

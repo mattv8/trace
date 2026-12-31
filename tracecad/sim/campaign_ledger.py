@@ -14,6 +14,21 @@ MAX_CHECKS = 256
 MAX_SUMMARY_BYTES = 128 * 1024
 
 
+@contextmanager
+def _write_db(path: Path, timeout: float):
+    db = sqlite3.connect(path, timeout=timeout)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys=ON")
+    try:
+        yield db
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 def _json(value: object) -> str:
     try:
         return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -150,19 +165,8 @@ class CampaignLedger:
             if "summary" not in columns:
                 db.execute("ALTER TABLE cases ADD COLUMN summary TEXT")
 
-    @contextmanager
     def _db(self):
-        db = sqlite3.connect(self.path, timeout=self.timeout)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
-        try:
-            yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
+        return _write_db(self.path, self.timeout)
 
     def add(self, manifest: dict) -> None:
         if not isinstance(manifest, dict):

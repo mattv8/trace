@@ -3,10 +3,22 @@
 from typing import ClassVar
 
 from ..connectivity import Element
-from .decisions import decision, doubt, doubt_guard, held, reference, state, yes
+from .decisions import (
+    _all,
+    _any,
+    _hysteresis,
+    _not,
+    _smooth_gate,
+    _yes,
+    decision,
+    doubt,
+    doubt_guard,
+    held,
+    reference,
+    state,
+)
 from .power_path import _validate
 
-_OPEN_CUT = 0.1
 _FINISHED = 1.1
 _DECISION_PART = 1 / 200
 _LONGEST_DECISION_S = 50e-9
@@ -16,38 +28,6 @@ _OVERDRIVE_RATIO = 4.0  # Brief forward-limit overshoot allowance while the RC l
 _BLEED_OHM = 1e12
 _PIN_CAP_F = 1e-12
 _ABOUT_PINS = {"powered": "IN", "enabled": "EN", "revsense": "reverse voltage"}
-
-
-def _not(condition: str) -> str:
-    return f"!({condition})"
-
-
-def _yes(node: str) -> str:
-    return f"({yes(node)})"
-
-
-def _all(*conditions: str) -> str:
-    expression = conditions[-1]
-    for condition in reversed(conditions[:-1]):
-        expression = f"({condition} ? {expression} : 0)"
-    return expression
-
-
-def _any(*conditions: str) -> str:
-    expression = conditions[-1]
-    for condition in reversed(conditions[:-1]):
-        expression = f"({condition} ? 1 : {expression})"
-    return expression
-
-
-def _hysteresis(signal: str, low: float, high: float, between: str) -> str:
-    return f"({signal}>={high:.17g} ? 1 : ({signal}<={low:.17g} ? 0 : {between}))"
-
-
-def _smooth_gate(done: str) -> str:
-    offset = f"({done}-{_OPEN_CUT})"
-    travel = f"({offset}/{1 - 2 * _OPEN_CUT:g})"
-    return f"({offset}<=0 ? 0 : ({travel}>=1 ? 1 : {travel}^2*(3-2*{travel})))"
 
 
 class ProtectedPowerPath:

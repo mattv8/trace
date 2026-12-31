@@ -8,13 +8,13 @@ from urllib.parse import urlsplit
 from fastapi import Depends, HTTPException, Response
 
 from . import recovery
+from .auth import SESSION_IDLE_SECONDS
 from .context import current
 from .db import audit, connect, now, uid
 from .payload import fields
 
 DAY = 24 * 60 * 60
 SESSION_AGE = 30 * DAY
-IDLE_AGE = 7 * DAY
 
 
 def _principal():
@@ -187,7 +187,7 @@ def install(app, db: str | None) -> None:
             rows = conn.execute(
                 """SELECT id,created_at,last_seen_at FROM sessions WHERE user_id=%s
                    AND revoked_at IS NULL AND expires_at>%s AND last_seen_at>%s ORDER BY created_at DESC""",
-                (principal.user_id, timestamp, timestamp - IDLE_AGE),
+                (principal.user_id, timestamp, timestamp - SESSION_IDLE_SECONDS),
             ).fetchall()
         return [{**row, "current": row["id"] == principal.session_id} for row in rows]
 

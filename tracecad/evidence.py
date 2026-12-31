@@ -301,7 +301,6 @@ CLOSURE_ROWS_LIMIT = 256
 FAULT_UNKNOWN_SUFFIX = " (pad state unknown)"
 MIN_FAULT_RUNS = 3
 MAX_FAULT_RUNS = 5
-PRODUCTION_SUBJECTS = ("production-image", "profile-image")
 _GATE_POLICY = MappingProxyType({key: value.model_dump_json() for key, value in _GATE_ROWS.items()})
 del _GATE_ROWS
 
