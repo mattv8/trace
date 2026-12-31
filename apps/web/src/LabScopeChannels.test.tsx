@@ -36,12 +36,6 @@ function mount(element: React.ReactNode) {
   flushSync(() => root!.render(element))
 }
 
-afterEach(() => {
-  vi.restoreAllMocks()
-  vi.useRealTimers()
-  vi.unstubAllGlobals()
-})
-
 function channelProps(overrides: Partial<ComponentProps<typeof ScopeChannels>>): ComponentProps<typeof ScopeChannels> {
   return {
     setup: { channels: [], settings: {}, others: [] },

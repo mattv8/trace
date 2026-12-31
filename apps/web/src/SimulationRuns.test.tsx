@@ -12,6 +12,7 @@ afterEach(async () => {
   if (mountedRoot) await act(async () => { mountedRoot?.unmount() })
   mountedRoot = undefined
   Reflect.deleteProperty(FakeNode.prototype, 'options')
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
   vi.useRealTimers()
 })
@@ -134,12 +135,6 @@ it('puts a missing displayed result first without reordering the list', () => {
   const html = renderToStaticMarkup(<SimulationRuns field={field} revision="v1" tab="PCB" canRun onOpenLab={() => {}} />)
   expect(html.indexOf('value="r1"')).toBeLessThan(html.indexOf('value="r2"'))
   expect(html.indexOf('value="r2"')).toBeLessThan(html.indexOf('value="r3"'))
-})
-
-afterEach(() => {
-  vi.restoreAllMocks()
-  vi.useRealTimers()
-  vi.unstubAllGlobals()
 })
 
 it('commits pointer choices at once, keyboard choices after rest or blur', () => {
