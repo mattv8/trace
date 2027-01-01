@@ -198,8 +198,11 @@ def test_a_net_that_a_part_feeds_starts_as_if_no_coil_were_there(kind):
         assert not refusal or abs(volts) < FED_V or kind == "inductor", (cases[net], volts, refusal)
     started = _voltages(accepted, coil=True)
     assert set(started) == set(accepted)
-    # The switch pin of a converter follows its soft start, which begins at time zero.
-    comparable = {net for net in started if cases[net][0] != "sw"}
+    # Converter outputs and switch pins can start cold instead of at their settled values.
+    comparable = {net for net in started if cases[net][0] != "sw"
+                  and not (kind == "tps63802" and cases[net][0] in ("vout", "pg"))}
+    if kind == "tps63802":
+        assert started == pytest.approx(dict.fromkeys(started, 0.0), abs=0.01)
     assert {net: started[net] for net in comparable} == pytest.approx({net: settled[net] for net in comparable}, rel=0.01, abs=0.01)
 
 
