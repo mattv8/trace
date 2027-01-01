@@ -353,7 +353,7 @@ def test_inspect_preserves_long_preflight_instruction(store, monkeypatch):
     design["simulation_spec"]["bindings"] = {
         f"R{i}": {**binding, "parameters": {"value": 1000}} for i in range(1, 221)
     }
-    monkeypatch.setattr(tools, "_select", lambda *args: ("revision", design))
+    monkeypatch.setattr(tools, "_inspect_readonly", lambda *args: {"revision": "revision", "design": design, "jobs": []})
     fake_service(monkeypatch, inspect_design=lambda design: {})
     expected = qualification.preflight(design)
     row = next(line for line in expected["blockers"] if line.startswith("Passive parts whose binding sets the value:"))

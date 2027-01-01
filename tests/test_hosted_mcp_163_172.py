@@ -1,6 +1,8 @@
 """Hosted MCP, HTTP and simulation wiring for issues #164, #167, #170, #171 and #172."""
 
+import errno
 import json
+from pathlib import Path
 
 import anyio
 import pytest
@@ -149,6 +151,255 @@ def _call(server, tool, user_id=None, **arguments):
             return await server.call_tool(tool, arguments)
 
     return unwrap_mcp_text(anyio.run(invoke))
+
+
+@pytest.mark.parametrize(("status", "step_status", "qualification_status"), [
+    ("queued", "pass", "pass"),
+    ("running", "pass", "pass"),
+    ("ready", "pass", "pass"),
+    ("failed", "fail", "failed"),
+    ("partial", "fail", "failed"),
+])
+def test_simulation_inspect_matches_hosted_review_manufacturing_gate(
+    store, status, step_status, qualification_status
+):
+    revision = _with_spec(store, RESISTOR_SPEC)
+    server = create_server(store, hosted=True)
+
+    def reconciliation(selected):
+        simulation_result = _call(server, "simulation_inspect", name="demo", revision=selected)["reconciliation"]
+        review_result = _call(server, "project_review", name="demo", revision=selected)["package"][
+            "simulation_reconciliation"
+        ]
+        assert simulation_result == review_result
+        return simulation_result
+
+    before = reconciliation(revision)
+    assert before["qualification_state"] == before["qualification_status"] == "not_run"
+    assert before["qualification_skipped"] == before["release_cases_total"]
+
+    job_id = "a" * 32
+    directory = store.job_dir("demo", job_id)
+    directory.mkdir(parents=True)
+    step = {"id": "simulation", "status": step_status, "qualification_status": qualification_status}
+    if qualification_status == "failed":
+        step["failed_cases"] = {"failed": 1, "total": 1, "cases": ["dc/nominal"]}
+    job = {"id": job_id, "kind": "manufacturing", "revision": revision, "status": status,
+           "gate": {"revision": revision, "status": "blocked", "steps": [step]}}
+    (directory / "job.json").write_text(json.dumps(job))
+
+    result = reconciliation(revision)
+    if status in {"queued", "running"}:
+        assert result["qualification_state"] == result["qualification_status"] == "not_run"
+        assert result["qualification_skipped"] == result["release_cases_total"]
+    else:
+        assert result["qualification_state"] == "ran"
+        assert result["qualification_status"] == qualification_status
+        assert result["qualification_skipped"] == 0
+        assert result["qualification_failed"] == (qualification_status == "failed")
+        assert result["failed_cases"] == (["dc/nominal"] if qualification_status == "failed" else [])
+
+    newer = _with_spec(store, RESISTOR_SPEC)
+    current = reconciliation(newer)
+    assert current["qualification_state"] == "not_run"
+    assert reconciliation(revision) == result
+
+
+def test_hosted_old_revision_reconciliation_survives_withdrawn_eligible_gate(store, monkeypatch):
+    from tracecad import fabrication, jobs
+
+    rev1 = _with_spec(store, RESISTOR_SPEC)
+    job_id = "9" * 32
+    directory = store.job_dir("demo", job_id)
+    directory.mkdir(parents=True)
+    job = {"id": job_id, "kind": "manufacturing", "revision": rev1, "status": "ready",
+           "created_at": "2026-01-01", "gate": {"revision": rev1, "status": "eligible", "steps": [
+               {"id": "simulation", "status": "pass", "qualification_status": "pass"}
+           ]}}
+    (directory / "job.json").write_text(json.dumps(job))
+    rev2 = _with_spec(store, RESISTOR_SPEC)
+    monkeypatch.setattr(jobs.Jobs, "_firmware", lambda *_: {})
+    monkeypatch.setattr(jobs, "_complete_steps", lambda *_: True)
+    monkeypatch.setattr(jobs, "target_of", lambda *_: None)
+    monkeypatch.setattr(jobs.Jobs, "_current_evidence", lambda *_: True)
+    monkeypatch.setattr(jobs.Jobs, "_read_general_report", lambda *_: {})
+    monkeypatch.setattr(fabrication, "_simulation_reasons", lambda *_args, **_kwargs: [])
+    refreshed = jobs.Jobs(store).get("demo", job_id)
+    assert refreshed["gate"]["status"] == "blocked"
+    assert "newer revision" in refreshed["gate"]["blockers"][0]["message"]
+
+    server = create_server(store, hosted=True)
+    for revision, state, status in ((rev2, "not_run", "not_run"), (rev1, "ran", "pass")):
+        result = _call(server, "simulation_inspect", name="demo", revision=revision)["reconciliation"]
+        review = _call(server, "project_review", name="demo", revision=revision)["package"]["simulation_reconciliation"]
+        assert result == review
+        assert result["qualification_state"] == state
+        assert result["qualification_status"] == status
+        assert result["qualification_skipped"] == (result["release_cases_total"] if revision == rev2 else 0)
+
+
+def test_simulation_inspect_gate_reload_enforces_scoped_read(store, monkeypatch):
+    revision = _with_spec(store, RESISTOR_SPEC)
+    job_id = "b" * 32
+    directory = store.job_dir("demo", job_id)
+    directory.mkdir(parents=True)
+    (directory / "job.json").write_text(json.dumps({
+        "id": job_id, "revision": revision, "kind": "manufacturing", "status": "ready",
+        "gate": {"revision": revision, "status": "eligible", "steps": [
+            {"id": "simulation", "status": "pass", "qualification_status": "pass"}
+        ]},
+    }))
+    checks = _allow_only(monkeypatch, allowed=("demo",))
+
+    def no_write_inspect(*_args, **_kwargs):
+        raise AssertionError("write-capable inspect called")
+
+    monkeypatch.setattr(ScopedStore, "inspect", no_write_inspect)
+    with _principal():
+        result = simulation.inspect_design(ScopedStore(store), "demo", revision)
+    assert result["reconciliation"]["qualification_status"] == "pass"
+    assert checks.count(("demo", "read")) >= 2
+
+    def deny_job(*_args):
+        raise PermissionError("job access denied")
+
+    monkeypatch.setattr(ScopedStore, "job_dir", deny_job)
+    with _principal(), pytest.raises(PermissionError, match="denied"):
+        simulation.inspect_design(ScopedStore(store), "demo", revision)
+
+
+def test_hosted_newer_attempt_supersedes_completed_gate(store):
+    revision = _with_spec(store, RESISTOR_SPEC)
+    server = create_server(store, hosted=True)
+    step = {"id": "simulation", "status": "pass", "qualification_status": "pass"}
+    old_id, new_id = "d" * 32, "e" * 32
+    old = {"id": old_id, "revision": revision, "kind": "manufacturing", "status": "ready",
+           "created_at": "2026-01-01", "gate": {"revision": revision, "status": "blocked", "steps": [step]}}
+    new = {**old, "id": new_id, "created_at": "2026-01-02", "status": "queued"}
+    for job in (old, new):
+        directory = store.job_dir("demo", job["id"])
+        directory.mkdir(parents=True)
+        (directory / "job.json").write_text(json.dumps(job))
+
+    def compare():
+        result = _call(server, "simulation_inspect", name="demo", revision=revision)["reconciliation"]
+        review = _call(server, "project_review", name="demo", revision=revision)["package"]["simulation_reconciliation"]
+        assert result == review
+        return result
+
+    assert compare()["qualification_status"] == "not_run"
+    new["status"] = "failed"
+    new["gate"] = {"revision": revision, "status": "blocked", "steps": [
+        {"id": "simulation", "status": "fail", "qualification_status": "failed",
+         "failed_cases": {"failed": 1, "total": 1, "cases": ["dc/nominal"]}}
+    ]}
+    (store.job_dir("demo", new_id) / "job.json").write_text(json.dumps(new))
+    result = compare()
+    assert result["qualification_state"] == "ran"
+    assert result["qualification_status"] == "failed"
+    assert result["failed_cases"] == ["dc/nominal"]
+
+
+@pytest.mark.parametrize("content", [None, "{bad json"])
+def test_hosted_missing_or_corrupt_reloaded_job_has_safe_error(store, monkeypatch, tmp_path, content):
+    revision = _with_spec(store, RESISTOR_SPEC)
+    job_id = "f" * 32
+    directory = store.job_dir("demo", job_id)
+    directory.mkdir(parents=True)
+    path = directory / "job.json"
+    job = {"id": job_id, "revision": revision, "kind": "manufacturing", "status": "ready"}
+    path.write_text(json.dumps(job))
+    original_inspect = simulation._inspect_readonly
+
+    def inspect_then_corrupt(*args):
+        project = original_inspect(*args)
+        if content is None:
+            path.unlink()
+        else:
+            path.write_text(content)
+        return project
+
+    monkeypatch.setattr(simulation, "_inspect_readonly", inspect_then_corrupt)
+    server = create_server(store, hosted=True)
+    with pytest.raises(Exception) as error:
+        _call(server, "simulation_inspect", name="demo", revision=revision)
+    assert "manufacturing gate metadata is unavailable" in str(error.value)
+    assert str(tmp_path) not in str(error.value)
+    assert "job.json" not in str(error.value)
+
+
+@pytest.mark.parametrize("tool", ["simulation_inspect", "project_review"])
+def test_hosted_unreadable_job_reload_has_safe_error(store, monkeypatch, tmp_path, tool):
+    revision = _with_spec(store, RESISTOR_SPEC)
+    job_id = "e" * 32
+    directory = store.job_dir("demo", job_id)
+    directory.mkdir(parents=True)
+    path = directory / "job.json"
+    path.write_text(json.dumps({
+        "id": job_id, "revision": revision, "kind": "manufacturing", "status": "ready",
+    }))
+    inspect = store.inspect
+    read_text = Path.read_text
+    inspected = False
+
+    def inspect_first(*args, **kwargs):
+        nonlocal inspected
+        result = inspect(*args, **kwargs)
+        inspected = True
+        return result
+
+    def deny_job_read(file, *args, **kwargs):
+        if inspected and file == path:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return read_text(file, *args, **kwargs)
+
+    monkeypatch.setattr(store, "inspect", inspect_first)
+    monkeypatch.setattr(Path, "read_text", deny_job_read)
+    server = create_server(store, hosted=True)
+    with pytest.raises(Exception) as error:
+        _call(server, tool, name="demo", revision=revision)
+    assert "manufacturing gate metadata is unavailable" in str(error.value)
+    assert str(tmp_path) not in str(error.value)
+    assert "job.json" not in str(error.value)
+
+
+def test_hosted_reconciliation_keeps_lab_passes_separate_from_gate(store):
+    from test_sim_gate import base_design
+
+    from tracecad import lab_results
+    from tracecad.sim import service
+
+    current = store.inspect("demo")
+    design = {**base_design(), "name": "demo"}
+    design["components"] = [{**component, "footprint": "Resistor_SMD:R_0402", "mpn": "R"}
+                            for component in design["components"]]
+    revision = store.save(design, current["revision"])["revision"]
+    compiled = service.compile_report(design, {"bench": "dc"})
+    report = {"purpose": "release", "settings": {"bench": "dc"}, "status": "simulated",
+              "engine": "ngspice", "compiled_sha256": compiled["compiled_sha256"],
+              "models": compiled["models"], "checks": [{"name": "voltage", "status": "pass"}]}
+    lab_results.remember(store, "demo", revision, "page", json.dumps(report))
+    server = create_server(store, hosted=True)
+    result = _call(server, "simulation_inspect", name="demo", revision=revision)["reconciliation"]
+    review = _call(server, "project_review", name="demo", revision=revision)["package"]["simulation_reconciliation"]
+    assert result == review
+    assert result["lab_matched_pass"] == result["passing_assertions"] == 1
+    assert result["qualification_state"] == result["qualification_status"] == "not_run"
+    job_id = "c" * 32
+    directory = store.job_dir("demo", job_id)
+    directory.mkdir(parents=True)
+    (directory / "job.json").write_text(json.dumps({
+        "id": job_id, "revision": revision, "kind": "manufacturing", "status": "ready",
+        "gate": {"revision": revision, "status": "blocked", "steps": [
+            {"id": "simulation", "status": "pass", "qualification_status": "pass"}
+        ]},
+    }))
+    result = _call(server, "simulation_inspect", name="demo", revision=revision)["reconciliation"]
+    review = _call(server, "project_review", name="demo", revision=revision)["package"]["simulation_reconciliation"]
+    assert result == review
+    assert result["lab_matched_pass"] == result["passing_assertions"] == 1
+    assert result["qualification_state"] == "ran"
+    assert result["qualification_status"] == "pass"
 
 
 # #167: model_inspect ACL on hosted MCP and in the default-deny map.

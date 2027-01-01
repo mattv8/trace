@@ -1,5 +1,6 @@
 """Read-only comparison of release cases with retained Lab results."""
 
+import json
 import os
 import sqlite3
 import zlib
@@ -14,6 +15,78 @@ from .sim.contracts import (
     format_qualification_budget_issue,
     qualification_budget_issue,
 )
+
+FINISHED_JOB_STATUSES = frozenset({"ready", "partial", "failed"})
+
+
+def _latest_manufacturing_candidate(project: dict) -> dict | None:
+    revision = project["revision"]
+    return next((job for job in project.get("jobs", [])
+                 if job.get("revision") == revision and job.get("kind") == "manufacturing"), None)
+
+
+def _manufacturing_job_id(candidate: dict) -> str:
+    from .jobs import JOB_ID
+
+    job_id = candidate.get("id")
+    if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
+        raise ValueError("manufacturing gate metadata is invalid")
+    return job_id
+
+
+def _finished_gate(manufacturing: dict | None) -> dict | None:
+    if not isinstance(manufacturing, dict) or manufacturing.get("status") not in FINISHED_JOB_STATUSES:
+        return None
+    gate = manufacturing.get("gate")
+    return gate if isinstance(gate, dict) else None
+
+
+def _is_policy_permission_error(error: PermissionError) -> bool:
+    return error.errno is None and error.filename is None
+
+
+def latest_manufacturing_gate(store, jobs, name: str, project: dict) -> tuple[dict | None, dict | None]:
+    candidate = _latest_manufacturing_candidate(project)
+    if candidate is None:
+        return None, None
+    job_id = _manufacturing_job_id(candidate)
+    if jobs is None:
+        from .jobs import Jobs
+
+        jobs = Jobs(store)
+    try:
+        manufacturing = jobs.get(name, job_id)
+    except PermissionError as error:
+        if _is_policy_permission_error(error):
+            raise
+        raise ValueError("manufacturing gate metadata is unavailable") from None
+    except (OSError, ValueError, TypeError, RecursionError):
+        raise ValueError("manufacturing gate metadata is unavailable") from None
+    return manufacturing, _finished_gate(manufacturing)
+
+
+def latest_manufacturing_gate_readonly(store, name: str, project: dict) -> dict | None:
+    from .jobs import _historical_sign_off
+
+    candidate = _latest_manufacturing_candidate(project)
+    if candidate is None:
+        return None
+    job_id = _manufacturing_job_id(candidate)
+    try:
+        directory = store.job_dir(name, job_id)
+    except PermissionError as error:
+        if _is_policy_permission_error(error):
+            raise
+        raise ValueError("manufacturing gate metadata is unavailable") from None
+    except (OSError, ValueError, TypeError, RecursionError):
+        raise ValueError("manufacturing gate metadata is unavailable") from None
+    try:
+        job = json.loads((directory / "job.json").read_text())
+        if not isinstance(job, dict) or job.get("id") != job_id:
+            raise ValueError("invalid job metadata")
+        return _finished_gate(_historical_sign_off(job))
+    except (OSError, ValueError, TypeError, RecursionError):
+        raise ValueError("manufacturing gate metadata is unavailable") from None
 
 
 def _policy_state() -> str:

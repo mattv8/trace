@@ -282,7 +282,8 @@ def inspect_design(
 ) -> dict:
     from . import qualification, service
 
-    selected, design = _select(store, name, revision)
+    project = _inspect_readonly(store, name, revision)
+    selected, design = project["revision"], project["design"]
     check_private(design, hosted)
     if not isinstance(design.get("simulation_spec"), dict):
         return {
@@ -297,10 +298,14 @@ def inspect_design(
                 }
             ],
         }
-    from ..lab_reconciliation import reconcile_release_simulation
+    from ..lab_reconciliation import (
+        latest_manufacturing_gate_readonly,
+        reconcile_release_simulation,
+    )
 
+    gate = latest_manufacturing_gate_readonly(store, name, project)
     report = {**_safe(service.inspect_design(design, **_companion(store, name, selected))), "qualification": qualification.preflight(design), "revision": selected}
-    return {**report, "reconciliation": _safe(reconcile_release_simulation(store, name, design, selected))}
+    return {**report, "reconciliation": _safe(reconcile_release_simulation(store, name, design, selected, gate))}
 
 
 def _companion(store, name: str, revision: str) -> dict:

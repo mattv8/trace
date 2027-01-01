@@ -285,7 +285,18 @@ def test_scoped_simulation_reads_do_not_recover_pending_audits(tmp_path, monkeyp
     older = {"purpose": "release", "settings": {"bench": "dc"}, "status": "simulated", "engine": "ngspice",
              "checks": [{"name": "voltage", "status": "pass"}]}
     seeded = lab_results.remember(store, "divider", revision, "page", json.dumps(older))
-    tools.inspect_design(scoped, "divider", revision)
+    job_id = "a" * 32
+    directory = store.job_dir("divider", job_id)
+    directory.mkdir(parents=True)
+    (directory / "job.json").write_text(json.dumps({
+        "id": job_id, "revision": revision, "kind": "manufacturing", "status": "ready",
+        "gate": {"revision": revision, "status": "eligible", "steps": [
+            {"id": "simulation", "status": "pass", "qualification_status": "pass"}
+        ]},
+    }))
+    reconciliation = tools.inspect_design(scoped, "divider", revision)["reconciliation"]
+    assert reconciliation["qualification_state"] == "ran"
+    assert reconciliation["qualification_status"] == "pass"
     tools.compile_design(scoped, "divider", revision, {"bench": "wide"})
     tools.read_result(scoped, "divider", record["id"], revision)
     tools.compare(scoped, "divider", record["id"], record["id"], revision, revision)

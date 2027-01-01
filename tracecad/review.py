@@ -10,14 +10,18 @@ from . import engine, engineering, evidence_history
 from .fabrication import FIRST_ARTICLE_SUBMISSION, waived_on_bare_board
 from .firmware.qualification import release_firmware_summary
 from .firmware.service import recorded_qualification
-from .lab_reconciliation import reconcile_release_simulation
+from .lab_reconciliation import (
+    FINISHED_JOB_STATUSES,
+    latest_manufacturing_gate,
+    reconcile_release_simulation,
+)
 from .review_handoff import handoff
 from .store import reopens
 from .worker import report_findings
 
 PROBLEMS = frozenset({"kicad_unavailable", "kicad_command_failed", "missing_output", "invalid_output",
                       "invalid_report", "parity_unavailable", "job_failed", "unknown_job"})
-FINISHED = frozenset({"ready", "partial", "failed"})
+FINISHED = FINISHED_JOB_STATUSES
 CHECK = "finding:"
 MAX_VIOLATIONS = 50
 SHOWN_KEYS = ("severity", "code", "message", "ref", "rule_id", "routed_path", "benches", "pad_spacing")
@@ -417,13 +421,11 @@ def read(store, jobs, name: str, revision: str | None = None) -> dict:
     revision = project["revision"]
     same_revision = [job for job in project["jobs"] if job.get("revision") == revision]
     finished = next((job for job in same_revision if job.get("status") in FINISHED), None)
-    manufacturing = next((job for job in same_revision if job.get("kind") == "manufacturing"), None)
     kicad, violations = _kicad(jobs, name, finished)
     findings = _stored_findings(project) + _job_findings(project, finished, violations)
     findings = [row for row in findings if row.get("code") != engineering.PAD_SPACING_CODE]
     findings.extend(_pad_spacing_findings(project, same_revision))
-    manufacturing = jobs.get(name, manufacturing["id"]) if manufacturing else None
-    gate = _gate(manufacturing) if manufacturing and manufacturing.get("status") in FINISHED else None
+    manufacturing, gate = latest_manufacturing_gate(store, jobs, name, project)
     histories, complete = evidence_history.resolutions(store.designs(name, revision))
     items = _items(project, findings, gate, histories, complete)
     package = _package(store, name, revision, manufacturing, items, violations)
