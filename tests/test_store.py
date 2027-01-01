@@ -1,9 +1,11 @@
+import errno
 import json
 import shutil
 import sys
 import threading
 import types
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -706,5 +708,29 @@ def test_inspect_jobs_newest_first_and_filter_revision(store):
             "id": job_id, "revision": revision, "created_at": timestamp,
             "kind": "preview", "status": "queued", "findings": [], "files": [],
         }))
+    store.job_dir("example", "c" * 32).mkdir()  # A job directory can exist before its metadata is written.
     assert [job["id"] for job in store.inspect("example")["jobs"]] == ["b" * 32, "a" * 32]
     assert [job["id"] for job in store.inspect("example", first["revision"])["jobs"]] == ["a" * 32]
+
+
+def test_inspect_rejects_unreadable_job_metadata_without_exposing_its_path(store, monkeypatch):
+    revision = store.save({"name": "example"}, None)["revision"]
+    older_id, newer_id = "a" * 32, "b" * 32
+    for job_id, timestamp in [(older_id, "2026-01-01T00:00:00Z"), (newer_id, "2026-01-02T00:00:00Z")]:
+        directory = store.job_dir("example", job_id)
+        directory.mkdir(parents=True)
+        (directory / "job.json").write_text(json.dumps({
+            "id": job_id, "revision": revision, "created_at": timestamp,
+            "kind": "manufacturing", "status": "ready", "gate": {"status": "ready"},
+        }))
+    unreadable = store.job_dir("example", newer_id) / "job.json"
+    read_text = Path.read_text
+
+    def deny_job_read(path, *args, **kwargs):
+        if path == unreadable:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", deny_job_read)
+    with pytest.raises(ValueError, match=r"^project job metadata is unavailable$"):
+        store.inspect("example", revision)

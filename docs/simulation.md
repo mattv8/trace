@@ -670,7 +670,7 @@ parameter produces a `PARAMETER_RANGE` diagnostic. It names `ref`, `model`, `ver
 `parameter`, `requested`, `unit`, `min`, `typ`, `max`, `source` and a `basis`:
 `outside_published`, `at_published_bound`, `typical_only`, `assumption` or
 `no_comparable_fact`. An override inside the published range produces nothing. The diagnostic
-appears in the compile report, in each run's diagnostics and in `inspect_design` under
+appears in the compile report, in each run's diagnostics and in `simulation_inspect` under
 `coverage["parameter_overrides"]`.
 
 Each run reports `device_loading`, one entry per packaged part with a continuous current

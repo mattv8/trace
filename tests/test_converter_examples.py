@@ -24,7 +24,8 @@ def load(name: str) -> dict:
 def runs() -> list:
     return [pytest.param(name, bench["id"], corner["id"], id=f"{name}-{bench['id']}-{corner['id']}")
             for path in sorted(EXAMPLES.glob("*.json")) for name in [path.stem]
-            for bench in load(name)["simulation_spec"]["testbenches"] for corner in bench["corners"]]
+            for bench in load(name)["simulation_spec"]["testbenches"]
+            for corner in (bench.get("corners") or [{"id": "nominal"}])]
 
 
 @pytest.mark.parametrize("name", sorted(path.stem for path in EXAMPLES.glob("*.json")))

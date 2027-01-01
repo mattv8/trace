@@ -329,6 +329,9 @@ class Store:
                     job = _read_json(directory / "job.json")
                 except FileNotFoundError:
                     continue
+                except OSError:
+                    # Skipping unreadable metadata could hide the latest release gate.
+                    raise ValueError("project job metadata is unavailable") from None
                 # A candidate's files describe an unpublished edit, never its base revision.
                 if job.get("kind") == "route_candidate":
                     continue
