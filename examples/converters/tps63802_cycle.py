@@ -1,11 +1,14 @@
-"""One ideal continuous-conduction PWM cycle for the 3.45 V, 1 A example.
+"""Ideal cycles and a lossy sweep for the 3.45 V, 1 A example.
 
-This separate hand calculation holds the rails constant during each cycle.
-It excludes ESR, losses, dead time, controller dynamics and pulse skipping.
+The legacy cycle() holds the rails constant and excludes losses; sweep() and
+the dropout report use the separate lossy analytical reference. Both exclude
+dead time, controller dynamics and pulse skipping.
 See docs/tps63802.md for the assumptions behind the example frequencies.
 """
 
 from typing import NamedTuple
+
+from tracecad.sim.characterization import tps63802_reference as reference
 
 VOUT = 3.45
 LOAD_A = 1.0
@@ -63,7 +66,20 @@ def cycle(vin: float) -> Cycle:
     return Cycle(input_charge * frequency, peak, (max(extrema) - min(extrema)) / CAPACITANCE_F)
 
 
+def sweep(vins=(3.0, 3.2, 3.45, 3.6, 3.8, 4.0, 4.4), *, load_a=LOAD_A, dcr_ohm=0.0, esr_ohm=0.0):
+    """Calculate the lossy reference sweep; resistances are assumed values."""
+    params = reference.ConverterParams(dcr_ohm=dcr_ohm, esr_ohm=esr_ohm)
+    return reference.sweep_vin(vins, vout=VOUT, load_a=load_a, params=params)
+
+
 if __name__ == "__main__":
     for supply in (3.0, 3.45, 4.4):
         result = cycle(supply)
         print(f"{supply:g} V: ideal PWM peak {result.peak_a:.3f} A, capacitor ripple {result.ripple_v * 1000:.2f} mV p-p")
+    print("\nLossy sweep (TI typical switch resistances, DCR = ESR = 0):")
+    print("VIN V | mode | f MHz | input A | peak A | ripple mV | efficiency")
+    for point in sweep():
+        print(f"{point.vin_v:.2f} | {point.mode} | {point.frequency_hz / 1e6:.6f} | "
+              f"{point.input_a:.6f} | {point.peak_a:.6f} | "
+              f"{point.total_ripple_v * 1000:.6f} | {point.efficiency:.6f}")
+    print(f"Dropout boundary: {reference.dropout_boundary(VOUT, LOAD_A)}")
