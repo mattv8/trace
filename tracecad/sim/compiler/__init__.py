@@ -236,8 +236,21 @@ def emit_part(assembly: Assembly, index: int, part: Element) -> list[str]:
     return _device(part, index, assembly.faults.get(part.ref), **assembly.contexts[index])
 
 
+def _driven_nodes(design: dict, bench: dict, connectivity: dict) -> set[str]:
+    """Include connections that mixed-signal lowering will add after analog compilation."""
+    nets = {item[key] for kind in ("sources", "loads", "pads") for item in bench.get(kind, ())
+            for key in ("net", "return_net", "supply_net") if key in item}
+    for gate in (bench.get("digital") or {}).get("gates", ()):
+        ref = gate["ref"]
+        mapping = design["simulation_spec"]["bindings"][ref]["pin_map"]
+        # The output resistor and delay capacitor pass current between OUT and VN.
+        nets.update(connectivity["pads"][ref][mapping[role]] for role in ("out", "vn") if role in mapping)
+    return {node for net, node in connectivity["nodes"].items() if net in nets}
+
+
 def assemble(design: dict, bench: dict, corner: dict) -> Assembly:
-    nodes = graph(design)["nodes"]
+    connectivity = graph(design)
+    nodes = connectivity["nodes"]
     joined = resolve_elements(design, corner)
     wiring = _wire(design, joined, nodes, corner, bench)
     parts = wiring.parts
@@ -245,11 +258,14 @@ def assemble(design: dict, bench: dict, corner: dict) -> Assembly:
     models = {part.ref: part.manifest for part in parts}
     start = DeclaredStart(joined, bench, corner, nodes) if bench.get("initial_v") else None
     lines, decides, contexts = ["Trace electrical analysis"], {}, []
+    driven = None
     for index, part in enumerate(parts):
         if part.kind in DEVICES and bench["analysis"] not in part.manifest["effects"]:
             raise ValueError(f"UNSUPPORTED: {part.ref}: device does not support this analysis")
-        if check := getattr(DEVICES.get(part.kind), "validate_bench", None):
-            check(joined[index], bench, nodes)
+        if check := getattr(DEVICES.get(part.kind), "validate_drives", None):
+            if driven is None:
+                driven = _driven_nodes(design, bench, connectivity)
+            check(joined[index], driven)
         # Neighbours share a net, whatever wiring lies between their pads.
         surroundings = start.surroundings(joined[index]) if start else corner
         contexts.append(_context(joined[index], joined, surroundings))

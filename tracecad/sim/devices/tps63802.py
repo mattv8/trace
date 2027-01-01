@@ -38,13 +38,12 @@ def validate(parameters: dict) -> None:
         raise ValueError("TPS63802 has no adjustable model parameters")
 
 
-def validate_bench(part: Element, bench: dict, nodes: dict) -> None:
+def validate_drives(part: Element, driven: set[str]) -> None:
     """An external probe is harmless. A bench source or load can bypass the control loop."""
     terminals = dict(zip(TERMINALS, part.nodes, strict=True))
     internal = {terminals[pin] for pin in ("fb", "l1", "l2")}
-    for item in (*bench.get("sources", []), *bench.get("loads", []), *bench.get("pads", [])):
-        if any(nodes.get(item.get(key)) in internal for key in ("net", "return_net", "supply_net")):
-            raise ValueError(f"TPS63802: {part.ref}: do not drive or load FB, L1 or L2 from the bench")
+    if driven & internal:
+        raise ValueError(f"TPS63802: {part.ref}: do not drive or load FB, L1 or L2 from the bench or a gate")
 
 
 def context(part: Element, parts: list[Element], corner: dict) -> dict:

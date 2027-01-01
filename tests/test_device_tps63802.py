@@ -50,6 +50,21 @@ def test_bench_cannot_bypass_the_feedback_or_bridge(board, net, field):
     assert report["status"] == "unavailable" and "TPS63802" in report["limitations"][0]
 
 
+@pytest.mark.parametrize("pin,net", [("2", "FB"), ("2", "SW1"), ("2", "SW2"), ("4", "FB")])
+def test_mixed_gate_cannot_drive_the_control_loop(board, pin, net):
+    spec = board["simulation_spec"]
+    pins = {"1": "MODE", "2": "GATE", "3": "VIN", "4": "GND"}
+    board["components"].append({"ref": "U2", "pins": pins})
+    spec["bindings"]["U2"] = {"model": "digital", "pin_map": {"a": "1", "out": "2", "vp": "3", "vn": "4"}}
+    spec["testbenches"][0]["digital"] = {"gates": [
+        {"ref": "U2", "kind": "not", "delay_s": 1e-6, "vil": 0.4, "vih": 1.2, "resistance_ohm": 20}
+    ]}
+    assert service.compile_report(board, {})["status"] == "compiled"
+    pins[pin] = net
+    report = service.compile_report(board, {})
+    assert report["status"] == "unavailable" and "TPS63802" in report["limitations"][0]
+
+
 @pytest.mark.skipif(not which("ngspice"), reason="needs ngspice")
 def test_overvoltage_protection_is_outside_the_model(board):
     bench = board["simulation_spec"]["testbenches"][0]
