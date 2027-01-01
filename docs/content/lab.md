@@ -58,6 +58,8 @@ The [USB charging example](https://github.com/mattv8/trace/blob/development/docs
 
 For a BQ24074 with ITERM open, mark pad `15` with an empty net (`""`). Keep `"iterm": "15"` in the full `pin_map` when applying the bench. Version 2 accepts this connection; version 1 requires a wired pad. Trace reports the open terminal and leaves charge termination unsimulated.
 
+For a [TPS63802 buck-boost supply](https://github.com/mattv8/trace/blob/development/docs/tps63802.md), try `load-step` at 3.0, 3.45 and 4.4 V. Compare VOUT and power good as the load rises to 1 A. The averaged model shows rail excursions. Switching ripple, stability and hardware accuracy still need independent checks.
+
 For larger runs, ask your agent to start a [bulk campaign batch](https://github.com/mattv8/trace/blob/development/docs/case-matrices.md#bulk-campaign-batches) from a revision or existing campaigns. It can check, stop, or resume the batch without changing those campaigns.
 
 ## Next

@@ -549,8 +549,9 @@ Use `model_search` with the exact MPN, then inspect `pin_map`, `currents`,
 models require the listed device's MPN, footprint and package pad mapping.
 `buck_averaged`, `buck_switching`, `power_mux`, `thermal_fuse` and `tvs`
 describe no product and accept any pads.
-The models support `op` and `tran`. Averaged converters also support `ac`,
-switching converters only `tran`. Their digests cover the model version,
+Most models support `op` and `tran`. The averaged step-down converters also
+support `ac`. The switching converters and `tps63802` support only `tran`.
+Their digests cover the model version,
 default parameters, pinout, limitations and source records. The compiled
 digest also covers the emitted circuit, including overrides.
 
@@ -576,6 +577,7 @@ always refused.
 | `fuse0466`, `thermal_fuse` | `fuse` | Heats, cools and opens once; forced open/short. States `melting`, `temperature` and `opened` |
 | `lmr36510a`, `buck_averaged` | `input`, `inductor` | Averaged step-down converter: losses, dropout, start-up and loop response. Needs one inductor at the switch pin |
 | `lmr36510a_switching`, `buck_switching` | `input`, `inductor` | The same converters pulse by pulse, for short windows: ripple, peak current and input current edges |
+| `tps63802` | `input`, `output` | [Averaged buck-boost supply](tps63802.md) with an external inductor, feedback divider and open-drain PG. Requires manufacturer `Texas Instruments`. |
 | `tps2116`, `power_mux` | `primary`, `secondary` | [Two-input supply selection](power-mux.md) with a gap between the inputs, hysteresis, reverse blocking and cold start |
 | `tps3808g01` | `sink` | Adjustable supervisor with CT open and MR tied to VDD. Ignores short dips as its datasheet curve says; a longer one restarts the whole release delay |
 | `tps389001dser` | `sink` | [Adjustable supervisor](#check-a-tps389001dser-reset) with separate SENSE, manual reset, external timing capacitor and open-drain RESET |
