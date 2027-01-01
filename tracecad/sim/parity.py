@@ -89,7 +89,7 @@ def _unlisted_pads(ref: str, pads: list[str]) -> dict:
                        "give each an empty net if that is intended."}
 
 
-def _board_only_differences(component: dict, footprint: list) -> list[str]:
+def _placement_differences(component: dict, footprint: list) -> list[str]:
     ref = component["ref"]
     differences = []
     if footprint[1] != component["footprint"]:
@@ -209,7 +209,7 @@ def _compare(expected: dict[str, dict[str, str]], root: list, board_only: dict[s
             continue
         seen[ref] = set()
         if ref in board_only:
-            differences.extend(_board_only_differences(board_only[ref], footprint))
+            differences.extend(_placement_differences(board_only[ref], footprint))
         for pad in _children(footprint, "pad"):
             if len(pad) < 2 or not isinstance(pad[1], str):
                 raise ValueError("invalid pad")
@@ -254,6 +254,81 @@ def _compare(expected: dict[str, dict[str, str]], root: list, board_only: dict[s
 def board_parity(design: dict, board: Path) -> list[dict]:
     """Verify the board's connectivity against the simulation design."""
     return _board_parity(design, board, "simulation")
+
+
+def c6_antenna_findings(design: dict, board: Path) -> list[dict]:
+    """Check the saved board's C6 rule areas, including after KiCad rewrites."""
+    from tracecad.project_footprints import is_c6_mini_1
+
+    definitions = design.get("project_footprints") or {}
+    parts = []
+    for component in design.get("components", []):
+        identifier = component.get("footprint", "")
+        name = identifier.removeprefix("Project:")
+        definition = definitions.get(name, {}) if identifier.startswith("Project:") else {}
+        if (identifier == _REVIEWED_C6 or definition.get("antenna_keepout") == "esp32-c6-mini-1"
+                or any(is_c6_mini_1(value) for value in (component.get("value"), component.get("mpn"), name))):
+            parts.append((component, definition))
+    if not parts:
+        return []
+    from shapely import affinity
+    from shapely.geometry import Polygon, box
+
+    from tracecad.artwork import adjusted_footprint, edits_by_ref
+    from tracecad.pcb import _placed_keepout
+    from tracecad.project_footprints import ProjectFootprint, _c6_antenna_zone
+
+    try:
+        root = sexpdata.loads(board.read_text())
+        footprints = _children(root, "footprint")
+        artwork = edits_by_ref(design)
+        for component, definition in parts:
+            ref = component["ref"]
+            matches = [item for item in footprints if _reference(item) == ref]
+            if len(matches) != 1:
+                raise ValueError("missing footprint")
+            footprint = matches[0]
+            placed = component
+            if ref in artwork:
+                identifier, _ = adjusted_footprint(component, artwork[ref], definitions)
+                placed = {**component, "footprint": identifier}
+            if _placement_differences(placed, footprint):
+                raise ValueError("changed placement")
+            zones = _children(footprint, "zone")
+            if len(zones) != 1:
+                raise ValueError("missing rule area")
+            zone = zones[0]
+            layer_nodes = _children(zone, "layers")
+            layers = set(map(str, layer_nodes[0][1:])) if len(layer_nodes) == 1 else set()
+            required = {"F.Cu", "B.Cu", *(f"In{i}.Cu" for i in range(1, int(design.get("layers", 2)) - 1))}
+            if "*.Cu" not in layers and not required <= layers:
+                raise ValueError("incomplete copper layers")
+            rules = _children(zone, "keepout")
+            if len(rules) != 1 or any(
+                len(rows := _children(rules[0], kind)) != 1 or list(map(str, rows[0][1:])) != ["not_allowed"]
+                for kind in ("tracks", "vias", "pads", "copperpour", "footprints")
+            ):
+                raise ValueError("incomplete keepout rules")
+            polygons = _children(zone, "polygon")
+            if len(polygons) != 1 or len(points := _children(polygons[0], "pts")) != 1:
+                raise ValueError("unsupported polygon")
+            vertices = _children(points[0], "xy")
+            if len(vertices) != 4 or any(len(point) != 3 for point in vertices):
+                raise ValueError("unsupported polygon")
+            actual = Polygon([(float(point[1]), float(point[2])) for point in vertices])
+            if component["footprint"] == _REVIEWED_C6:
+                expected = affinity.translate(affinity.rotate(box(-21.6, -26, 21.6, -5.6),
+                                                               float(component.get("rotation", 0)), origin=(0, 0)),
+                                              float(component["x"]), float(component["y"]))
+            else:
+                expected = _placed_keepout(_c6_antenna_zone(ProjectFootprint.model_validate(definition)), component)
+            if not actual.is_valid or actual.hausdorff_distance(expected) > 2e-6:
+                raise ValueError("changed antenna geometry")
+    except (OSError, UnicodeError, ValueError, TypeError, KeyError, IndexError,
+            sexpdata.ExpectClosingBracket, sexpdata.ExpectNothing):
+        return [{"severity": "error", "code": "c6_antenna_unverified",
+                 "message": "C6 antenna protection could not be verified; save a new revision and rerun checks."}]
+    return []
 
 
 def manufacturing_parity(design: dict, board: Path) -> list[dict]:

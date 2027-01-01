@@ -36,6 +36,38 @@ def test_stock_c6_preserves_all_ground_lands_and_antenna(rotation):
     assert placed.keepouts[0].symmetric_difference(expected).area < 1e-8
 
 
+@pytest.mark.kicad("KICAD10_FOOTPRINT_DIR")
+def test_reviewed_stock_antenna_survives_silkscreen_edits(tmp_path):
+    from tracecad.artwork import inspect_artwork
+    from tracecad.sim.parity import c6_antenna_findings
+
+    design = {"name": "c6", "width": 80, "height": 80, "layers": 2, "components": [component(90)]}
+    source = inspect_artwork(design, "U1")
+    line = next(mark for mark in source["marks"] if mark["kind"] == "fp_line")
+    x, y = line["start"]
+    design["artwork"] = [{"ref": "U1", "source": source["source"], "mark": line["mark"], "start": [x + 0.1, y]}]
+    board = tmp_path / "board.kicad_pcb"
+    pcb.generate_pcb(design, board)
+    assert "TraceArtwork:" in board.read_text()
+    assert c6_antenna_findings(design, board) == []
+
+
+@pytest.mark.kicad("KICAD10_FOOTPRINT_DIR")
+def test_stock_c6_antenna_preflight_accepts_native_rewrite(tmp_path):
+    from tracecad.sim.parity import c6_antenna_findings
+    from tracecad.worker import run_job
+
+    design = {"name": "c6", "width": 80, "height": 80, "layers": 2,
+              "components": [{**component(), "pins": {str(pin): "" for pin in range(1, 54)}}]}
+    source = tmp_path / "source"
+    source.mkdir()
+    findings = generate(design, source)
+    assert c6_antenna_findings(design, source / "board.kicad_pcb") == []
+    result = run_job(source, tmp_path / "output", "checks", findings)
+    assert result["status"] != "failed", result
+    assert c6_antenna_findings(design, tmp_path / "output" / "board.kicad_pcb") == []
+
+
 def test_modified_stock_c6_is_rejected_before_parsing(tmp_path, monkeypatch):
     root = tmp_path / "RF_Module.pretty"
     root.mkdir()

@@ -42,6 +42,8 @@ In the project footprint definition, give separate lands of one terminal the sam
 
 Trace accepts the exact KiCad 10.0.9 file for `RF_Module:ESP32-C6-MINI-1`, including its antenna keepout. Project footprints named `esp32-c6-mini-1` or that name with a hyphenated suffix get the keepout automatically. For other names, set `"antenna_keepout": "esp32-c6-mini-1"` in the footprint definition. Trace checks the positions of pin 1 and all nine lands of pin 49. Keep pads and drills clear of the antenna and verify placement against the maker’s drawing.
 
+Checks refuse a saved C6 board if its antenna rule area is missing or changed. Save a new revision and run checks again to regenerate the board.
+
 ## 5. Improve placement and routing
 
 Ask your agent to propose moves before it changes the layout:

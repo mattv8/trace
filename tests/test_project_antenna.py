@@ -34,6 +34,97 @@ def items(node, name):
     return [part for part in node if isinstance(part, list) and part and str(part[0]) == name]
 
 
+@pytest.mark.parametrize("change", ["missing", "polygon", "layer", "tracks"])
+def test_saved_c6_antenna_preflight_rejects_changes(tmp_path, change):
+    from tracecad.sim.parity import c6_antenna_findings
+
+    data = design()
+    path = tmp_path / "board"
+    pcb.write_board(data, path)
+    root = sexpdata.loads(path.read_text())
+    footprint = items(root, "footprint")[0]
+    zone = items(footprint, "zone")[0]
+    if change == "missing":
+        footprint.remove(zone)
+        data["project_footprints"]["c6"].pop("antenna_keepout")
+    elif change == "polygon":
+        items(items(items(zone, "polygon")[0], "pts")[0], "xy")[0][1] += 1
+    elif change == "layer":
+        items(zone, "layers")[0][1:] = ["F.Cu"]
+    else:
+        items(items(zone, "keepout")[0], "tracks")[0][1] = sexpdata.Symbol("allowed")
+    path.write_text(sexpdata.dumps(root))
+    findings = c6_antenna_findings(data, path)
+    assert findings and "save a new revision" in findings[0]["message"].lower()
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270, 37])
+def test_saved_c6_antenna_preflight_accepts_valid_board(tmp_path, rotation):
+    from tracecad.sim.parity import c6_antenna_findings
+
+    data = design(rotation)
+    path = tmp_path / "board"
+    pcb.write_board(data, path)
+    assert c6_antenna_findings(data, path) == []
+
+
+@pytest.mark.parametrize("identity", ["value", "mpn", "identifier", "field"])
+def test_saved_c6_antenna_preflight_detects_each_identity(tmp_path, identity):
+    from tracecad.sim.parity import c6_antenna_findings
+
+    data = design()
+    path = tmp_path / "board"
+    pcb.write_board(data, path)
+    root = sexpdata.loads(path.read_text())
+    footprint = items(root, "footprint")[0]
+    footprint.remove(items(footprint, "zone")[0])
+    path.write_text(sexpdata.dumps(root))
+    component = data["components"][0]
+    component["value"] = "other"
+    if identity != "field":
+        data["project_footprints"]["c6"].pop("antenna_keepout")
+    if identity == "value":
+        component["value"] = "ESP32-C6-MINI-1"
+    elif identity == "mpn":
+        component["mpn"] = "ESP32-C6-MINI-1"
+    elif identity == "identifier":
+        data["project_footprints"]["esp32-c6-mini-1"] = data["project_footprints"].pop("c6")
+        component["footprint"] = "Project:esp32-c6-mini-1"
+    assert c6_antenna_findings(data, path)
+
+
+def test_saved_antenna_preflight_ignores_unrelated_parts(tmp_path):
+    from tracecad.sim.parity import c6_antenna_findings
+
+    data = design(explicit=False)
+    data["components"][0]["value"] = "ESP32-C6-MINI-1U"
+    path = tmp_path / "board"
+    pcb.write_board(data, path)
+    assert c6_antenna_findings(data, path) == []
+
+
+@pytest.mark.kicad
+def test_native_checks_refuse_legacy_c6_without_antenna(tmp_path):
+    from tracecad.engine import generate
+    from tracecad.worker import run_job
+
+    data = design()
+    source = tmp_path / "source"
+    source.mkdir()
+    generated = generate(data, source)
+    data["project_footprints"]["c6"].pop("antenna_keepout")
+    (source / "design.json").write_text(json.dumps(data))
+    path = source / "board.kicad_pcb"
+    root = sexpdata.loads(path.read_text())
+    footprint = items(root, "footprint")[0]
+    footprint.remove(items(footprint, "zone")[0])
+    path.write_text(sexpdata.dumps(root))
+    result = run_job(source, tmp_path / "output", "checks", generated)
+    assert result["status"] == "failed"
+    assert any(f["code"] == "c6_antenna_unverified" and "save a new revision" in f["message"].lower()
+               for f in result["findings"])
+
+
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
 def test_project_zone_follows_placement(rotation):
     data = design(rotation)
