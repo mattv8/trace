@@ -412,8 +412,13 @@ def resolve(component: dict, binding: dict) -> dict:
         _check_exposed_ground_pad(component, pins, mapping, shared_pads)
     connected = {pad for pad, net in pins.items() if net}
     all_pads = [*mapping.values(), *(pad for pads in (shared_pads or {}).values() for pad in pads)]
-    if len(set(all_pads)) != len(all_pads) or set(all_pads) != connected:
-        raise ValueError("pin mapping must cover connected pads exactly")
+    optional = manifest.get("optional_open", ())
+    open_terminals = {terminal for terminal in optional if terminal in mapping and pins.get(mapping[terminal]) == ""}
+    open_pads = {mapping[terminal] for terminal in open_terminals}
+    if len(set(all_pads)) != len(all_pads) or set(all_pads) != connected | open_pads:
+        hint = ", ".join(f"{terminal} (pad {manifest['pin_map'][terminal]})" for terminal in optional)
+        raise ValueError("pin mapping must cover connected pads exactly"
+                         + (f"; only {hint} may be explicitly open" if hint else ""))
     if any(pins.get(pad) != pins.get(mapping[terminal])
            for terminal, extras in (shared_pads or {}).items() for pad in extras):
         raise ValueError("shared terminal pads must connect to the same net")
@@ -472,5 +477,8 @@ def resolve(component: dict, binding: dict) -> dict:
         DEVICES[name].validate(manifest["parameters"])
     if limits := binding.get("operating_limits"):
         check_names(limits, manifest)
+        for limit in limits:
+            if invalid := open_terminals.intersection(limit.split("-")):
+                raise ValueError(f"operating limit {limit}: {min(invalid)} is open")
         manifest["operating_limits"] = limits
     return manifest

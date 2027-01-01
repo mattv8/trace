@@ -312,6 +312,11 @@ def _inspect(design: dict, suite: DiagnosticSuiteSpec | None, diagnostic_suite_d
             continue
         terminals += count
         resolved[ref] = model
+        for terminal in model.get("optional_open", ()):
+            pad = binding["pin_map"][terminal]
+            if not component["pins"][pad]:
+                diagnostics.append({"code": "OPEN_TERMINAL", "ref": ref,
+                                    "message": f"{ref} pad {pad} ({terminal}) is open; no termination is simulated."})
         if not model["verified"]:
             unverified.append(ref)
         controls = model.get("control_pins") or inspect_efuse_controls(design, ref, component, binding, model)
@@ -424,7 +429,7 @@ def _compile(design: dict, settings: dict, suite: DiagnosticSuiteSpec | None = N
 def _compile_case(case: Case) -> tuple[dict, dict, dict]:
     bench, corner, compiled = _compile_bench(case)
     if case.purpose == "diagnostic":
-        compiled = {**compiled, "purpose": case.purpose, "diagnostic_suite_digest": case.diagnostic_suite_digest}
+        compiled.update(purpose=case.purpose, diagnostic_suite_digest=case.diagnostic_suite_digest)
     return bench, corner, compiled
 
 
@@ -491,13 +496,31 @@ def _device_provenance(design: dict, compiled: dict) -> dict:
     return provenance
 
 
-def _blocked(error: ValueError, info: dict) -> dict:
+def _blocked(error: ValueError, info: dict, design: dict | None = None) -> dict:
+    from .backends.ngspice import TimestepTooSmall
+
     message, notes = str(error)[:500], getattr(error, "__notes__", [])
+    detail = {}
+    if isinstance(error, TimestepTooSmall):
+        if error.time_s is not None:
+            detail["time_s"] = error.time_s
+            message += f" at {error.time_s:.9g} s"
+        net = getattr(error, "public_net", None)
+        if net is None and design is not None and error.node is not None:
+            from .connectivity import graph
+
+            try:
+                net = next((name for name, node in graph(design)["nodes"].items() if node == error.node), None)
+            except (ValueError, KeyError, TypeError):
+                net = None
+        if net is not None:
+            detail["net"] = net
+            message += f" near net {net}"
     code = message.partition(":")[0]
     return {"status": "unavailable", "engine": "none", "settings": {}, "axis": "s", "x": [],
             "events": [], "checks": [], "traces": [], "limitations": [message, *notes, LIMIT],
             "coverage": info["coverage"], "diagnostics": [*info["diagnostics"], {
-                "code": code if code.isupper() else "SIMULATION_ERROR", "message": message,
+                "code": code if code.isupper() else "SIMULATION_ERROR", "message": message, **detail,
                 **({"source": error.source} if isinstance(error, generator.Conflict) else {})}]}
 
 
@@ -563,6 +586,10 @@ def _with_notes(compiled: dict) -> Iterator[None]:
     except ArithmeticError as error:
         raise ValueError(str(error)) from error
     except ValueError as error:
+        from .backends.ngspice import TimestepTooSmall
+
+        if isinstance(error, TimestepTooSmall):
+            error.public_net = getattr(compiled, "node_nets", {}).get(error.node)
         # What the compiler noted often says why the solver stopped.
         for note in compiled.get("limitations", []):
             error.add_note(note)
@@ -678,7 +705,7 @@ def run(design: dict, settings: dict, allowance: Allowance | None = None, record
             _judged(design, settings, suite, diagnostic_suite_digest) if allowance is None
             else _judged_within(allowance, design, settings, record, suite, diagnostic_suite_digest))
     except ValueError as error:
-        return _blocked(error, info)
+        return _blocked(error, info, design)
     wave = verdict.wave
     limitations = [LIMIT, *compiled.get("limitations", []), *wave["limitations"]]
     limitations.extend(note for m in compiled["models"].values() for note in current_limitations(m))

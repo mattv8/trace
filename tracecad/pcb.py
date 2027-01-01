@@ -1,6 +1,7 @@
 """Generate a conservative KiCad PCB from local footprint libraries."""
 
 import copy
+import hashlib
 import itertools
 import math
 import os
@@ -16,7 +17,7 @@ from shapely.ops import unary_union
 
 from .kicad_libraries import EDGE_ESP, EDGE_USB, PCB_FORMAT_VERSION, edge_footprint
 from .multilayer import TWO_LAYERS, VIA_DRILL_MM, VIA_RADIUS_MM, route_multilayer
-from .project_footprints import footprint_node
+from .project_footprints import footprint_node, is_c6_mini_1
 from .routing import TRACE_WIDTH, Hole, pad_copper, route_nets
 from .sim.parasitics.kicad import rounded_box
 from .sim.parasitics.outlines import drawn, hole
@@ -25,6 +26,8 @@ S = sexpdata.Symbol
 UNUSABLE_FOOTPRINT = (OSError, ValueError, TypeError, IndexError, sexpdata.ExpectClosingBracket)
 MIN_PLANE_CUTOUT_MM = 0.5
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
+C6_FOOTPRINT = "RF_Module:ESP32-C6-MINI-1"
+C6_SHA256 = "b5f77eb87600c5b65a437d079beb3cf13b373769beb41f0cb8304ea0bd341e15"
 STOCK_MODEL = re.compile(
     r"^\$\{KICAD10_3DMODEL_DIR\}/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*"
     r"\.3dshapes/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*\.(?:wrl|step|stp)$",
@@ -73,7 +76,10 @@ def _footprint(component, project_footprints=None):
     path = Path(root) / (identifier[0] + ".pretty") / (identifier[1] + ".kicad_mod")
     if not path.resolve().is_relative_to(Path(root).resolve()):
         raise ValueError("Footprint path escapes library root")
-    node = sexpdata.loads(path.read_text())
+    data = path.read_bytes()
+    if component["footprint"] == C6_FOOTPRINT and hashlib.sha256(data).hexdigest() != C6_SHA256:
+        raise ValueError("The ESP32-C6-MINI-1 footprint is untrusted: its file differs from the pinned KiCad footprint")
+    node = sexpdata.loads(data.decode("utf-8"))
     if not isinstance(node, list) or not node or str(node[0]) != "footprint":
         raise ValueError("Not a KiCad footprint")
     return node
@@ -178,6 +184,11 @@ def _drilled_pad(pad, component, shape, center):
 
 def _prepare(component, project_footprints=None):
     node = copy.deepcopy(_footprint(component, project_footprints))
+    project = component["footprint"].startswith("Project:")
+    zones = [part for part in node if isinstance(part, list) and part and str(part[0]) == "zone"]
+    if (project and len(zones) != 1 and any(is_c6_mini_1(value) for value in (
+            component.get("mpn"), component.get("value"), component["footprint"].removeprefix("Project:")))):
+        raise ValueError("C6 project footprint requires the esp32-c6-mini-1 antenna keepout")
     layer = _item(node, "layer")
     if not layer or len(layer) < 2 or layer[1] != "F.Cu":
         raise ValueError("Only front-side footprints are supported")
@@ -185,7 +196,8 @@ def _prepare(component, project_footprints=None):
         if not isinstance(part, list) or not part:
             continue
         tag = str(part[0])
-        if tag == "group" or (tag == "zone" and component["footprint"] not in {"Espressif:ESP32-MINI-1", EDGE_ESP}):
+        if tag == "group" or (tag == "zone" and not project
+                              and component["footprint"] not in {"Espressif:ESP32-MINI-1", EDGE_ESP, C6_FOOTPRINT}):
             raise ValueError("Footprint contains unsupported copper or group geometry")
         if tag.startswith("fp_"):
             graphic_layer = _item(part, "layer")
@@ -199,6 +211,13 @@ def _prepare(component, project_footprints=None):
     if component.get("assembly") == "board-only" and pins != numbers:
         raise ValueError("A board-only feature must specify all numbered pads as pins")
     geometry = [_pad_geometry(pad, component) for pad in pads]
+    if project and zones:
+        area = _placed_keepout(zones[0], component)
+        for pad, (shape, center, _) in zip(pads, geometry):
+            if shape.intersects(area):
+                raise ValueError(f"Pad {pad[1]} intersects its antenna keepout")
+            if str(pad[2]) != "smd" and _drilled_pad(pad, component, shape, center)["hole"].placement_outline().intersects(area):
+                raise ValueError(f"Pad {pad[1]} drill intersects its antenna keepout")
     return node, pads, geometry
 
 

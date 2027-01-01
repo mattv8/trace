@@ -20,11 +20,25 @@ _SRP = "Bourns SRP7028A REV. 11/26, https://www.bourns.com/docs/Product-Datashee
 _SUP = "TI TLV803E datasheet SLVSES2J, https://www.ti.com/lit/ds/symlink/tlv803e.pdf"
 _SENSE = "TI TPS3808G01 sections 6.5–6.6, https://www.ti.com/lit/ds/symlink/tps3808.pdf"
 _TPS3890 = "TI TPS3890 datasheet SLVSD65A, https://www.ti.com/lit/ds/symlink/tps3890.pdf"
+_TPS63802 = "TI TPS63802 datasheet SLVSEU9D, https://www.ti.com/lit/ds/symlink/tps63802.pdf"
 _SHUNT = "Nexperia PMZ290UNE static characteristics, https://assets.nexperia.com/documents/data-sheet/PMZ290UNE.pdf"
 RC_SOURCE = "Yageo RC_L series datasheet V.14, https://yageogroup.com/content/Resource%20Library/Datasheet/PYU-RC_GROUP_51_ROHS_L.pdf"
 _FUSE = "Littelfuse 466 series datasheet rev. 06/21/23, https://www.littelfuse.com/assetdocs/fuse-466-datasheet?assetguid=dbe9bcd7-6072-4adf-bf5b-d33e52a6b90f"
 
 PARTS: dict[str, dict[str, Limit]] = {
+    "TPS63802DLAR": {
+        "input_voltage": Limit(1.3, None, 5.5, "V", f"{_TPS63802} §8.3, above 1.8 V until PG"),
+        "output_voltage": Limit(1.8, None, 5.2, "V", f"{_TPS63802} §8.3"),
+        "inductance": Limit(0.37e-6, 0.47e-6, 0.57e-6, "H", f"{_TPS63802} §8.3, effective"),
+        "reference": Limit(0.495, 0.5, 0.505, "V", f"{_TPS63802} §8.5, PWM"),
+        "enable": Limit(1.07, 1.1, 1.13, "V", f"{_TPS63802} §8.5, rising"),
+        "enable_delay": Limit(None, 321e-6, None, "s", f"{_TPS63802} §8.5, 3.6 V to 3.3 V at 25 °C"),
+        "quiescent": Limit(None, 11e-6, None, "A", f"{_TPS63802} §8.5, idle at 3.6 V, 25 °C"),
+        "buck_peak": Limit(None, 3.8, None, "A", f"{_TPS63802} §8.5"),
+        "boost_peak": Limit(4, 5, 5.75, "A", f"{_TPS63802} §8.5, VIN ≥ 2.5 V"),
+        "pg_rising": Limit(None, 0.95, None, "ratio", f"{_TPS63802} §8.5"),
+        "pg_falling": Limit(None, 0.90, None, "ratio", f"{_TPS63802} §8.5"),
+    },
     "TPS22950C": {
         "current_at_19k2": Limit(0.034, 0.050, 0.066, "A", _SWITCH),
         "input_voltage": Limit(1.8, None, 5.5, "V", _SWITCH),
@@ -157,6 +171,9 @@ PARTS: dict[str, dict[str, Limit]] = {
 }
 
 PART_ASSUMPTIONS: dict[str, Assumption] = {
+    "tps63802_current_gain": Assumption(0.7, 0.7, 0.7, "ohm", "Assumed bridge current-loop gain for an averaged 0.47 µH stage."),
+    "tps63802_feedback_gain": Assumption(240, 240, 240, "A/V", "Finite proportional gain; loaded output has a static error."),
+    "tps63802_current_ramp": Assumption(224e-6, 224e-6, 224e-6, "s", "Use TI's typical time to PG at 3.5 A as a ramp scale only."),
     "tps3890_assertion_delay": Assumption(8e-6, 18e-6, 18e-6, "s", (
         "Fixed delay and minimum dip duration; the 5.5 V and 3.3 V typical delays in SLVSD65A section 7.6 "
         "bound the adjustment, not the device timing.")),

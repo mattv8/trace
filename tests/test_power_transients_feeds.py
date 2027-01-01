@@ -65,6 +65,10 @@ def _at_time_zero(design: dict) -> dict[str, float]:
 
 def _surroundings(kind: str) -> list[tuple[str, dict[str, str]]]:
     """Terminals that may feed a net, each with combinations of rails for the others."""
+    if kind == "tps63802":
+        # The two bridge pins and FB need the inductor and divider, not arbitrary rails.
+        return [(output, {"vin": "P5", "en": en, "mode": mode})
+                for output in ("vout", "pg") for en, mode in product(("P5", "GND"), repeat=2)]
     terminals, chosen = models.inspect(kind)["terminals"], []
 
     def classify(rails, others, output):
@@ -114,6 +118,18 @@ def _surroundings(kind: str) -> list[tuple[str, dict[str, str]]]:
 
 def _cell(kind: str, output: str, around: dict[str, str], net: str) -> tuple[dict, dict]:
     """The part with its output at the net. A converter comes with its coil and output, whose voltage a start has to declare."""
+    if kind == "tps63802":
+        out = net if output == "vout" else f"V{net}"
+        pg = net if output == "pg" else f"PG{net}"
+        left, right, fb = f"LEFT{net}", f"RIGHT{net}", f"FB{net}"
+        return {
+            f"U{net}": part(kind, **around, vout=out, pg=pg, l1=left, l2=right, fb=fb, gnd="GND", agnd="GND"),
+            f"Lcoil{net}": part("inductor", "0.47uH", p=left, n=right),
+            f"Rtop{net}": part("resistor", "295k", p=out, n=fb),
+            f"Rbottom{net}": part("resistor", "50k", p=fb, n="GND"),
+            f"Rpg{net}": part("resistor", "100k", p=pg, n=out),
+            f"Cload{net}": part("capacitor", "22uF", p=out, n="GND"),
+        }, {out: 0.0}
     nets, parts = {output: net}, {}
     for terminal, rail in around.items():
         # No junction or output of a chip sits on an ideal rail.

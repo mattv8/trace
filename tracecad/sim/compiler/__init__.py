@@ -29,6 +29,12 @@ class Assembly:
     source_names: dict[str, str]
 
 
+class Compiled(dict):
+    """Circuit content with transient, non-serialized solver-node provenance."""
+
+    node_nets: dict[str, str]
+
+
 def _device(part: Element, index: int, fault: str | None, **context) -> list[str]:
     kind, pins, params = part.kind, part.nodes, part.parameters
     nodes = " ".join(map(str, pins))
@@ -178,6 +184,10 @@ def _attach(design: dict, bench: dict, nodes: dict, pins: dict) -> tuple[dict, d
 def _check_islands(parts: list[Element], bench: dict, nodes: dict, faults: dict,
                    links: list[tuple[str, str]] = (), scales: dict | None = None) -> None:
     adjacent = {node: set() for node in (*nodes.values(), *(node for link in links for node in link))}
+    for part in parts:
+        for terminal in part.manifest.get("optional_open", ()):
+            node = part.nodes[part.manifest["terminals"].index(terminal)]
+            adjacent.setdefault(node, set())
     for a, b in links:
         adjacent[a].add(b)
         adjacent[b].add(a)
@@ -226,8 +236,21 @@ def emit_part(assembly: Assembly, index: int, part: Element) -> list[str]:
     return _device(part, index, assembly.faults.get(part.ref), **assembly.contexts[index])
 
 
+def _driven_nodes(design: dict, bench: dict, connectivity: dict) -> set[str]:
+    """Include connections that mixed-signal lowering will add after analog compilation."""
+    nets = {item[key] for kind in ("sources", "loads", "pads") for item in bench.get(kind, ())
+            for key in ("net", "return_net", "supply_net") if key in item}
+    for gate in (bench.get("digital") or {}).get("gates", ()):
+        ref = gate["ref"]
+        mapping = design["simulation_spec"]["bindings"][ref]["pin_map"]
+        # The output resistor and delay capacitor pass current between OUT and VN.
+        nets.update(connectivity["pads"][ref][mapping[role]] for role in ("out", "vn") if role in mapping)
+    return {node for net, node in connectivity["nodes"].items() if net in nets}
+
+
 def assemble(design: dict, bench: dict, corner: dict) -> Assembly:
-    nodes = graph(design)["nodes"]
+    connectivity = graph(design)
+    nodes = connectivity["nodes"]
     joined = resolve_elements(design, corner)
     wiring = _wire(design, joined, nodes, corner, bench)
     parts = wiring.parts
@@ -235,9 +258,14 @@ def assemble(design: dict, bench: dict, corner: dict) -> Assembly:
     models = {part.ref: part.manifest for part in parts}
     start = DeclaredStart(joined, bench, corner, nodes) if bench.get("initial_v") else None
     lines, decides, contexts = ["Trace electrical analysis"], {}, []
+    driven = None
     for index, part in enumerate(parts):
         if part.kind in DEVICES and bench["analysis"] not in part.manifest["effects"]:
             raise ValueError(f"UNSUPPORTED: {part.ref}: device does not support this analysis")
+        if check := getattr(DEVICES.get(part.kind), "validate_drives", None):
+            if driven is None:
+                driven = _driven_nodes(design, bench, connectivity)
+            check(joined[index], driven)
         # Neighbours share a net, whatever wiring lies between their pads.
         surroundings = start.surroundings(joined[index]) if start else corner
         contexts.append(_context(joined[index], joined, surroundings))
@@ -269,8 +297,9 @@ def assemble(design: dict, bench: dict, corner: dict) -> Assembly:
         raise ValueError("BUDGET: invalid or excessive deck")
     limitations = [*wiring.limitations, *assumptions(bench, corner), *tolerances, *coarse(bench, decides), *(start.notes() if start else []),
                    *(["Short faults use 1 µΩ."] if "short" in faults.values() else [])]
-    compiled = {"deck": deck, "vectors": vectors, "models": models, "nodes": nodes,
-                "private": any(m["private"] for m in models.values()), "limitations": limitations}
+    compiled = Compiled(deck=deck, vectors=vectors, models=models, nodes=nodes,
+                        private=any(m["private"] for m in models.values()), limitations=limitations)
+    compiled.node_nets = {**{node: net for net, node in nodes.items()}, **wiring.node_nets}
     # Only circuits with range checks carry these keys, so the digests of all others stay the same.
     if guards:
         compiled["guards"] = guards

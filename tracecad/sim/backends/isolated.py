@@ -65,7 +65,8 @@ def solve(deck: str, columns: list[str], folder: Path, course: Course, take: Cal
         raise
     if code == _KILLED:
         raise course.ended("MEMORY")
-    ngspice.refuse_failed(code, output.printed.found | output.errors.found, _FAILED)
+    detail = output.printed.diagnostic or output.errors.diagnostic
+    ngspice.refuse_failed(code, output.printed.found | output.errors.found, _FAILED, detail)
     return output.plot(), output.version()
 
 

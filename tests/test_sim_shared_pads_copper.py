@@ -27,6 +27,7 @@ def test_pad_currents_are_shared_and_balance(design):
         nets_by_pad={("U1", "3"): "V", ("U1", "4"): "V", ("J1", "1"): "V"},
         case=SimpleNamespace(design=design), parts=[body, other], shunts=[],
         _terminals={"U1": ["in"], "J1": ["out"]},
+        _open_pads=set(),
         _shunt_pads=lambda: (),
     )
     balance = SimpleNamespace(knows=lambda body, position: True, end=lambda body, position: body.name)

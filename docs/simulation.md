@@ -49,8 +49,11 @@ coverage counts requirements with assertions, including failing assertions.
 without any other message, and the version that cures it. Remove the binding's
 `digest` to use the current version, and check your results again.
 An unavailable run has no usable measurements. `CONVERGENCE: Timestep too
-small` means ngspice stopped before it could solve the transient. Even if it
-wrote samples, Lab returns no waveform or checks for that run. For a completed
+small` means ngspice stopped before it could solve the transient. The
+diagnostic can include `time_s` and, for a solver node that maps to a public
+circuit net, `net`. Inspect transitions around that time; the cause can be
+elsewhere. Even if ngspice wrote samples, Lab returns no waveform or checks
+for that run. For a completed
 run, checks use the full solver waveform; the chart may show fewer points.
 A long record keeps 2,000 samples evenly spaced by row number, and when the report
 size allows it, the lowest and highest sample of each trace in up to 1,500 stretches.
@@ -214,6 +217,21 @@ returns remain separate. `components[].pins` maps physical pads to nets;
 an empty net means intentional no-connect. Each binding's `pin_map` maps
 model terminal names to pad strings and covers connected pads exactly once.
 Component reference prefixes do not select models.
+
+For separate copper lands of the same numbered terminal, list the number
+once in `pin_map`. A `driver_group` in sourced pin roles groups distinct
+output pins for [contention checks](content/checks.md). Keep both pins in the model. BQ24074 OUT pins
+10 and 11, for instance, still map to `out` and `out2`.
+
+`optional_open` in `model_inspect` lists terminals that may have an empty
+net. For BQ24074 v2, retain `"iterm": "15"` and explicitly set pin 15 to
+`""` for [TI's internal default](https://www.ti.com/lit/ds/symlink/bq24074.pdf)
+(SLUS810N §9.3.5.2). The solver gives the terminal a private node and a
+1 GΩ numerical bleed. There is no new PCB connection or recorded pad current.
+Trace refuses `operating_limits` naming an open terminal. Termination
+behavior remains outside the model.
+Pinned v1 bindings still require a connected ITERM. To change versions,
+inspect the current mapping and reapply the binding without the old digest.
 
 | Model ID | Terminals | Behavior |
 |---|---|---|
@@ -532,8 +550,9 @@ Use `model_search` with the exact MPN, then inspect `pin_map`, `currents`,
 models require the listed device's MPN, footprint and package pad mapping.
 `buck_averaged`, `buck_switching`, `power_mux`, `thermal_fuse` and `tvs`
 describe no product and accept any pads.
-The models support `op` and `tran`. Averaged converters also support `ac`,
-switching converters only `tran`. Their digests cover the model version,
+Most models support `op` and `tran`. The averaged step-down converters also
+support `ac`. The switching converters and `tps63802` support only `tran`.
+Their digests cover the model version,
 default parameters, pinout, limitations and source records. The compiled
 digest also covers the emitted circuit, including overrides.
 
@@ -559,10 +578,12 @@ always refused.
 | `fuse0466`, `thermal_fuse` | `fuse` | Heats, cools and opens once; forced open/short. States `melting`, `temperature` and `opened` |
 | `lmr36510a`, `buck_averaged` | `input`, `inductor` | Averaged step-down converter: losses, dropout, start-up and loop response. Needs one inductor at the switch pin |
 | `lmr36510a_switching`, `buck_switching` | `input`, `inductor` | The same converters pulse by pulse, for short windows: ripple, peak current and input current edges |
+| `tps63802` | `input`, `output` | [Averaged buck-boost supply](tps63802.md) with an external inductor, feedback divider and open-drain PG. Requires manufacturer `Texas Instruments`. |
 | `tps2116`, `power_mux` | `primary`, `secondary` | [Two-input supply selection](power-mux.md) with a gap between the inputs, hysteresis, reverse blocking and cold start |
 | `tps3808g01` | `sink` | Adjustable supervisor with CT open and MR tied to VDD. Ignores short dips as its datasheet curve says; a longer one restarts the whole release delay |
 | `tps389001dser` | `sink` | [Adjustable supervisor](#check-a-tps389001dser-reset) with separate SENSE, manual reset, external timing capacitor and open-drain RESET |
 | `ap2112` | `output` | Load-dependent dropout and shutdown discharge |
+| `bq24074` | `input`, `battery` | [USB power path](usb-charging.md); positive battery current charges the cell. Version 2 permits open ITERM and smooths the transition at 1.8 V BAT. |
 | `tlv803ea29` | `sink` | Fixed reset threshold with hysteresis. Ignores short dips as its datasheet curve says; a longer one restarts the whole release delay |
 
 For example, `{"id":"button","kind":"device_current","ref":"K1","observable":"contact"}`

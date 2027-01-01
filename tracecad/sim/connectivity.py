@@ -1,6 +1,6 @@
 """Deterministic electrical connectivity and resolved model elements."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,7 @@ class Wiring:
     pins: dict[tuple[str, str], str]
     links: list[tuple[str, str]]
     limitations: list[str]
+    node_nets: dict[str, str] = field(default_factory=dict)
 
 
 def graph(design: dict) -> dict:
@@ -83,7 +84,8 @@ def resolve_elements(design: dict, corner: dict) -> list[Element]:
                 nodes = ()
             else:
                 nodes = tuple(
-                    connectivity["nodes"][connectivity["pads"][ref][binding["pin_map"][terminal]]]
+                    connectivity["nodes"][net] if (net := connectivity["pads"][ref][binding["pin_map"][terminal]])
+                    else f"open{ref.encode().hex()}z{terminal.encode().hex()}"
                     for terminal in manifest["terminals"]
                 )
         except (KeyError, ValueError) as exc:

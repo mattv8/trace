@@ -69,7 +69,7 @@ def test_native_node_roundtrip_and_geometry(definition):
     (("outline", "x"), 2), (("pads", 0, "x"), 3),
     (("pads", 0, "number"), "bad/path"), (("pads", 0, "shape"), "roundrect"),
     (("pads", 0, "width"), 2), (("pads", 1, "drill"), 1.1),
-    (("pads", 1, "drill"), 0), (("pads", 1, "number"), "1"),
+    (("pads", 1, "drill"), 0),
     (("pads",), []),
     (("outline", "file"), "other.kicad_mod"), (("path",), "/tmp/a"),
 ])

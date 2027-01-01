@@ -30,7 +30,7 @@ from .manufacturing import qualify
 from .pad_spacing import pad_spacing_findings
 from .sim import host
 from .sim.parasitics.board_check import board_findings
-from .sim.parity import board_parity, manufacturing_parity
+from .sim.parity import board_parity, c6_antenna_findings, manufacturing_parity
 
 logger = logging.getLogger(__name__)
 KICAD_LOCK = "kicad.lock"
@@ -699,7 +699,6 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
             layers = design.get("layers", 2)
             if not isinstance(layers, int) or isinstance(layers, bool) or layers < 2 or layers > 32 or layers % 2:
                 raise ValueError("invalid copper layer count")
-            prepare_libraries(work)
             job = _Job(str(Path(executable).resolve()), work, artifacts)
             job.findings.extend(generation_findings or [])
             if any(finding.get("severity") == "error" for finding in job.findings):
@@ -710,12 +709,24 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
             parity = manufacturing_parity if has_board_only else board_parity
             check_parity = has_board_only or design.get("simulation_spec") is not None
             board_path = work / "board.kicad_pcb"
+            antenna_findings = c6_antenna_findings(design, board_path)
+            job.findings.extend(antenna_findings)
+            if antenna_findings:
+                job.failed = True
+            else:
+                prepare_libraries(work)
             parity_findings = parity(design, board_path) if check_parity else []
             job.findings.extend(parity_findings)
             if any(finding["severity"] == "error" for finding in parity_findings):
                 job.failed = True
-            if not any(finding["code"].endswith("_parity_unavailable") for finding in parity_findings):
+            if not antenna_findings and not any(finding["code"].endswith("_parity_unavailable") for finding in parity_findings):
                 job.checks()
+            if job.board_filled:
+                antenna_findings = c6_antenna_findings(design, board_path)
+                job.findings.extend(antenna_findings)
+                if antenna_findings:
+                    job.failed = True
+                    job.board_filled = False
             if check_parity and job.board_filled:
                 for finding in parity(design, board_path):
                     if finding not in job.findings:

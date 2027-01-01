@@ -38,6 +38,7 @@ if loaded:
         ("aqy212sx", "AQY212S"),
         ("lmr36510a", "LMR36510A"),
         ("tps2116", "TPS2116"),
+        ("tps63802", "TPS63802DLAR"),
         ("ap2112", "AP2112K-3.3"),
         ("ss110", "SS110"),
         ("smaj33a", "SMAJ33A"),
@@ -50,6 +51,7 @@ def test_lookup_preserves_sourced_facts_and_assumptions(model, part):
     expected_assumptions = {
         "lmr36510a": {"buck_efficiency", "buck_current_loop_gain", "buck_proportional_gain", "buck_integral_gain"},
         "tps2116": {"mux_priority_hysteresis"},
+        "tps63802": {"tps63802_current_gain", "tps63802_feedback_gain", "tps63802_current_ramp"},
         "ap2112": {"ldo_current_limit"},
         "smaj33a": {"tvs_dynamic_resistance"},
     }

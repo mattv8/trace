@@ -2,6 +2,7 @@
 
 import math
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Literal
 
@@ -10,6 +11,7 @@ import sexpdata
 SHOWN_DIFFERENCES = 5
 SHOWN_PADS = 30
 UNLISTED_PADS = "unlisted_pads"
+_REVIEWED_C6 = "RF_Module:ESP32-C6-MINI-1"
 
 
 def _children(node, tag):
@@ -87,7 +89,7 @@ def _unlisted_pads(ref: str, pads: list[str]) -> dict:
                        "give each an empty net if that is intended."}
 
 
-def _board_only_differences(component: dict, footprint: list) -> list[str]:
+def _placement_differences(component: dict, footprint: list) -> list[str]:
     ref = component["ref"]
     differences = []
     if footprint[1] != component["footprint"]:
@@ -108,6 +110,91 @@ def _board_only_differences(component: dict, footprint: list) -> list[str]:
     return differences
 
 
+def _geometry_value(value):
+    if isinstance(value, list):
+        return tuple(_geometry_value(item) for item in value)
+    if isinstance(value, (int, float)):
+        return round(float(value), 6)
+    return str(value)
+
+
+def _land_signature(pad: list, rotation: float) -> tuple:
+    if len(pad) < 4:
+        raise ValueError("invalid pad")
+    metadata = {"net", "uuid", "tstamp", "property", "pinfunction", "pintype", "zone_connect",
+                "solder_mask_margin", "solder_paste_margin", "solder_paste_margin_ratio"}
+    geometry = []
+    for item in pad[4:]:
+        if not isinstance(item, list) or not item:
+            raise ValueError("invalid pad geometry")
+        tag = str(item[0])
+        if tag not in metadata:
+            if tag == "at":
+                if len(item) not in (3, 4):
+                    raise ValueError("invalid pad position")
+                angle = float(item[3]) if len(item) == 4 else 0
+                geometry.append((tag, round(float(item[1]), 6), round(float(item[2]), 6),
+                                 round((angle + rotation) % 360, 6)))
+            elif tag == "layers":
+                geometry.append((tag, tuple(sorted(map(str, item[1:])))))
+            else:
+                geometry.append((tag, _geometry_value(item[1:])))
+    return (str(pad[2]), str(pad[3]), tuple(sorted(geometry)))
+
+
+def _reviewed_c6_lands() -> Counter:
+    # KiCad 10.0.9, SHA-256 b5f77eb87600c5b65a437d079beb3cf13b373769beb41f0cb8304ea0bd341e15.
+    lands = []
+    for x in (-1.975, 0, 1.975):
+        for y in (-1.975, 0, 1.975):
+            chamfered = x == y == -1.975
+            pad = ["pad", "49", "smd", "roundrect" if chamfered else "rect",
+                   ["at", x, y], ["size", 1.45, 1.45], ["layers", "F.Cu", "F.Mask", "F.Paste"],
+                   *([["roundrect_rratio", 0], ["chamfer_ratio", 0.41],
+                      ["chamfer", "top_left"]] if chamfered else [])]
+            lands.append(_land_signature(pad, 0))
+    return Counter(lands)
+
+
+def _shared_land_differences(design: dict, root: list) -> list[str]:
+    from tracecad.project_footprints import footprint_node
+
+    definitions = design.get("project_footprints") or {}
+    components = {part["ref"]: part for part in design["components"]}
+    differences = []
+    for footprint in _children(root, "footprint"):
+        ref = _reference(footprint)
+        component = components.get(ref, {})
+        identifier = component.get("footprint", "")
+        if identifier == _REVIEWED_C6:
+            rotation = float(component.get("rotation", 0))
+            actual = Counter(_land_signature(pad, rotation) for pad in _children(footprint, "pad")
+                             if len(pad) > 1 and pad[1] == "49")
+            if actual != _reviewed_c6_lands():
+                differences.append(f"{ref}.49 has different physical lands")
+            continue
+        if not identifier.startswith("Project:"):
+            continue
+        name = identifier.removeprefix("Project:")
+        if name not in definitions:
+            continue
+        source = footprint_node(name, definitions[name])
+        pads = _children(source, "pad")
+        actual = _children(footprint, "pad")
+        counts = Counter(pad[1] for pad in pads)
+        counts |= Counter(pad[1] for pad in actual if len(pad) > 1 and pad[1])
+        shared = {number for number, count in counts.items() if count > 1}
+        if not shared:
+            continue
+        rotation = float(component.get("rotation", 0))
+        for number in shared:
+            wanted = Counter(_land_signature(pad, 0) for pad in pads if pad[1] == number)
+            found = Counter(_land_signature(pad, rotation) for pad in actual if pad[1] == number)
+            if wanted != found:
+                differences.append(f"{ref}.{number} has different physical lands")
+    return differences
+
+
 def _compare(expected: dict[str, dict[str, str]], root: list, board_only: dict[str, dict]) -> tuple[list[str], list[dict]]:
     """Compare connections, and compare placement for features that have no position-file row."""
     nets = _net_table(root)
@@ -122,7 +209,7 @@ def _compare(expected: dict[str, dict[str, str]], root: list, board_only: dict[s
             continue
         seen[ref] = set()
         if ref in board_only:
-            differences.extend(_board_only_differences(board_only[ref], footprint))
+            differences.extend(_placement_differences(board_only[ref], footprint))
         for pad in _children(footprint, "pad"):
             if len(pad) < 2 or not isinstance(pad[1], str):
                 raise ValueError("invalid pad")
@@ -169,6 +256,81 @@ def board_parity(design: dict, board: Path) -> list[dict]:
     return _board_parity(design, board, "simulation")
 
 
+def c6_antenna_findings(design: dict, board: Path) -> list[dict]:
+    """Check the saved board's C6 rule areas, including after KiCad rewrites."""
+    from tracecad.project_footprints import is_c6_mini_1
+
+    definitions = design.get("project_footprints") or {}
+    parts = []
+    for component in design.get("components", []):
+        identifier = component.get("footprint", "")
+        name = identifier.removeprefix("Project:")
+        definition = definitions.get(name, {}) if identifier.startswith("Project:") else {}
+        if (identifier == _REVIEWED_C6 or definition.get("antenna_keepout") == "esp32-c6-mini-1"
+                or any(is_c6_mini_1(value) for value in (component.get("value"), component.get("mpn"), name))):
+            parts.append((component, definition))
+    if not parts:
+        return []
+    from shapely import affinity
+    from shapely.geometry import Polygon, box
+
+    from tracecad.artwork import adjusted_footprint, edits_by_ref
+    from tracecad.pcb import _placed_keepout
+    from tracecad.project_footprints import ProjectFootprint, _c6_antenna_zone
+
+    try:
+        root = sexpdata.loads(board.read_text())
+        footprints = _children(root, "footprint")
+        artwork = edits_by_ref(design)
+        for component, definition in parts:
+            ref = component["ref"]
+            matches = [item for item in footprints if _reference(item) == ref]
+            if len(matches) != 1:
+                raise ValueError("missing footprint")
+            footprint = matches[0]
+            placed = component
+            if ref in artwork:
+                identifier, _ = adjusted_footprint(component, artwork[ref], definitions)
+                placed = {**component, "footprint": identifier}
+            if _placement_differences(placed, footprint):
+                raise ValueError("changed placement")
+            zones = _children(footprint, "zone")
+            if len(zones) != 1:
+                raise ValueError("missing rule area")
+            zone = zones[0]
+            layer_nodes = _children(zone, "layers")
+            layers = set(map(str, layer_nodes[0][1:])) if len(layer_nodes) == 1 else set()
+            required = {"F.Cu", "B.Cu", *(f"In{i}.Cu" for i in range(1, int(design.get("layers", 2)) - 1))}
+            if "*.Cu" not in layers and not required <= layers:
+                raise ValueError("incomplete copper layers")
+            rules = _children(zone, "keepout")
+            if len(rules) != 1 or any(
+                len(rows := _children(rules[0], kind)) != 1 or list(map(str, rows[0][1:])) != ["not_allowed"]
+                for kind in ("tracks", "vias", "pads", "copperpour", "footprints")
+            ):
+                raise ValueError("incomplete keepout rules")
+            polygons = _children(zone, "polygon")
+            if len(polygons) != 1 or len(points := _children(polygons[0], "pts")) != 1:
+                raise ValueError("unsupported polygon")
+            vertices = _children(points[0], "xy")
+            if len(vertices) != 4 or any(len(point) != 3 for point in vertices):
+                raise ValueError("unsupported polygon")
+            actual = Polygon([(float(point[1]), float(point[2])) for point in vertices])
+            if component["footprint"] == _REVIEWED_C6:
+                expected = affinity.translate(affinity.rotate(box(-21.6, -26, 21.6, -5.6),
+                                                               float(component.get("rotation", 0)), origin=(0, 0)),
+                                              float(component["x"]), float(component["y"]))
+            else:
+                expected = _placed_keepout(_c6_antenna_zone(ProjectFootprint.model_validate(definition)), component)
+            if not actual.is_valid or actual.hausdorff_distance(expected) > 2e-6:
+                raise ValueError("changed antenna geometry")
+    except (OSError, UnicodeError, ValueError, TypeError, KeyError, IndexError,
+            sexpdata.ExpectClosingBracket, sexpdata.ExpectNothing):
+        return [{"severity": "error", "code": "c6_antenna_unverified",
+                 "message": "C6 antenna protection could not be verified; save a new revision and rerun checks."}]
+    return []
+
+
 def manufacturing_parity(design: dict, board: Path) -> list[dict]:
     """Verify connectivity and placement of board-only features against the design."""
     return _board_parity(design, board, "manufacturing")
@@ -182,6 +344,7 @@ def _board_parity(design: dict, board: Path, purpose: Literal["simulation", "man
         board_only = {part["ref"]: part for part in design["components"]
                       if part.get("assembly") == "board-only"} if purpose == "manufacturing" else {}
         differences, unlisted = _compare(_design_pins(design), root, board_only)
+        differences.extend(_shared_land_differences(design, root))
     except (OSError, UnicodeError, ValueError, TypeError, KeyError, IndexError,
             sexpdata.ExpectClosingBracket, sexpdata.ExpectNothing):
         return [{"severity": "error", "code": f"{purpose}_parity_unavailable",

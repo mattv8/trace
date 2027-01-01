@@ -64,6 +64,60 @@ def power_transition_design(late_dip=False):
                                 "requirements": {"rail": "Rail timing is within bounds."}, "testbenches": [bench]}}
 
 
+@pytest.mark.parametrize("within", [False, True])
+def test_convergence_report_maps_only_public_solver_nodes(tmp_path, monkeypatch, within):
+    def fail(*args, **kwargs):
+        raise ngspice.TimestepTooSmall({"time_s": 0.00394, "node": "1"})
+
+    monkeypatch.setattr(service, "_judged_within" if within else "_judged", fail)
+    allowance = Allowed(tmp_path) if within else None
+    report = service.run(power_transition_design(), SETTINGS, allowance=allowance)
+    diagnostic = report["diagnostics"][-1]
+    assert report["status"] == "unavailable"
+    assert diagnostic["time_s"] == pytest.approx(0.00394)
+    assert diagnostic["net"] == "N1"
+    assert "node" not in diagnostic
+
+
+def test_convergence_report_omits_unmapped_private_node(monkeypatch):
+    def fail(*args, **kwargs):
+        raise ngspice._failure(b'Timestep too small; time = 0.00394, trouble with node "999999999"')
+
+    monkeypatch.setattr(service, "_judged", fail)
+    report = service.run(power_transition_design(), SETTINGS)
+    assert "net" not in report["diagnostics"][-1]
+    assert "999999999" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("within", [False, True])
+def test_convergence_report_maps_compiled_split_pad_node(tmp_path, monkeypatch, within):
+    import re
+
+    from test_interconnect import PROBES, _circuit
+
+    design = _circuit({"analysis": "tran", "duration_s": 1e-6, "step_s": 1e-8, "probes": PROBES,
+                       "sources": [{"id": "s", "net": "OUT", "kind": "dc", "value": 1.0}]})
+    compiled = service._compile(design, {})[2]
+    assert service._hash(compiled) == service._hash(dict(compiled))
+    assert "node_nets" not in json.dumps(compiled)
+
+    def fail(_executable, deck, *args, **kwargs):
+        node = re.search(r"(?m)^rx1 (\d+) 0 ", deck).group(1)
+        assert node != "1"
+        raise ngspice._failure(f'Timestep too small; time = 0.0000005, trouble with node "{node}"\n'.encode())
+
+    if within:
+        from tracecad.sim import metered
+
+        monkeypatch.setattr(metered._Solver, "_solve", fail)
+    else:
+        monkeypatch.setattr(ngspice, "_execute", fail)
+    report = service.run(design, {}, allowance=Allowed(tmp_path) if within else None)
+    assert report["status"] == "unavailable"
+    assert report["diagnostics"][-1]["net"] == "OUT"
+    assert report["diagnostics"][-1]["time_s"] == pytest.approx(0.0000005)
+
+
 def test_ten_probe_fine_step_transient_passes_lab_and_qualification_with_identical_verdicts(tmp_path, monkeypatch):
     design = power_transition_design()
     monkeypatch.setattr(ngspice, "TIMEOUT_SECONDS", ngspice.MAX_TIMEOUT_SECONDS)

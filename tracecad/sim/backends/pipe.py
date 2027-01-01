@@ -16,6 +16,7 @@ what was reached, and at last one with `end`, which is "solver" or "disk".
 
 import errno
 import json
+import math
 import os
 import platform
 import re
@@ -37,6 +38,28 @@ _TAKEN = b"~\r"
 _ONE_TAKEN = re.compile(rb"(?:~\r)+")
 _POINTS = re.compile(rb"(?m)^(No\. Points: *)\d+ *$")
 _POINTS_DIGITS = 20
+_TIMESTEP_DETAIL = re.compile(
+    rb'(?i)\btimestep too small\b[^\r\n]{0,512}'
+)
+_FAILURE_TIME = re.compile(rb'(?i)\btime\s*=\s*([+0-9.eE-]{1,32})(?=[ \t]*[,;\r\n])')
+_FAILURE_NODE = re.compile(rb'(?i)\btrouble with node\s+["\']([0-9]{1,9})["\']')
+
+
+def timestep_detail(text: bytes) -> dict:
+    """Extract bounded public-node candidates, never solver text."""
+    match = _TIMESTEP_DETAIL.search(text)
+    if not match:
+        return {}
+    line = text[match.start():min(len(text), match.end() + 1)]
+    detail = {}
+    if found := _FAILURE_TIME.search(line):
+        with suppress(ValueError, OverflowError):
+            value = float(found[1])
+            if math.isfinite(value) and 0 <= value <= 1e9:
+                detail["time_s"] = value
+    if found := _FAILURE_NODE.search(line):
+        detail["node"] = found[1].decode("ascii")
+    return detail
 
 
 def spice_number(text: str, fused: bool = platform.machine() in ("arm64", "aarch64")) -> float:
@@ -216,6 +239,7 @@ class Messages:
 
     def __init__(self, patterns: dict[str, str]) -> None:
         self.place, self.found = None, set()
+        self.diagnostic = {}
         self._patterns = {name: re.compile(pattern.encode("latin-1")) for name, pattern in patterns.items()}
         self._rest, self._last_line = b"", b""
 
@@ -237,6 +261,8 @@ class Messages:
                 self.place = float(reached[1])
         text = _ONE_TAKEN.sub(_TAKEN, self._last_line + PLACE.sub(_TAKEN, lines))
         self.found.update(name for name, pattern in self._patterns.items() if pattern.search(text))
+        if not self.diagnostic:
+            self.diagnostic = timestep_detail(text)
         self._last_line = text[text.rfind(b"\n", 0, -1) + 1:][-LINE_BYTES:]
 
 
@@ -278,7 +304,7 @@ class _Run:
         whole = self._rows.finish()
         _tell(**self._reached(), end="solver", exit=code, whole=whole, header=(self._rows.header or b"").decode("latin-1"),
               names=self._rows.names if self._rows.header else [], recorded=self._rows.is_recorded,
-              found=sorted(self._messages.found))
+              found=sorted(self._messages.found), diagnostic=self._messages.diagnostic)
 
     def _read_all(self) -> None:
         told = 0.0

@@ -111,6 +111,53 @@ def test_models():
                   pin_roles={"source": "https://example.com", "pins": {"1": {"role": "no_connect"}}})
 
 
+def test_grouped_power_output_and_independent_drivers():
+    grouped = {"10": role("power_out", driver_group="out"), "11": role("power_out", driver_group="out")}
+    component = part("U2", {"10": "VSYS", "11": "VSYS"}, grouped)
+    Component(ref="U2", value="BQ24074", footprint="Package:IC", x=1, y=1,
+              pins=component["pins"], pin_roles=component["pin_roles"])
+    assert validate_pin_roles({"components": [component]}) == []
+    other = part("U3", {"10": "VSYS", "11": "VSYS"}, grouped)
+    finding = validate_pin_roles({"components": [component, other]})[0]
+    assert finding["code"] == "pin_driver_conflict"
+    assert all(f"{ref}.{pin}" in finding["message"] for ref in ("U2", "U3") for pin in ("10", "11"))
+    single = part("U4", {"1": "VSYS"}, {"1": role("power_out")})
+    assert validate_pin_roles({"components": [component, single]})[0]["code"] == "pin_driver_conflict"
+    ungrouped = part("U5", {"10": "VSYS", "11": "VSYS"},
+                     {"10": role("power_out", "OUT"), "11": role("power_out", "OUT")})
+    assert validate_pin_roles({"components": [ungrouped]})[0]["code"] == "pin_driver_conflict"
+    uncertain = part("U6", {"1": "VSYS"}, {"1": role("tri_state")})
+    finding = validate_pin_roles({"components": [component, uncertain]})[0]
+    assert finding["code"] == "pin_driver_uncertain"
+    assert all(pin in finding["message"] for pin in ("U2.10", "U2.11", "U6.1"))
+
+
+def test_driver_group_name_matching_an_independent_pin_still_conflicts():
+    component = part("U1", {"1": "VSYS", "10": "VSYS", "11": "VSYS"}, {
+        "1": role("power_out"),
+        "10": role("power_out", driver_group="1"),
+        "11": role("power_out", driver_group="1"),
+    })
+    Component(ref="U1", value="IC", footprint="Package:IC", x=1, y=1,
+              pins=component["pins"], pin_roles=component["pin_roles"])
+    finding = validate_pin_roles({"components": [component]})[0]
+    assert finding["code"] == "pin_driver_conflict"
+    assert all(f"U1.{pin} (" in finding["message"] for pin in ("1", "10", "11"))
+
+
+@pytest.mark.parametrize("pins,roles", [
+    ({"1": "N"}, {"1": role("power_out", driver_group="x")}),
+    ({"1": "N", "2": ""}, {"1": role("power_out", driver_group="x"), "2": role("power_out", driver_group="x")}),
+    ({"1": "N", "2": "M"}, {"1": role("power_out", driver_group="x"), "2": role("power_out", driver_group="x")}),
+    ({"1": "N", "2": "N"}, {"1": role("output", driver_group="x"), "2": role("power_out", driver_group="x")}),
+    ({"1": "N", "2": "N"}, {"1": role("power_out", driver_group=""), "2": role("power_out", driver_group="")}),
+])
+def test_invalid_driver_groups_are_rejected(pins, roles):
+    with pytest.raises(ValidationError):
+        Component(ref="U1", value="IC", footprint="Package:IC", x=1, y=1, pins=pins,
+                  pin_roles={"source": "https://example.com", "pins": roles})
+
+
 def test_kicad_exact_inheritance_and_wrong_matches(tmp_path, monkeypatch):
     (tmp_path / "trace-library.json").write_text(json.dumps({"version": "10.0.0", "date": "2026-01-01"}))
     (tmp_path / "Logic.kicad_sym").write_text('''(kicad_symbol_lib

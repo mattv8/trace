@@ -9,7 +9,12 @@ from pathlib import Path
 
 import sexpdata
 
-from .project_footprints import children, footprint_node, uses_legacy_fab_artwork
+from .project_footprints import (
+    C6AntennaError,
+    children,
+    footprint_node,
+    uses_legacy_fab_artwork,
+)
 
 _NAME = re.compile(r"^[A-Za-z0-9_+-][A-Za-z0-9_.+-]*$")
 _S = sexpdata.Symbol
@@ -189,7 +194,12 @@ def prepare_libraries(work: Path) -> None:
         project.mkdir()
         for identifier, definition in definitions.items():
             legacy = uses_legacy_fab_artwork(board_footprints, identifier)
-            node = footprint_node(identifier, definition, fab_artwork=not legacy)
+            try:
+                node = footprint_node(identifier, definition, fab_artwork=not legacy)
+            except C6AntennaError:
+                if identifier in referenced.get("Project", set()):
+                    raise
+                continue
             node[1] = identifier
             # Without a version, KiCad applies legacy through-hole defaults to the library copy.
             node.insert(2, [_S("version"), PCB_FORMAT_VERSION])

@@ -122,11 +122,17 @@ class Component(Record):
             return self
         if self.assembly == "board-only":
             raise ValueError("Board-only features cannot declare pin_roles")
+        groups = {}
         for pin, spec in self.pin_roles.pins.items():
             if pin not in self.pins or (spec.enable_pin is not None and spec.enable_pin not in self.pins):
                 raise ValueError("pin roles and enable pins must exist in pins")
             if spec.role == "no_connect" and self.pins[pin] != "":
                 raise ValueError("no_connect pins must be unconnected")
+            if spec.driver_group is not None:
+                groups.setdefault(spec.driver_group, []).append(self.pins[pin])
+        for nets in groups.values():
+            if len(nets) < 2 or not nets[0] or any(net != nets[0] for net in nets):
+                raise ValueError("driver_group requires at least two pins on the same nonempty net")
         return self
 
     @model_validator(mode="after")

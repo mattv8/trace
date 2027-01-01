@@ -338,7 +338,8 @@ class _Solver:
                 raise self._course.ended("OUTPUT_LIMIT", stage="solver total binary plot stream",
                                          actual_bytes=answer["plot_bytes"], cap_bytes=self._hard_plot_bytes(),
                                          needed_samples=answer["kept"])
-            ngspice.refuse_failed(answer["exit"], answer["found"], "Simulation failed or exceeded its limits")
+            ngspice.refuse_failed(answer["exit"], answer["found"], "Simulation failed or exceeded its limits",
+                                  answer.get("diagnostic"))
             solver.check_stamp(answer["header"].encode("latin-1"))
             take(answer)
         if not answer["whole"] or not answer["kept"]:

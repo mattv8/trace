@@ -258,6 +258,56 @@ SOURCE_FAILED = ("Warning: source stepping failed; doAnalyses: TRAN:  Timestep t
 STOPPED_LATER = ("doAnalyses: TRAN:  Timestep too small; time = 0.00042", "Timestep too small.*converg")
 
 
+def test_timestep_diagnostic_extracts_only_safe_structured_fields():
+    from tracecad.sim.backends import ngspice
+
+    error = ngspice._failure(b'doAnalyses: TRAN: Timestep too small; time = 0.00394, trouble with node "12"\n')
+    assert error.time_s == pytest.approx(0.00394)
+    assert error.node == "12"
+    assert "12" not in str(error)
+
+
+@pytest.mark.parametrize("value", [b"nan", b"inf", b"-1", b"1e999", b"1.2secret"])
+def test_timestep_diagnostic_rejects_invalid_time(value):
+    from tracecad.sim.backends import ngspice
+
+    error = ngspice._failure(b"Timestep too small; time = " + value + b', trouble with node "secret"\n')
+    assert error.time_s is None
+    assert error.node is None
+
+
+def test_timestep_diagnostic_rejects_time_cut_at_extraction_limit():
+    prefix = b"Timestep too small;"
+    text = prefix + b" " * (512 - len(b" time = 0.003")) + b" time = 0.003945, trouble with node '12'\n"
+    error = ngspice._failure(text)
+    assert error.time_s is None
+
+
+def test_private_failure_does_not_join_separate_streams(monkeypatch):
+    monkeypatch.setattr(ngspice, "isolated_command", lambda *args: ["fake"])
+    monkeypatch.setattr(ngspice, "_container_io", lambda *args: (b"Timestep too small; time = 0.003", b"945,"))
+    with pytest.raises(ngspice.TimestepTooSmall) as error:
+        ngspice._execute_private("deck", 1)
+    assert error.value.time_s is None
+
+
+def test_failed_container_does_not_join_separate_streams(monkeypatch):
+    monkeypatch.setattr(ngspice, "remove_container", lambda *_: None)
+    program = ("import sys; sys.stdin.buffer.read(); "
+               "sys.stdout.write('Timestep too small; time = 0.003'); "
+               "sys.stderr.write('945,'); sys.exit(1)")
+    with pytest.raises(ngspice.TimestepTooSmall) as error:
+        ngspice._container_io([sys.executable, "-c", program], b"deck", "name")
+    assert error.value.time_s is None
+
+
+def test_complete_failure_detail_on_second_stream_is_retained():
+    error = ngspice._failure(b"Timestep too small\n",
+                             b'Timestep too small; time = 0.00394, trouble with node "12"\n')
+    assert error.time_s == pytest.approx(0.00394)
+    assert error.node == "12"
+
+
 @pytest.mark.parametrize(("private", "ending", "printed", "message"), [
     *((private, "exit 1", *case) for private in (False, True) for case in (GMIN_FAILED, SOURCE_FAILED, STOPPED_LATER)),
     # Each of these waits for the clock. Only the isolated solver has its own way to name a run that the clock stops.
@@ -423,7 +473,7 @@ def test_batch_timestep_abort_refuses_even_a_complete_plot(tmp_path, monkeypatch
     plot = f"cat <<'EOF'\n{RAW}EOF\n"
     solver.write_text(
         "#!/bin/sh\n"
-        f"echo '{prefix}Timestep too small; secret_node' >&2\n"
+        f"echo '{prefix}Timestep too small; time = 0.00394, trouble with node \"12\"; secret_node' >&2\n"
         + (plot if private else plot.replace("cat <<", "cat > result.raw <<"))
         + f"echo 'ngspice-42 done'\nexit {code}\n"
     )
@@ -435,6 +485,8 @@ def test_batch_timestep_abort_refuses_even_a_complete_plot(tmp_path, monkeypatch
     with pytest.raises(ValueError, match="Timestep too small.*converg") as error:
         ngspice._solve("Trace electrical analysis\n.tran 1 1", ["v(n1)", "v(n2)"], private)
     assert "secret_node" not in str(error.value)
+    assert error.value.time_s == pytest.approx(0.00394)
+    assert error.value.node == "12"
 
 
 def solve_version():
