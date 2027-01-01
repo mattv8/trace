@@ -56,6 +56,18 @@ node --version
 renode --version
 qemu-system-xtensa --version
 test -z "$(ldd /opt/qemu/bin/qemu-system-xtensa | grep 'not found' || true)"
+c6_qemu=/opt/qemu/bin/qemu-system-riscv32
+c6_rom=/opt/qemu/share/qemu/esp32c6_rev0_rom.elf
+"$c6_qemu" --version
+test -z "$(ldd "$c6_qemu" | grep 'not found' || true)"
+test "$(sha256sum "$c6_qemu" | cut -d ' ' -f 1)" = "$(cat "$c6_qemu.sha256")"
+test ! -e /opt/qemu/share/qemu/esp32c6-rom.bin
+test -s /opt/qemu-licenses/esp-rom-elfs.LICENSE
+test -s /opt/qemu-licenses/esp-rom-elfs.NOTICE
+test -s /opt/qemu-licenses/esp-rom-elfs.COPYRIGHT.rst
+test -s /opt/qemu-licenses/esp-rom-elfs.COPYING.NEWLIB
+printf '%s  %s\n' \
+  '788e1d38724aeb8fd974fa10c4a7b089c02627d35342ce84b9e0b12b239f3551' "$c6_rom" | sha256sum -c -
 # The emulators' health check runs in a Python that its user cannot read, so the kernel lets no other process into it.
 test ! -r "$(command -v closed-python)"
 closed-python -I -S -c 'import ctypes, json, socket
@@ -74,6 +86,16 @@ kill "$!" 2>/dev/null || true
 wait "$!" || true
 if ! sed -n '/^ets Jul 29 2019/,$p' "$output" | sed -n '/^invalid header: 0xffffffff/,$p' | grep -q 'terminating on signal 15'; then
   echo "Blank flash image: expected the ROM's banner, its invalid header and then the end by signal 15, got:" >&2
+  cat "$output" >&2
+  rm -f "$flash" "$output"
+  exit 1
+fi
+# The C6 ROM's default console is the modeled USB-JTAG serial channel.
+timeout -k 5 30 "$c6_qemu" -machine esp32c6,trace-end-ns=1000000000 -bios "$c6_rom" \
+  -drive "file=$flash,if=mtd,format=raw,snapshot=on" -icount shift=3,align=off,sleep=off \
+  -display none -monitor none -serial null -serial null -serial "file:$output" -nic none
+if ! sed -n '/^ESP-ROM:esp32c6-/,$p' "$output" | grep -q '^invalid header: 0xffffffff'; then
+  echo "Blank C6 flash image: expected the licensed ROM banner and invalid header, got:" >&2
   cat "$output" >&2
   rm -f "$flash" "$output"
   exit 1

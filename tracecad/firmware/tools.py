@@ -90,7 +90,10 @@ def register_tools(expose, store, *, hosted: bool, upload_store: FirmwareUploadS
         revision, reusable lists each chip that lost its firmware to a change, with the older revision that has it:
         copy it with firmware_reuse. Use firmware_storage on account-backed servers to check reservations
         and estimate space. io_guide describes traced parts and post-boot observations. Timed UART input
-        requires an experiment; experiments lists the hosted adapters."""
+        requires a classic ESP32 experiment; experiments lists classic hosted adapters. Check profiles[target]
+        for worker availability, offsets, input support and limits. Registration works without a worker.
+        ESP32-C6 supports scripted GPIO and UART0 TX. Schedule all inputs before running a scenario;
+        interactive input, live mode, networking and circuit coupling are unavailable."""
         from . import experiments
 
         found = lab.capabilities(name, revision)
@@ -187,7 +190,9 @@ def register_tools(expose, store, *, hosted: bool, upload_store: FirmwareUploadS
 
         By default firmware qualification checks for a passing scenario named functional; firmware_capabilities lists what is required.
         Pins read unknown until the firmware drives them, so set observe_from_ns after start-up; serial checks normally
-        cover all output since power-on. With UART input, after_ns checks only bytes strictly after that chip time.
+        cover all output since power-on. ESP32-C6 checks UART0 TX from application entry until reset and supports
+        scripted GPIO inputs and pulls. Feedback, analog, UART input and network experiments require classic ESP32.
+        With UART input, after_ns checks only bytes strictly after that chip time.
         UART input scenarios are experiments, not qualification. quiet only shows that nothing happened: also trigger
         the output and check its pulse. Use firmware_network for an isolated hosted WebSocket experiment.
         Firmware that acts on MQTT or other HTTP services needs

@@ -15,7 +15,6 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from starlette.concurrency import run_in_threadpool
 
 from tracecad.esp32.flash import (
-    BOOTLOADER_OFFSET,
     PARTITION_TABLE_LIMIT,
     PARTITIONS_OFFSET,
 )
@@ -58,9 +57,9 @@ Revision = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 MAX_IDENTIFIER = 128
 Identifier = Annotated[str, Field(min_length=1, max_length=MAX_IDENTIFIER, pattern=r"^[A-Za-z0-9_.-]+$")]
 Image = Annotated[str, Field(min_length=1, max_length=_encoded_limit(MAX_FLASH_BYTES))]
-Bootloader = Annotated[str, Field(min_length=1, max_length=_encoded_limit(PARTITIONS_OFFSET - BOOTLOADER_OFFSET))]
+Bootloader = Annotated[str, Field(min_length=1, max_length=_encoded_limit(PARTITIONS_OFFSET))]
 Partitions = Annotated[str, Field(min_length=1, max_length=_encoded_limit(PARTITION_TABLE_LIMIT))]
-MAX_IMAGE_BODY = (_encoded_limit(MAX_FLASH_BYTES) + _encoded_limit(PARTITIONS_OFFSET - BOOTLOADER_OFFSET)
+MAX_IMAGE_BODY = (_encoded_limit(MAX_FLASH_BYTES) + _encoded_limit(PARTITIONS_OFFSET)
                   + _encoded_limit(PARTITION_TABLE_LIMIT) + 4096)
 _JSON_CHARACTER_BYTES = len(json.dumps("😀")) - 2
 _DECLARE_ENTRY_OVERHEAD = len(json.dumps({"": {"reason": "", "source": ""}})) + 2

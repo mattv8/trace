@@ -121,27 +121,34 @@ def _validated(launch: Launch) -> Path:
     return root
 
 
-def arguments(launch: Launch, root: str) -> list[str]:
+def arguments(launch: Launch, root: str, *, machine_name: str = "esp32") -> list[str]:
     Launch.model_validate(launch.model_dump())
     _safe_path(root)
     if not root.startswith("/"):
         raise ValueError("root must be absolute")
     root = root.rstrip("/")
-    machine = "esp32" + (f",trace-end-ns={launch.end_ns}" if launch.end_ns is not None else "")
+    if machine_name not in ("esp32", "esp32c6"):
+        raise ValueError("unknown ESP32 machine")
+    c6 = machine_name == "esp32c6"
+    if c6 and (launch.faults is not None or launch.gdb or launch.uart != "log"):
+        raise ValueError("unsupported ESP32-C6 launch options")
+    machine = machine_name + (f",trace-end-ns={launch.end_ns}" if launch.end_ns is not None else "")
     if launch.faults is not None:
         machine += f",trace-faults={launch.faults}"
     uart = (f"file:{root}/uart.log" if launch.uart == "log"
             else f"unix:{root}/uart.sock,server=on,wait=off")
     result = [
-        "-machine", machine, "-smp", "2", "-display", "none", "-monitor", "none",
+        "-machine", machine, "-smp", "1" if c6 else "2", "-display", "none", "-monitor", "none",
         "-accel", ACCEL, "-icount", _ICOUNT, "-seed", str(launch.seed), "-rtc", _RTC,
         "-drive", f"file={root}/flash.bin,if=mtd,format=raw",
-        "-drive", f"file={root}/efuse.bin,if=none,format=raw,id=efuse",
-        "-global", "driver=nvram.esp32.efuse,property=drive,value=efuse", "-serial", uart,
     ]
+    if not c6:
+        result.extend(["-drive", f"file={root}/efuse.bin,if=none,format=raw,id=efuse",
+                       "-global", "driver=nvram.esp32.efuse,property=drive,value=efuse"])
+    result.extend(["-serial", uart])
     if launch.tap:
         result.extend(["-chardev", f"file,id=tap,path={root}/tap.txt",
-                       "-global", "driver=esp32.gpio,property=tap,value=tap"])
+                       "-global", f"driver={machine_name}.gpio,property=tap,value=tap"])
     result.extend(["-nic", "none"])
     if launch.gdb:
         result.extend(["-gdb", f"unix:{root}/gdb.sock,server=on,wait=off"])

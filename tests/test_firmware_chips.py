@@ -6,6 +6,16 @@ import pytest
 from tracecad.firmware.service import Lab
 
 
+@pytest.mark.parametrize("mpn", ["ESP32-C6-MINI-1-N4", "ESP32-C6-MINI-1", "ESP32-C6-MINI-1U-N4"])
+def test_c6_mini_modules_cannot_be_declared_non_programmable(mpn):
+    from tracecad.firmware.chips import chip_overview, with_statements
+
+    design = {"components": [{"ref": "U1", "mpn": mpn, "value": mpn, "footprint": "Project:c6"}]}
+    assert chip_overview(design)["open"] == []
+    with pytest.raises(ValueError, match="U1"):
+        with_statements(design, {"U1": {"reason": "Fixed function", "source": "https://example.com/part"}})
+
+
 def test_overview_shares_inventory_acceptance_and_covers_undeclared(clear_chip_library, monkeypatch):
     from tracecad.firmware import inventory
     from tracecad.firmware.chips import chip_overview

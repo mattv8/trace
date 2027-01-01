@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import type { createApi } from './api'
-import { firmwareUnavailableReason, type FirmwareCapabilities, type FirmwareRun } from './firmwareLive'
+import { firmwareSupportsLive, firmwareUnavailableReason, type FirmwareCapabilities, type FirmwareRun } from './firmwareLive'
 import type { LabFirmwareRun } from './lab'
 import { boardJob } from './labBoard'
 import { LabBoard } from './LabBoard.tsx'
@@ -203,12 +203,17 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
   /** Runs the scenario of a stored record again, as an experiment. */
   const repeatRecord = async ({ id, ref, scenario }: FirmwareRun) => showCreated(lab.experiment(ref, scenario.id, { source: id, place: `experiment ${id}` }), { takesFocus: true })
 
+  function focusDeviceControls(ref: string) {
+    root.current?.querySelector(`[data-mcu-ref="${CSS.escape(ref)}"]`)
+      ?.querySelector<HTMLElement>('[data-power-button], [data-record-button]')?.focus()
+  }
+
   async function upload(ref: string, payload: UploadPayload) {
-    if (await lab.upload(ref, payload)) root.current?.querySelector<HTMLElement>(`[data-power-for="${CSS.escape(ref)}"] [data-power-button]`)?.focus()
+    if (await lab.upload(ref, payload)) focusDeviceControls(ref)
   }
 
   async function reuse(ref: string) {
-    if (await lab.reuse(ref)) root.current?.querySelector<HTMLElement>(`[data-power-for="${CSS.escape(ref)}"] [data-power-button]`)?.focus()
+    if (await lab.reuse(ref)) focusDeviceControls(ref)
   }
 
   const powerProblemOf = (ref: string) => live.problem && powered.ref === ref ? problemText(live.problem, 'power') : ''
@@ -220,7 +225,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     const note = lab.note(ref)
     return <LabDevice revisionMeta={project} key={ref} mcu={mcu} flashBytes={loaded.flash?.[mcu.target] ?? 0}
       assignment={loaded.assignments?.[ref]} upload={loaded.uploads?.[ref]} scenarios={scenarioRows({ ...loaded, runs, endings }, ref)} reusable={history?.reusable[ref]}
-      unavailable={firmwareUnavailableReason(loaded)} canWrite={canWrite} current={current} now={now} projectName={name}
+      unavailable={firmwareUnavailableReason(loaded, mcu.target)} canWrite={canWrite} current={current} now={now} projectName={name}
       busy={live.busy && powered.ref === ref ? 'power' : note.busy} problem={problemAt(note, 'device')} notice={note.notice}
       uploadProblem={note.uploadProblem} uploadOpen={note.uploadOpen} onUploadOpen={open => lab.setNote(ref, { uploadOpen: open, uploadProblem: '' })}
       onUpload={payload => void upload(ref, payload)}
@@ -234,7 +239,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     const isBusy = !!live.busy || (!!note.busy && note.busy !== 'run')
     const powerView = devicePower({ mcu, capabilities: loaded, session: liveSession, listed: listedLive, places: open.places, busy: isBusy, canWrite, current, now: now.getTime() })
     const longestNs = longestChipTime(loaded.limits)
-    const isBlocked = blockedReason({ issues: mcu.issues, current, available: loaded.available !== false, hasFirmware: !!loaded.assignments?.[ref] }) !== null
+    const isBlocked = blockedReason({ issues: mcu.issues, current, available: !firmwareUnavailableReason(loaded, mcu.target), hasFirmware: !!loaded.assignments?.[ref] }) !== null
     return <>
       <LabPower mcuRef={ref} namesDevice={namesDevice} power={powerView} problem={powerProblemOf(ref)} isOwnPress={!powered.isRestart} onPower={action => void power(ref, action)} onAllow={seconds => { if (liveSession) void session.raise(firmwareRunId(liveSession.runId), seconds) }} />
       {canWrite && <LabRecord mcuRef={ref} namesDevice={namesDevice} text={longestNs === null ? DEFAULT_CHIP_SECONDS : chipTimes[ref] ?? DEFAULT_CHIP_SECONDS} onText={text => editChipTime(ref, text)} longestNs={longestNs}
@@ -286,7 +291,9 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
         ending={{ code: endings[shown.id], limitS: open.limitS, canRun: canWrite, isCurrentRevision: current && shown.revision === revision, isStarting: lab.isStarting, problem: problemAt(lab.note(shown.ref), `again ${shown.id}`), onAgain: (run, limitS) => void repeat(run, limitS) }} /> : found?.length ? <section id="lab-firmware-idle" className="panel" aria-labelledby="lab-firmware-idle-title">
           <div className="empty-state">
             <p id="lab-firmware-idle-title" className="empty-state-title">No firmware runs yet</p>
-            <p>Power on{namesDevice ? ` ${found[0].ref}` : ''} for a live session, or run a scenario.</p>
+            <p>{firmwareSupportsLive(capabilities, found[0].target)
+              ? `Power on${namesDevice ? ` ${found[0].ref}` : ''} for a live session, or run a scenario.`
+              : 'Run a scripted scenario.'}</p>
           </div>
         </section> : null}
       </div>

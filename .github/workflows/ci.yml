@@ -507,6 +507,9 @@ jobs:
             mkdir -p "$destination"
             cp "$build"/{bootloader,partitions,firmware}.bin "$destination/"
           done
+          for file in bootloader.bin partitions.bin firmware.bin; do
+            test -s "$RUNNER_TEMP/lab-build/lab-c6/$file"
+          done
           bash tests/stack/run.sh "$RUNNER_TEMP/lab-build"
       - uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
         if: steps.changes.outputs.changed == 'true'
@@ -570,6 +573,14 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
+        with:
+          version: "0.9.18"
+      - name: Check firmware stack wiring
+        run: uv run --frozen pytest -q tests/test_firmware_stack_worker.py tests/test_compose_emulators.py
       - name: Validate Compose configurations
         run: |
           cp .env.example "$RUNNER_TEMP/trace.env"

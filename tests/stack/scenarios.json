@@ -76,6 +76,7 @@
     "project": "analog-large",
     "firmware_dir": "lab-analog-16mb",
     "flash_bytes": 16777216,
+    "bootloader_offset": 4096,
     "target": "esp32-wroom-32e-n16",
     "status": "pass",
     "component": {"mpn": "ESP32-WROOM-32E-N16", "footprint": "RF_Module:ESP32-WROOM-32E",
@@ -105,6 +106,87 @@
     "scenario": {
       "id": "functional", "observe_from_ns": 1000000000, "end_ns": 9000000000,
       "checks": [{"kind": "serial", "excludes": "Guru Meditation"}]
+    }
+  },
+  {
+    "project": "c6-mirror-split",
+    "firmware_dir": "lab-c6",
+    "target": "esp32-c6-mini-1-n4",
+    "status": "pass",
+    "component": {"mpn": "ESP32-C6-MINI-1-N4", "footprint": "Project:c6-module",
+                  "pins": {"5": "input", "6": "output"}, "mcu": null},
+    "expected_checks": [
+      {"kind": "pulse", "gpio": 3, "status": "pass"},
+      {"kind": "level", "gpio": 3, "status": "pass"},
+      {"kind": "serial", "contains": "C6 APP READY", "status": "pass"},
+      {"kind": "serial", "contains": "C6 GPIO3 HIGH", "status": "pass"},
+      {"kind": "serial", "contains": "C6 GPIO3 LOW", "status": "pass"},
+      {"kind": "serial", "excludes": "C6 SOFTWARE RESET", "status": "pass"}
+    ],
+    "scenario": {
+      "id": "functional", "observe_from_ns": 1000000000, "end_ns": 9000000000,
+      "inputs": [{"at_ns": 5000000000, "gpio": 2, "level": 1}, {"at_ns": 7000000000, "gpio": 2, "level": 0}],
+      "pulls": {"2": 0},
+      "checks": [
+        {"kind": "pulse", "gpio": 3, "level": 1, "min_ns": 1800000000, "max_ns": 2200000000},
+        {"kind": "level", "gpio": 3, "level": 0},
+        {"kind": "serial", "contains": "C6 APP READY"},
+        {"kind": "serial", "contains": "C6 GPIO3 HIGH"},
+        {"kind": "serial", "contains": "C6 GPIO3 LOW"},
+        {"kind": "serial", "excludes": "C6 SOFTWARE RESET"}
+      ]
+    }
+  },
+  {
+    "project": "c6-mirror-raw",
+    "firmware_dir": "lab-c6",
+    "flash_bytes": 4194304,
+    "bootloader_offset": 0,
+    "target": "esp32-c6-mini-1-n4",
+    "status": "pass",
+    "component": {"mpn": "ESP32-C6-MINI-1-N4", "footprint": "Project:c6-module",
+                  "pins": {"5": "input", "6": "output"}, "mcu": null},
+    "expected_checks": [
+      {"kind": "pulse", "gpio": 3, "status": "pass"},
+      {"kind": "level", "gpio": 3, "status": "pass"},
+      {"kind": "serial", "contains": "C6 APP READY", "status": "pass"},
+      {"kind": "serial", "contains": "C6 GPIO3 HIGH", "status": "pass"},
+      {"kind": "serial", "contains": "C6 GPIO3 LOW", "status": "pass"},
+      {"kind": "serial", "excludes": "C6 SOFTWARE RESET", "status": "pass"}
+    ],
+    "scenario": {
+      "id": "functional", "observe_from_ns": 1000000000, "end_ns": 9000000000,
+      "inputs": [{"at_ns": 4000000000, "gpio": 2, "level": 1}, {"at_ns": 5000000000, "gpio": 2, "level": 0}],
+      "pulls": {"2": 0},
+      "checks": [
+        {"kind": "pulse", "gpio": 3, "level": 1, "min_ns": 800000000, "max_ns": 1200000000},
+        {"kind": "level", "gpio": 3, "level": 0},
+        {"kind": "serial", "contains": "C6 APP READY"},
+        {"kind": "serial", "contains": "C6 GPIO3 HIGH"},
+        {"kind": "serial", "contains": "C6 GPIO3 LOW"},
+        {"kind": "serial", "excludes": "C6 SOFTWARE RESET"}
+      ]
+    }
+  },
+  {
+    "project": "c6-release-reset",
+    "firmware_dir": "lab-c6",
+    "target": "esp32-c6-mini-1-n4",
+    "status": "unknown",
+    "component": {"mpn": "ESP32-C6-MINI-1-N4", "footprint": "Project:c6-module",
+                  "pins": {"5": "input", "6": "output"}, "mcu": null},
+    "expected_checks": [
+      {"kind": "serial", "contains": "C6 GPIO3 RELEASED", "status": "unknown"},
+      {"kind": "serial", "contains": "C6 SOFTWARE RESET", "status": "unknown"}
+    ],
+    "scenario": {
+      "id": "functional", "observe_from_ns": 1000000000, "end_ns": 14000000000,
+      "inputs": [{"at_ns": 10000000000, "gpio": 2, "level": 1}, {"at_ns": 13000000000, "gpio": 2, "level": 0}],
+      "pulls": {"2": 0},
+      "checks": [
+        {"kind": "serial", "contains": "C6 GPIO3 RELEASED"},
+        {"kind": "serial", "contains": "C6 SOFTWARE RESET"}
+      ]
     }
   }
 ]

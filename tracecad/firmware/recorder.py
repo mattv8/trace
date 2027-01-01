@@ -29,7 +29,7 @@ from tracecad.esp32.tap import (
     _token,
     _valid_register,
 )
-from tracecad.firmware.adapter import _lab_records
+from tracecad.firmware.adapter import _NUMBER, _lab_records
 from tracecad.firmware.models import (
     LONGEST_NS,
     UART_BYTE_NS,
@@ -152,8 +152,11 @@ class _Tap(_Lines):
 
     header = _TAP_HEADER
 
-    def __init__(self, stage, end_ns: int, pins: set[int], outputs: set[int], *, evidence: bool = False):
+    def __init__(self, stage, end_ns: int, pins: set[int], outputs: set[int], *, evidence: bool = False,
+                 c6: bool = False):
         super().__init__(stage, "tap.txt", end_ns)
+        self._c6 = c6
+        self._pads = range(31 if c6 else ALL_PADS)
         self._resets_left, self._unmodeled_left = (MAX_RESETS, MAX_UNMODELLED) if evidence else (inf, inf)
         self.pins, self.outputs = pins, outputs
         self.restarted = False
@@ -165,7 +168,7 @@ class _Tap(_Lines):
         for number, line in enumerate(lines, 1):
             fields = line.split(" ")
             kind = fields[0]
-            if kind == "F" or len(fields) != _FIELD_COUNTS.get(kind) or not all(fields):
+            if kind == "F" or (self._c6 and kind == "W") or len(fields) != _FIELD_COUNTS.get(kind) or not all(fields):
                 raise ValueError("invalid tap record")
             at_ns = _number(fields[1], number, limit=LONGEST_NS)
             self._advance(at_ns)
@@ -193,12 +196,14 @@ class _Tap(_Lines):
 
     def _begin(self, kind: str, at_ns: int, fields: list[str]) -> None:
         """The first record after the block of all pads is the power-on reset."""
-        if self._initial != set(range(ALL_PADS)):
+        if self._initial != set(self._pads):
             raise ValueError("the initial block must give all pads")
         if kind != "R" or at_ns != 0 or _number(fields[2], 1, base=16) != _POWER_ON_MASK:
             raise ValueError("missing power-on reset")
         _number(fields[3], 1)
         _number(fields[4], 1)
+        if self._c6 and fields[2:] != ["f", "1", "1"]:
+            raise ValueError("invalid ESP32-C6 power-on reset")
         self._initial = None
         self._reset_pad_ns = 0
 
@@ -208,6 +213,10 @@ class _Tap(_Lines):
         pull = _choice(fields[4], _PULLS, number, "pull")
         source = _token(fields[5], number)
         timing = _choice(fields[6], _TIMING, number, "timing")
+        if self._c6 and (gpio not in self._pads or source not in ("gpio", "reset", "unknown")
+                         or (source == "reset" and (drive, pull) != ("hiz", "none"))
+                         or (source == "unknown" and drive != "unknown")):
+            raise ValueError("invalid ESP32-C6 pad")
         if source == "reset-pad" and (
             gpio not in _RESET_PADS or (drive, pull, timing) != ("hiz", "none", "cpu")
             or (self._initial is None and (at_ns != self._reset_pad_ns or gpio in self._reset_pads))
@@ -226,6 +235,8 @@ class _Tap(_Lines):
     def _reset(self, at_ns: int, fields: list[str], number: int) -> None:
         mask = _number(fields[2], number, base=16)
         cause, app_cause = (_number(field, number) for field in fields[3:])
+        if self._c6 and (mask != _POWER_ON_MASK or cause != app_cause):
+            raise ValueError("invalid ESP32-C6 reset")
         if mask == _POWER_ON_MASK and at_ns == 0:
             raise ValueError("power-on reset outside the start of the run")
         self._resets_left -= 1
@@ -235,7 +246,8 @@ class _Tap(_Lines):
         self._reset_pads.clear()
         self.restarted |= bool(mask & _PRO_CPU_BIT)
         reported = cause if mask & _PRO_CPU_BIT else app_cause
-        self.waiting.append((at_ns, {"at_ns": at_ns, "kind": "reset", "detail": _cause(reported), "scope": _scope(mask)}))
+        scope = "digital" if self._c6 else _scope(mask)
+        self.waiting.append((at_ns, {"at_ns": at_ns, "kind": "reset", "detail": _cause(reported), "scope": scope}))
 
     def check_complete(self) -> None:
         super().check_complete()
@@ -248,11 +260,23 @@ class _Lab(_Lines):
 
     header = _LAB_HEADER
 
-    def __init__(self, stage, end_ns: int):
+    def __init__(self, stage, end_ns: int, *, c6: bool = False):
         super().__init__(stage, "lab.events", end_ns)
+        self._c6 = c6
+        self.terminal_sizes: tuple[int, int] | None = None
 
     def _decode(self, lines: list[str]) -> None:
-        records = _lab_records("\n".join((_LAB_HEADER, *lines, "")), self.end_ns)
+        if self.terminal_sizes is not None:
+            raise ValueError("lab records after terminal time")
+        if self._c6 and lines[-1].startswith("E "):
+            fields = lines.pop().split(" ")
+            if (len(fields) != 4 or fields[1] != str(self.end_ns)
+                    or not all(_NUMBER.fullmatch(field) for field in fields[2:])):
+                raise ValueError("invalid ESP32-C6 terminal record")
+            self.terminal_sizes = int(fields[2]), int(fields[3])
+            if not lines:
+                return
+        records = _lab_records("\n".join((_LAB_HEADER, *lines, "")), self.end_ns, c6=self._c6)
         self._advance(records[0][0]["at_ns"])
         self._advance(records[-1][0]["at_ns"])
         for _, (event, output) in zip(lines, records, strict=True):
@@ -305,9 +329,10 @@ class _Edges:
 class _Expected:
     """Compares what was applied to the pins with what the scenario asks for, one event after the other."""
 
-    def __init__(self, scenario: Scenario, *, live: bool = False):
+    def __init__(self, scenario: Scenario, *, live: bool = False, c6: bool = False):
         self.end_ns = scenario.end_ns
         self._live = live
+        self._input_slack = _ICOUNT_ROUNDING_NS if c6 else inf
         self.inconclusive_feedback = False
         self._pulls = deque(sorted((int(gpio), level) for gpio, level in scenario.pulls.items()))
         self._inputs: dict[int, deque] = {}
@@ -351,7 +376,7 @@ class _Expected:
         if not scripted:
             raise ValueError("unexpected scripted input")
         item = scripted.popleft()
-        if event["at_ns"] < item.at_ns or event["level"] != item.level:
+        if not 0 <= event["at_ns"] - item.at_ns <= self._input_slack or event["level"] != item.level:
             raise ValueError("missing or invalid scripted input")
 
     def finish(self) -> None:
@@ -377,22 +402,28 @@ class Recorder:
     read before the files, and only events before it are handed out. `evidence` gives the record its fixed limits.
     """
 
-    def __init__(self, stage, scenario: Scenario, pins: set[int], *, evidence: bool = False, live: bool = False):
+    def __init__(self, stage, scenario: Scenario, pins: set[int], *, evidence: bool = False, live: bool = False,
+                 profile: str = "qemu-esp32"):
         self.stage, self.pins = stage, pins
+        if profile not in ("qemu-esp32", "qemu-esp32c6"):
+            raise ValueError("unsupported recorder profile")
+        c6 = profile == "qemu-esp32c6"
+        self.c6_evidence = {"app_ns": None, "terminal_ns": None} if c6 else None
+        self._application = False
         outputs = {check.gpio for check in scenario.checks if isinstance(check, Check)}
         outputs |= {link.output for link in scenario.feedback}
-        self._tap = _Tap(stage, scenario.end_ns, pins, outputs, evidence=evidence)
-        self._lab = _Lab(stage, scenario.end_ns)
+        self._tap = _Tap(stage, scenario.end_ns, pins, outputs, evidence=evidence, c6=c6)
+        self._lab = _Lab(stage, scenario.end_ns, c6=c6)
         self._uart = _Output(stage, "uart.log")
         self._most_serial = QUALIFICATION_MAX_UART_BYTES if evidence else inf
-        self._expected = _Expected(scenario, live=live)
+        self._expected = _Expected(scenario, live=live, c6=c6)
         self._end_ns = scenario.end_ns
         self._last_ns = 0
         self.reached_ns = 0  # Every event before this moment has been handed out.
         self.serial_matches = SerialMatches(scenario.checks)
         self._rx = deque((item.at_ns + (index + 1) * UART_BYTE_NS, byte)
                          for item in scenario.uart or [] for index, byte in enumerate(bytes.fromhex(item.hex)))
-        self._timed_uart = bool(scenario.uart)
+        self._timed_uart = c6 or bool(scenario.uart)
         self._tx_hash, self._raw_hash = hashlib.sha256(), hashlib.sha256()
 
     @property
@@ -425,6 +456,16 @@ class Recorder:
             if self._rx or self._tx_hash.digest() != self._raw_hash.digest():
                 raise ValueError("incomplete or inconsistent UART trace")
             self.serial_matches._verified = True
+        if self.c6_evidence is not None:
+            # Drain every observed event, but never report the requested end as a measured clock.
+            clock = self.stage.clock()
+            self.reached_ns = clock if type(clock) is int and 0 <= clock <= self._end_ns else 0
+            if self._lab.terminal_sizes is None:
+                return
+            if self._lab.terminal_sizes != (self._tap.output.offset, self._uart.offset):
+                raise ValueError("inconsistent ESP32-C6 terminal sizes")
+            if self.reached_ns == self._end_ns:
+                self.c6_evidence["terminal_ns"] = self._end_ns
 
     def last_serial(self) -> LastSerial:
         """The next piece of the output after a failure, for people only: no check hears of it."""
@@ -457,9 +498,22 @@ class Recorder:
                 return events
             if tap_ns <= lab_ns:
                 event = tap.waiting.popleft()[1]
+                if self.c6_evidence is not None:
+                    if event["kind"] == "reset":
+                        self._application = False
+                        self.serial_matches.restart()
+                    elif event["kind"] == "gpio" and not self._application:
+                        event["boot"] = True
                 self._expected.drive(event)
             else:
                 event, output = lab.waiting.popleft()[1]
+                if event["kind"] == "application":
+                    if self._application:
+                        raise ValueError("repeated ESP32-C6 application entry")
+                    self._application = True
+                    if self.c6_evidence["app_ns"] is None:
+                        self.c6_evidence["app_ns"] = event["at_ns"]
+                    continue
                 if event["kind"] in ("uart-rx", "uart-tx"):
                     if not self._timed_uart:
                         raise ValueError("unexpected UART trace")
@@ -470,7 +524,10 @@ class Recorder:
                         if not expected_ns <= event["at_ns"] <= expected_ns + _ICOUNT_ROUNDING_NS or event["byte"] != expected_byte:
                             raise ValueError("invalid UART input echo")
                     else:
-                        self._tx_hash.update(bytes([event["byte"]]))
+                        data = bytes([event["byte"]])
+                        self._tx_hash.update(data)
+                        if self._application:
+                            self.serial_matches.feed(data)
                         self.serial_matches.feed_timed(event["at_ns"], event["byte"])
                     continue
                 self._expected.apply(event, output)
@@ -488,5 +545,6 @@ class Recorder:
         serial = b"".join(pieces)
         if self._timed_uart:
             self._raw_hash.update(serial)
-        self.serial_matches.feed(serial)
+        if self.c6_evidence is None:
+            self.serial_matches.feed(serial)
         return serial

@@ -44,7 +44,8 @@ export class FakeNode {
   remove() { this.parentNode?.removeChild(this) }
   set textContent(text: string) { this.childNodes = []; if (text) this.appendChild(new FakeNode(3, '#text', text)) }
   set nodeValue(text: string) { this.data = text }
-  setAttribute(name: string, value: string) { this.attributes.set(name, value) }
+  setAttribute(name: string, value: string) { this.attributes.set(name, String(value)) }
+  getAttribute(name: string) { return this.attributes.get(name) ?? null }
   removeAttribute(name: string) { this.attributes.delete(name) }
   hasAttribute(name: string) { return this.attributes.has(name) }
   addEventListener() {}

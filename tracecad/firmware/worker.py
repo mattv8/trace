@@ -17,8 +17,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 from tracecad.firmware import execution, owners, presence
-from tracecad.firmware.emulator_service import BINARY, remove_entry
+from tracecad.firmware.emulator_service import BINARY, C6, EMULATOR, remove_entry
 from tracecad.firmware.execution import Interlock, Place
+from tracecad.firmware.inventory import target_emulator
 from tracecad.firmware.ledger import QUEUED_LIMIT_SECONDS, Ledger
 from tracecad.firmware.runner import (
     CLAIM_SECONDS,
@@ -36,6 +37,7 @@ from tracecad.firmware.scheduler import (
     takes_turns_with_impedance,
 )
 from tracecad.firmware.seats import Reception
+from tracecad.firmware.service import c6_presence_root
 from tracecad.logs import configure_logging
 from tracecad.sim.host import machine_cores
 from tracecad.store import SLUG, Store
@@ -184,31 +186,59 @@ class _StoreLock:
             self._descriptor = None
 
 
+class _C6Probe:
+    """Places sharing one Docker backend need only one verifier container per heartbeat.
+
+    This result is for discovery. The runner still checks the selected backend before every C6 run.
+    """
+
+    def __init__(self, backend, interval: float):
+        self.backend = backend
+        self._interval = interval
+        self._lock = threading.Lock()
+        self._next = float("-inf")
+        self._ready = False
+
+    def answers(self) -> bool:
+        with self._lock:
+            if time.monotonic() >= self._next:
+                try:
+                    self._ready = self.backend.ready(profile=C6) is True
+                except Exception:  # noqa: BLE001 - a classic worker can still serve classic runs
+                    self._ready = False
+                self._next = time.monotonic() + self._interval
+            return self._ready
+
+
 class Emulator:
     """One place and its back end. A thread asks whether it answers, whenever no run of this worker uses it."""
 
-    def __init__(self, place: Place, backend):
+    def __init__(self, place: Place, backend, probe: _C6Probe):
         self.place, self.backend = place, backend
+        self._probe = probe
         self.is_ready = False  # As it was when it was last asked, also while a run uses it.
+        self.c6_ready = False
         self.is_used = False
         self._asking = threading.Lock()
 
     def watch(self, closing: threading.Event) -> None:
-        while not closing.wait(CONFIRM_SECONDS if self.is_ready and not self.is_used else SEARCH_SECONDS):
+        while not closing.wait(CONFIRM_SECONDS if (self.is_ready or self.c6_ready) and not self.is_used else SEARCH_SECONDS):
             if not self.is_used:
                 self.answers()
 
-    def answers(self) -> bool:
+    def answers(self, *, classic_only: bool = False) -> bool:
         with self._asking:
             try:
                 self.is_ready = self.backend.ready() is True
             except Exception:  # noqa: BLE001 - a dead back end is not a worker error
                 self.is_ready = False
+            if not classic_only:
+                self.c6_ready = self._probe.answers()
             return self.is_ready
 
     def release(self) -> None:
         """After a run. The emulator restarts, so it has to answer again before the next one."""
-        self.is_ready = self.is_used = False
+        self.is_ready = self.c6_ready = self.is_used = False
 
 
 class _Entry:
@@ -216,6 +246,7 @@ class _Entry:
 
     def __init__(self, worker: "Serving", name: str, row: dict):
         self.worker, self.name, self.id = worker, name, row["id"]
+        self.profile = target_emulator(row["target"])
         self.job = _job_of(row)
         self.written: tuple | None = None
         self.writing = threading.Lock()  # Held while the ledger is told why the run waits, so that it is not claimed meanwhile.
@@ -268,12 +299,16 @@ class Serving:
         self.store, self.origin = store, origin
         self.lock = threading.RLock()
         self.closing = threading.Event()
-        self.emulators = {place: Emulator(place, backend) for place, backend in backends.items()}
+        places = tuple(backends.values())
+        probes = {backend: _C6Probe(backend, CONFIRM_SECONDS if places.count(backend) > 1 else 0)
+                  for backend in set(places)}
+        self.emulators = {place: Emulator(place, backend, probes[backend]) for place, backend in backends.items()}
         interlock = Interlock(store.root, takes_turns_with_impedance(tuple(backends), cores))
         self.scheduler = Scheduler(tuple(backends), cores, interlock)
         self._store_lock = _StoreLock(store.root, origin)
         self._is_first = self._stands_by = False
         self._readiness = _Readiness(lease)
+        self._c6 = _Readiness(presence.Lease(c6_presence_root(store.root), origin, len(backends)))
         self._reception = reception  # Where emulators get their seats, if they have any.
         self._entries: dict[tuple[str, str], _Entry] = {}  # All that are queued in a project that answers, or run.
         self._runs: set[threading.Thread] = set()
@@ -293,6 +328,7 @@ class Serving:
             emulators = list(self.emulators.values())
             has_store = self._store_lock.take() and emulators[0].backend.hold()
             if has_store:
+                self._c6.lease.remove_stale()
                 if self._reception:
                     self._reception.open()
                 self._is_first = True
@@ -311,18 +347,40 @@ class Serving:
         now = time.monotonic()
         self._reconcile(now)
         self._readiness.check(any(emulator.is_ready for emulator in self.emulators.values()))
-        if not self._readiness.lease.held:
+        self._c6.check(any(emulator.c6_ready for emulator in self.emulators.values()))
+        if not (self._readiness.lease.held or self._c6.lease.held):
             return
         self._look(now)
         with self.lock:
-            ready = {place for place, emulator in self.emulators.items() if emulator.is_ready and not emulator.is_used}
-            begun = self.scheduler.update(ready, now)
+            begun = self.scheduler.update(self._ready_places(), now)
             for entry in [entry for entry in self._entries.values() if entry.job in begun]:
                 self._begin(entry)
+
+    def _ready_places(self) -> set[Place]:
+        """Reserve compatible places before taking a turn or pausing another run for a qualification."""
+        classic, c6, shared = [], [], []
+        for place, emulator in self.emulators.items():
+            if emulator.is_ready and emulator.c6_ready:
+                shared.append(place)
+            elif emulator.is_ready:
+                classic.append(place)
+            elif emulator.c6_ready:
+                c6.append(place)
+        profiles = {EMULATOR: tuple(classic + shared), C6: tuple(c6 + shared)}
+        for entry in list(self._entries.values()):
+            job = entry.job
+            if job.has_begun:
+                continue
+            job.eligible = profiles.get(entry.profile, ())
+            if job.place is not None and job.place not in job.eligible:
+                # The next queue read will re-enter it. Release its turn and any interlock now.
+                self._leave(entry)
+        return {place for place, emulator in self.emulators.items() if not emulator.is_used}
 
     def close(self) -> None:
         """End all runs and wait until they are recorded, but not for long: the next worker finds what is left."""
         self.closing.set()
+        self._c6.lease.release()
         until = time.monotonic() + CLOSING_SECONDS
         for thread in list(self._runs):
             thread.join(max(0.0, until - time.monotonic()))
@@ -434,7 +492,9 @@ class Serving:
     def _serve(self, entry: _Entry) -> None:
         emulator = self.emulators[entry.job.place]
         try:
-            if emulator.answers():
+            # The runner verifies the C6 binary and ROM immediately before staging.
+            ready = emulator.c6_ready if entry.profile == C6 else emulator.answers(classic_only=True)
+            if ready:
                 entry.waits_no_more()
                 ledger = self._ledgers[_ledger_root(self.store, entry.name)]
                 run_one(self.store, entry.name, self.origin, emulator.backend, entry, entry.id, ledger)

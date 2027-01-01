@@ -28,7 +28,7 @@ ASKED = {"member": "ann", "source": "page", "max_seconds": 600.0}
 @pytest.fixture
 def ledger(tmp_path):
     result = Ledger(tmp_path)
-    result.assign(REVISION, "U1", "target", IMAGE)
+    result.assign(REVISION, "U1", "esp32-mini-1-n4", IMAGE)
     result.save_scenario(REVISION, "U1", {"id": "s", "end_ns": 10})
     return result
 
@@ -232,6 +232,14 @@ def test_a_crash_and_a_wrong_echo_stay_errors(ledger):
     ledger.expire(set())
     assert [ledger.get(run_id)["status"] for run_id in (crashed, lost, echoed)] == ["error"] * 3
     assert ledger.get(lost)["checks"][0]["detail"] == module.WORKER_GONE
+
+
+def test_an_unknown_target_refuses_interactive_input(ledger):
+    ledger.assign(REVISION, "U1", "target", IMAGE)
+    run_id = begin(ledger, "experiment")
+
+    with pytest.raises(ValueError, match="run is not a running experiment"):
+        ledger.inject(run_id, 2, 1)
 
 
 def test_a_queued_run_waits_as_long_as_a_worker_sees_it(ledger, monkeypatch):

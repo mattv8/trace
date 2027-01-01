@@ -11,3 +11,4 @@ esp32-faults-test
 trace-esp32-sens-test
 trace-esp32-power-test
 trace-esp32-brownout-test
+trace-esp32c6-test

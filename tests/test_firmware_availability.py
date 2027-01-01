@@ -16,12 +16,18 @@ from fastapi.testclient import TestClient
 from firmware_fakes import FakeBackend
 from mcp.server.fastmcp.exceptions import ToolError
 from test_firmware_routes import firmware_design
+from test_firmware_uploads import C6_MPN, assembled, esp_build, esp_design
 
 from tracecad.api import create_app
 from tracecad.firmware import emulator_service, presence, worker
 from tracecad.firmware.inventory import EMULATOR_PARTS
 from tracecad.firmware.ledger import QUEUED_LIMIT_SECONDS, Ledger
-from tracecad.firmware.service import UNAVAILABLE_MESSAGE, FirmwareUnavailable, Lab
+from tracecad.firmware.service import (
+    UNAVAILABLE_MESSAGE,
+    FirmwareUnavailable,
+    Lab,
+    c6_presence_root,
+)
 from tracecad.mcp_server import create_server
 from tracecad.store import Store
 
@@ -80,9 +86,10 @@ def _submitted(ledger: Ledger, run_id: str) -> float | None:
 
 
 def test_emulator_parts_name_the_emulator_and_chip():
-    for part in EMULATOR_PARTS.values():
-        assert part["emulator"] == "qemu-esp32"
-        assert part["chip"] == "esp32"
+    assert EMULATOR_PARTS["ESP32-C6-MINI-1-N4"]["target"] == "esp32-c6-mini-1-n4"
+    for mpn, part in EMULATOR_PARTS.items():
+        expected = ("qemu-esp32c6", "esp32c6") if mpn == "ESP32-C6-MINI-1-N4" else ("qemu-esp32", "esp32")
+        assert (part["emulator"], part["chip"]) == expected
 
 
 def test_no_worker_lock_means_unavailable(tmp_path):
@@ -155,6 +162,34 @@ def test_hosted_run_is_refused_before_anything_is_stored(tmp_path):
     assert not list(tmp_path.rglob("ledger.sqlite3"))
 
 
+@pytest.mark.parametrize("c6", [False, True])
+@pytest.mark.parametrize("other_worker", [False, True])
+def test_unavailable_target_does_not_create_a_ledger(tmp_path, c6, other_worker):
+    store = Store(tmp_path)
+    design = esp_design("c6", C6_MPN) if c6 else firmware_design()
+    revision = store.save(design, None)["revision"]
+    lab = Lab(store, "hosted")
+    other = presence.Lease(tmp_path if c6 else c6_presence_root(tmp_path), "hosted")
+    if other_worker:
+        other.hold()
+    try:
+        with pytest.raises(FirmwareUnavailable):
+            lab.run(design["name"], revision, "U1", "functional")
+        with pytest.raises(FirmwareUnavailable):
+            lab.start(design["name"], revision, "U1")
+        assert not list(tmp_path.rglob("ledger.sqlite3"))
+    finally:
+        other.release()
+
+
+@pytest.mark.parametrize("operation", ["start", "live"])
+def test_no_worker_refuses_sessions_before_missing_project_lookup(tmp_path, operation):
+    lab = Lab(Store(tmp_path), "hosted")
+    with pytest.raises(FirmwareUnavailable):
+        getattr(lab, operation)("missing", REVISION, "U1")
+    assert not list(tmp_path.rglob("ledger.sqlite3"))
+
+
 def test_refusal_is_not_a_runtime_error():
     assert not issubclass(FirmwareUnavailable, RuntimeError)
     assert issubclass(FirmwareUnavailable, Exception)
@@ -185,6 +220,8 @@ def test_mcp_run_is_refused_with_the_same_sentence(tmp_path):
         anyio.run(server.call_tool, "firmware_run",
                   {"name": "garage-controller", "expected": REVISION, "ref": "U1", "scenario_id": "functional"})
     assert UNAVAILABLE_MESSAGE in str(refused.value)
+    assert str(tmp_path) not in str(refused.value)
+    assert not list(tmp_path.rglob("ledger.sqlite3"))
 
 
 def test_queued_hosted_run_expires_at_the_boundary(tmp_path):
@@ -245,21 +282,34 @@ def test_expiry_in_the_same_moment_prevents_the_claim(tmp_path):
     assert ledger.get(run["id"])["status"] == "error"
 
 
-def test_live_worker_admits_a_hosted_run(tmp_path):
+@pytest.mark.parametrize("c6", [False, True])
+@pytest.mark.parametrize("both", [False, True])
+def test_live_worker_admits_a_hosted_run(tmp_path, c6, both):
     store = Store(tmp_path)
-    store.save(firmware_design(), None)
+    design = esp_design("c6", C6_MPN) if c6 else firmware_design()
+    name = design["name"]
+    revision = store.save(design, None)["revision"]
     lab = Lab(store, "hosted")
-    flash = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
-    revision = store.inspect("garage-controller")["revision"]
-    worker = _worker(tmp_path)
+    raw = assembled(esp_build(13), bootloader_offset=0) if c6 else b"x" * (4 * 1024 * 1024)
+    roots = [c6_presence_root(tmp_path) if c6 else tmp_path]
+    if both:
+        roots.append(tmp_path if c6 else c6_presence_root(tmp_path))
+    workers = []
     try:
-        lab.register("garage-controller", revision, "U1", flash)
-        lab.scenario("garage-controller", revision, "U1", {"id": "functional", "end_ns": 100})
-        run = lab.run("garage-controller", revision, "U1", "functional")
+        lab.register(name, revision, "U1", base64.b64encode(raw).decode())
+        lab.scenario(name, revision, "U1", {"id": "functional", "end_ns": 100})
+        for root in roots:
+            workers.append(_worker(root))
+        profiles = lab.capabilities(name)["profiles"]
+        assert profiles["esp32-mini-1-n4"]["available"] is (not c6 or both)
+        assert profiles["esp32-c6-mini-1-n4"]["available"] is (c6 or both)
+        run = lab.run(name, revision, "U1", "functional")
         assert run["status"] == "queued"
         assert run["origin"] == "hosted"
+        assert run["target"] == ("esp32-c6-mini-1-n4" if c6 else "esp32-mini-1-n4")
     finally:
-        _stop(worker, kill=True)
+        for process in workers:
+            _stop(process, kill=True)
 
 
 def test_worker_reconciliation_ends_runs_nobody_took(tmp_path):
@@ -272,4 +322,8 @@ def test_worker_reconciliation_ends_runs_nobody_took(tmp_path):
 
 def test_the_service_runs_exactly_what_the_parts_table_names():
     named = {(part["emulator"], part["chip"]) for part in EMULATOR_PARTS.values()}
-    assert named == {(emulator_service.EMULATOR, emulator_service.CHIP)}
+    assert named == {(emulator_service.EMULATOR, emulator_service.CHIP), (emulator_service.C6, emulator_service.C6_CHIP)}
+    assert set(emulator_service.PARTS) == named
+    for emulator, chip in named:
+        assert emulator_service.machine(emulator) == chip
+        assert emulator_service.PARTS[emulator, chip].profile == emulator

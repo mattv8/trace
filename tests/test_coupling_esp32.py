@@ -29,6 +29,7 @@ from tracecad.sim.firmware.loop import GuestFailure
 END_NS = 1_000_000_000
 GUEST_END_NS = 1_020_000_000  # The run ends at 1 s, the loop later.
 POWER_ON = "R 0 f 1 1\n"
+C6_TARGET = "esp32-c6-mini-1-n4"
 
 
 def tap(*records, initial=None, sources=None):
@@ -344,6 +345,27 @@ def test_connected_pin_that_the_coupling_leaves_out_needs_a_reason():
     ignored = [{"gpio": gpio, "reason": "not part of this test"} for gpio in (0, 1, 3, 32)]
     with pytest.raises(ValueError, match="UNDECLARED: GPIO27 of U1 is connected to GPIO27"):
         esp32.check_mapping(example("garage-controller"), garage_coupling(ignored=ignored))
+
+
+def test_c6_mapping_cannot_use_the_classic_coupling_model():
+    design = {"components": [{
+        "ref": "U1", "mpn": "ESP32-C6-MINI-1-N4", "footprint": "RF_Module:ESP32-C6-MINI-1",
+        "pins": {"6": "OUT"},
+    }]}
+    chip = garage_coupling(target=C6_TARGET, enable=None, ignored=None,
+                           pins=[{"gpio": 3, "pad": "6", "output": DRIVE}])
+    with pytest.raises(ValueError, match=rf"UNSUPPORTED_TARGET:.*{C6_TARGET}"):
+        esp32.check_mapping(design, chip)
+
+
+def test_c6_flash_cannot_be_assembled_by_the_classic_coupling_adapter(tmp_path):
+    with pytest.raises(ValueError, match=rf"UNSUPPORTED_TARGET:.*{C6_TARGET}"):
+        esp32.assemble_flash(tmp_path, C6_TARGET)
+
+
+def test_c6_flash_cannot_create_a_classic_coupling_guest(tmp_path):
+    with pytest.raises(ValueError, match=rf"UNSUPPORTED_TARGET:.*{C6_TARGET}"):
+        esp32.Esp32Firmware(bytes(4 * 1024**2), C6_TARGET, image="", work=tmp_path, backend=FakeBackend())
 
 
 def fake_firmware(monkeypatch, work, execute, flash=bytes(4 * 1024 * 1024), **options):

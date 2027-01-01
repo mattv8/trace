@@ -35,11 +35,24 @@ def test_source_lock_has_full_commits_and_sha256():
         "keycodemapdb",
         "berkeley-softfloat-3",
         "berkeley-testfloat-3",
+        "esp-rom-elfs",
     }
-    for source in sources.values():
+    for name, source in sources.items():
         assert re.fullmatch(r"[0-9a-f]{40}", source["commit"])
-        assert archive_pins_commit(source["url"], source["commit"]), source["url"]
         assert re.fullmatch(r"[0-9a-f]{64}", source["sha256"])
+        if name == "esp-rom-elfs":
+            assert source["url"] == (
+                "https://github.com/espressif/esp-rom-elfs/releases/download/"
+                "20260528/esp-rom-elfs-20260528.tar.gz"
+            )
+            assert source["license_url"] == (
+                f"https://raw.githubusercontent.com/espressif/esp-rom-elfs/{source['commit']}/LICENSE"
+            )
+            assert source["member"] == "esp32c6_rev0_rom.elf"
+            assert source["member_sha256"] == "788e1d38724aeb8fd974fa10c4a7b089c02627d35342ce84b9e0b12b239f3551"
+            assert re.fullmatch(r"[0-9a-f]{64}", source["license_sha256"])
+        else:
+            assert archive_pins_commit(source["url"], source["commit"]), source["url"]
     dockerfile = (ROOT.parents[2] / "docker" / "Dockerfile").read_text()
     assert 'print(q["mirror"]); print(q["url"])' in dockerfile
 
@@ -181,6 +194,21 @@ def test_added_files_have_licence_header():
                 r"[A-Za-z0-9][A-Za-z0-9.+()-]*)*\s*(?:\*/)?\s*$",
                 header,
             ), patch
+
+
+def test_c6_lab_qtest_is_in_both_build_inputs():
+    name = "trace-esp32c6-test"
+    assert name in (ROOT / "qtests.txt").read_text().splitlines()
+    patches = ROOT / "patches"
+    series = (patches / "series").read_text().splitlines()
+    patch_name = "0034-esp32c6-lab.patch"
+    assert patch_name in series
+    lines = (patches / patch_name).read_text().splitlines()
+    assert f"+++ b/tests/qtest/{name}.c" in lines
+    assert any(
+        line.startswith("+") and "CONFIG_RISCV_ESP32C6'" in line and f"'{name}'" in line
+        for line in lines
+    )
 
 
 def has_gnu_patch():

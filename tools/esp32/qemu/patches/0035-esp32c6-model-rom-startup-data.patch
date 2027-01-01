@@ -1,0 +1,83 @@
+Subject: [PATCH] esp32c6: Model startup data omitted from the licensed ROM ELF
+
+The published ELF provides executable text and constants, but its ROM
+data-copy table references unpopulated initializer locations. Model
+only the startup data needed for the 4 MiB Flash boot path. The words
+below link to named symbols in the licensed ELF (whose version is fixed
+by its digest) or describe modeled hardware. This is not a raw ROM image.
+
+--- a/hw/riscv/esp32c6.c
++++ b/hw/riscv/esp32c6.c
+@@ -307,6 +307,62 @@
+                        qdev_get_gpio_in(DEVICE(&ms->intmatrix), 0 /* WIFI_MAC / ETH_MAC */));
+ }
+ 
++/*
++ * Source addresses for RAM initializers are from _data_table_start
++ * in esp32c6_rev0_rom.elf. Put the model values there so the guest ROM
++ * copies them on every boot, including software reset.
++ */
++static void esp32c6_model_rom_startup(const char *data, size_t length)
++{
++    static const char expected_digest[] =
++        "788e1d38724aeb8fd974fa10c4a7b089c02627d35342ce84b9e0b12b239f3551";
++    enum { COEXIST_VERSION_ADDRESS = 0x400425a0 };
++    static const char coexist_version[] = "unmodeled";
++    static const struct {
++        hwaddr address;
++        uint32_t value;
++    } words[] = {
++        { 0x400421ba, 0x4004db10 }, /* rom_default_cache_internal_table */
++        { 0x400421be, 0x4004d0d0 }, /* rom_default_heap_tlsf_table */
++        { 0x400421c2, 0x4004d980 }, /* spi_flash_encryption_default */
++        { 0x400421c6, 0x4004d940 }, /* spi_flash_chip_generic_default_config_data */
++        { 0x400421ca, 0x4004d8cc }, /* esp_flash_default_api_funcs */
++        { 0x400421ce, 0x4087fa08 }, /* modeled legacy flash chip descriptor */
++        { 0x400421d2, 0x4087fa24 }, /* empty legacy overrides select ROM defaults */
++        { 0x400421d6, 0x4004a680 }, /* ets_ops_default_table */
++        { 0x400421e4, COEXIST_VERSION_ADDRESS },
++        /* esp_rom_spiflash_chip_t, using QEMU's gd25q32 geometry. */
++        { 0x40042538, 0xc84016 },   /* JEDEC ID */
++        { 0x4004253c, 4 * MiB },    /* capacity */
++        { 0x40042540, 64 * KiB },   /* block */
++        { 0x40042544, 4 * KiB },    /* sector */
++        { 0x40042548, 256 },        /* page */
++        { 0x4004254c, 0xffff },     /* modeled writable status mask */
++        { 0x4004259c, 0x400495d0 }, /* __default_global_locale */
++        { 0x4004ffe4, 0x4004bcd8 }, /* crc8_be_table */
++        { 0x4004ffe8, 0x4004b0d8 }, /* crc16_be_table */
++        { 0x4004ffec, 0x4004b4d8 }, /* crc32_be_table */
++        { 0x4004fff0, 0x4004bdd8 }, /* crc8_le_table */
++        { 0x4004fff4, 0x4004b2d8 }, /* crc16_le_table */
++        { 0x4004fff8, 0x4004b8d8 }, /* crc32_le_table */
++        { 0x4004fffc, 0x4004ad74 }, /* ets_rom_layout */
++    };
++    g_autofree char *digest = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
++                                                          (const guchar *)data,
++                                                          length);
++
++    if (g_strcmp0(digest, expected_digest) != 0) {
++        return;
++    }
++    for (unsigned i = 0; i < ARRAY_SIZE(words); i++) {
++        uint32_t le_value = cpu_to_le32(words[i].value);
++        rom_add_blob_fixed("esp32c6 ROM startup data", &le_value, sizeof(le_value),
++                           words[i].address);
++    }
++    rom_add_blob_fixed("esp32c6 ROM coexist version", coexist_version,
++                       sizeof(coexist_version), COEXIST_VERSION_ADDRESS);
++}
++
+ /*
+  * Load only the ROM contents from Espressif's redistributable ELF. It
+  * also carries RAM layout and unwind metadata outside the ROM range.
+@@ -372,6 +428,9 @@
+         }
+         rom_add_blob_fixed("esp32c6 ROM ELF segment", data + offset, size, addr);
+     }
++    if (has_reset_vector) {
++        esp32c6_model_rom_startup(data, length);
++    }
+     return has_reset_vector;
+ }
+ 

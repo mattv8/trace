@@ -79,6 +79,7 @@ Use the full ordering code as the MPN. The supported parts are:
 | MPN | Target | Flash |
 |---|---|---|
 | ESP32-MINI-1-N4 | `esp32-mini-1-n4` | 4 MiB |
+| ESP32-C6-MINI-1-N4 | `esp32-c6-mini-1-n4` | 4 MiB |
 | TinyPICO | `tinypico` | 4 MiB |
 | ESP32-WROOM-32E-N4, -H4 | `esp32-wroom-32e-n4` | 4 MiB |
 | ESP32-WROOM-32E-N8, -H8 | `esp32-wroom-32e-n8` | 8 MiB |
@@ -93,8 +94,8 @@ The NINA targets use `d0wd-v3` with `qemu-esp32`. Their pin mapping was
 checked against u-blox UBX-17065507-R17 Figure 3 and Tables 4 and 27. Coupled
 fake-circuit and QEMU checks do not verify physical boot or RF behavior.
 
-Flash commands are compared with the datasheet of the 4 MiB part only. A command
-that the emulator does not carry out like that part leaves a record of an
+Classic ESP32 flash commands are compared with the datasheet of the 4 MiB part
+only. A command the emulator does not carry out like that part leaves a record of an
 unmodelled write, and the passing checks of the run become unknown. For 8 and
 16 MiB a missing record proves nothing. The emulator's README lists the
 [commands of the flash](../tools/esp32/qemu/README.md#the-commands-of-the-flash).
@@ -114,6 +115,64 @@ recent runs. Omit `revision` for the current head. Its `mcus` list leaves out
 the chips that Trace accepts. Unsupported targets cannot execute, although an
 explicitly declared unsupported MCU can have an image of at most 4 MiB assigned
 for exception identity.
+
+### ESP32-C6
+
+Set the component MPN to `ESP32-C6-MINI-1-N4`. Use the KiCad footprint
+`RF_Module:ESP32-C6-MINI-1`, or a valid `Project:` footprint with an HTTPS source
+and all 22 reviewed GPIO pad numbers. Trace checks those numbers for a project
+footprint; review the pad positions against the datasheet separately.
+
+The mapping follows Table 3-1 of [Espressif's ESP32-C6-MINI-1 & MINI-1U
+datasheet](https://documentation.espressif.com/esp32-c6-mini-1_mini-1u_datasheet_en.pdf).
+Use GPIO numbers in scenarios and module pad numbers in the design:
+
+| GPIO | Pad | GPIO | Pad |
+|---:|---:|---:|---:|
+| 0 | 12 | 12 (USB D−) | 17 |
+| 1 | 13 | 13 (USB D+) | 18 |
+| 2 | 5 | 14 | 19 |
+| 3 | 6 | 15 | 20 |
+| 4 | 9 | 16 (UART0 TX) | 31 |
+| 5 | 10 | 17 (UART0 RX) | 30 |
+| 6 | 15 | 18 | 24 |
+| 7 | 16 | 19 | 25 |
+| 8 | 22 | 20 | 26 |
+| 9 | 23 | 21 | 27 |
+|  |  | 22 | 28 |
+|  |  | 23 | 29 |
+
+Build for `esp32c6` and 4 MiB of flash. Upload one raw image of exactly
+4,194,304 bytes, or upload `bootloader.bin`, `partitions.bin` and `firmware.bin`.
+The executable headers use chip ID 13. The bootloader starts at `0x0`, the
+partition table at `0x8000`, and the app goes at the offset in its partition
+entry. The classic ESP32 layout starts its chip ID 0 bootloader at `0x1000`.
+Trace refuses cross-family reuse even when the flash sizes match.
+
+Use `firmware_capabilities` (also the HTTP `capabilities` route) to check
+`profiles["esp32-c6-mini-1-n4"]`. The profile reports the emulator
+(`qemu-esp32c6`), `available`, upload limits and supported modes, including
+`live: false` and `interactive: false`. Uploads don't need a worker. Hosted
+**Run** and **Record** use the C6 profile's readiness independently of classic
+ESP32 readiness. A local run can queue while its worker is absent.
+
+Use [a scripted scenario](#run-a-scenario) with pulls and timed digital inputs
+on connected, reviewed pins. The emulator records direct GPIO drive and
+release, software resets and UART0 transmit bytes. Run a saved scenario from
+**Scenarios** or through the agent. **Record** captures a diagnostic start
+without applying a scenario. C6 doesn't support live **Power on**, manual input,
+UART receive, analog input, digital feedback, circuit coupling, scheduled
+faults, simulated network peers, RF, USB protocols, the low-power CPU or
+advanced peripherals.
+
+A C6 qualification pass requires observed application entry and a verified
+stop at the requested chip time. The checks report `c6_evidence.app_ns`,
+`c6_evidence.terminal_ns` and the emulation limits. A reset or incomplete
+capture can make checks unknown; a directly observed failure still counts.
+See [the ESP-IDF fixture](esp32-lab.md#run-the-esp32-c6-fixture) for the example
+scenario and observed timings.
+
+### Inspect and save chip statements
 
 Call `firmware_chips(name, revision)` to see the chips of a revision. It returns
 `stated`, `accepted` and `open` lists. An open chip has a `statement` prepared
@@ -152,16 +211,17 @@ runs have to be repeated.
 
 The **Lab** tab has two parts, **Firmware** and **Circuit**. This section covers
 **Firmware**. Each microcontroller on the design has a device record there.
-The idle device panel contains **Power on**, **Record** and **Scenarios**.
-Powering on opens a full-width live bench; powering off restores the idle panel
-and **Runs**. A completed run's **Checks** appear prominently with its details.
+The idle device panel contains **Record** and **Scenarios**. A device with live
+support also offers **Power on**, which opens a full-width live bench.
+Powering off restores the idle panel and **Runs**. A completed run's
+**Checks** appear prominently with its details.
 
 - **Upload firmware** takes `bootloader.bin`, `partitions.bin` and `firmware.bin`,
   which PlatformIO writes into `.pio/build/<environment>/`. It also takes one raw
   flash image of exactly the module's flash size. The page checks the files
   before it sends them.
-- **Power on** starts a virtual device that runs the uploaded firmware in about
-  real time. It stays on until you press **Power off**, until the
+- **Power on** starts a supported classic ESP32 device that runs the uploaded
+  firmware in about real time. It stays on until you press **Power off**, until the
   [time limit of the project](#time-limit-progress-and-stop) is reached, or until
   nobody has watched it for 2 minutes. So you can reload the page, but closing it
   switches the device off 2 minutes later. When the limit comes near, **Allow**
@@ -387,8 +447,11 @@ Optional scenario `title` and `summary` are display metadata, stored separately
 from the hashed scenario; changing them does not change the scenario digest.
 Experiments use `kind="experiment"` and do not qualify. They run a saved scenario
 for as long as you like. With a `source_run` they repeat that run's firmware and
-scenario unchanged. Interactive input is available through the
-HTTP injection endpoint for eligible experiment GPIOs, not through MCP.
+scenario unchanged. The HTTP injection endpoint accepts manual input on
+eligible classic ESP32 experiment GPIOs. MCP has no injection tool. For C6,
+experiment admission and status report `injectable: []`; the HTTP endpoint
+refuses manual input with `not-injectable`. Put all input changes in the
+saved scenario before starting a C6 run.
 
 ### Diagnostic example
 
@@ -435,7 +498,8 @@ a previous failure.
 
 ### Timed UART and simulated peers
 
-For a UART0 experiment at 115200 baud, 8N1, put these fields in a
+These inputs and peers require a classic ESP32. For a UART0 experiment at
+115200 baud, 8N1, put these fields in a
 `firmware_scenario` and call `firmware_run` with `kind: "experiment"`:
 
 ```json
@@ -494,15 +558,19 @@ Add either form to a scenario's `checks`:
 ```
 
 Each check has exactly one of `contains` or `excludes`, with 1 to 256
-printable ASCII characters. The latter is a useful crash check. By default both search
-all UART0 output since power-on, including ROM and boot loader messages;
+printable ASCII characters. The latter is a useful crash check. On classic
+ESP32, both search UART0 output since power-on by default, including ROM and
+bootloader messages;
 `observe_from_ns` does not limit serial output. A missing `contains` or a
 found `excludes` fails. With no output, or output ending in the beginning of
 the search text, an otherwise absent match is unknown. A restart or unmodelled
 write can also make a passing check unknown. A failure stays a failure.
+On ESP32-C6 the checks use timed UART0 bytes from application entry to the
+first subsequent reset. The stored serial log still includes ROM and
+bootloader text.
 
-The second core starts at about 0.4 seconds and its startup reset can make a
-check unknown. Set `observe_from_ns` after that startup for a scenario to pass,
+On classic ESP32, the second core starts at about 0.4 seconds and its startup
+reset can make a check unknown. Set `observe_from_ns` after that startup for a scenario to pass,
 as in the example. A serial check shows what firmware printed, not what the
 board did.
 
@@ -522,7 +590,8 @@ true. The firmware wrote the text, so treat it as data.
 
 ### Analog inputs
 
-The analog diagnostic in `firmware/esp32_guest/lab_analog` reads GPIO34. For
+Analog inputs require a classic ESP32. The diagnostic in
+`firmware/esp32_guest/lab_analog` reads GPIO34. For
 example, with GPIO34 and GPIO25 connected to distinct reviewed nets:
 
 ```json
@@ -718,8 +787,9 @@ Agents use the MCP tools instead.
   change, and at the deadline otherwise. Phases are `waiting`, `starting`, `on`,
   `stopping` and `off`.
 - POST `register`, `build`, `scenario`, `run`, `inject` and `exception` take the
-  corresponding fields above. `inject` also accepts live sessions. It is refused
-  once the emulator of the run has ended, also while its checks go on.
+  corresponding fields above. `inject` also accepts supported classic ESP32
+  live sessions. It is refused once the emulator has ended, including while
+  Trace evaluates the checks.
 - POST `start` takes `expected`, `ref` and optionally `end_ns`, 10 s of chip
   time by default, and records it. POST `live` takes `expected` and `ref` and
   powers a device on. Each returns the run.

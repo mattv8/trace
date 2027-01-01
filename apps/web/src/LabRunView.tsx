@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ApiError, type createApi } from './api'
-import { firmwareUnavailableReason, type FirmwareCapabilities, type FirmwareRun, type FirmwareTimes, type HumanIoPart } from './firmwareLive'
+import { firmwareSupportsInteractive, firmwareUnavailableReason, type FirmwareCapabilities, type FirmwareRun, type FirmwareTimes, type HumanIoPart } from './firmwareLive'
 import { LabRunDetail } from './LabRunDetail.tsx'
 import type { RevisionMeta } from './RevisionSelect'
 import { LabExperiment } from './LabExperiment.tsx'
@@ -244,6 +244,8 @@ export function LabRunView({ api, name, revision, revisionMeta, history, now, cu
       ? <LabSerial key={`serial:${runId}`} mode={serialMode} text={serialPart.text} live={false} caption="Not on the time axis" pages={serialPart.pages} allowed={canWrite} resolvedTheme={resolved} linked={serialLinked} />
       : <LabSerial key={`serial:${runId}`} {...serial} mode={serialMode} note={loaded.problem && !serial.note ? 'Serial output is unavailable.' : serial.note} allowed={canWrite} resolvedTheme={resolved} linked={serialLinked} />}
     pins={<LabPins key={`pins:${runId}`} {...pins} position={position} onPosition={value => choose({ position: value !== null && value < pins.reachedNs ? value : null })} partNs={partNs} onPart={value => choose({ partNs: value })} labels={sameRevision ? labels : {}} liveWindowNs={liveWindowNs} onLiveWindow={setLiveWindowNs} optimistic={optimistic} optimisticAnalog={optimisticAnalog} draggingAnalog={draggingAnalog} linkedGpios={linkedGpios} onHoverGpio={setHoveredGpio} />}
-    experiment={<LabExperiment run={run} pins={capabilities.mcus.find(mcu => mcu.ref === run.ref)?.pins ?? {}} current={current} canWrite={canWrite} unavailable={firmwareUnavailableReason(capabilities)} busy={actionState.busy} notice={actionState.notice} problem={actionState.problem || repeatProblem} onStart={() => void perform(repeat)} onInject={(gpio, level) => void perform(() => inject(gpio, level))} />}
+    experiment={<LabExperiment run={run} pins={capabilities.mcus.find(mcu => mcu.ref === run.ref)?.pins ?? {}} current={current} canWrite={canWrite}
+      unavailable={firmwareUnavailableReason(capabilities, run.target)} interactive={firmwareSupportsInteractive(capabilities, run.target)}
+      busy={actionState.busy} notice={actionState.notice} problem={actionState.problem || repeatProblem} onStart={() => void perform(repeat)} onInject={(gpio, level) => void perform(() => inject(gpio, level))} />}
   />
 }

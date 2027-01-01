@@ -12,12 +12,13 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime
+from itertools import groupby
 from pathlib import Path
 
-URL = os.environ["TRACE_PUBLIC_URL"]
-PASSWORD = os.environ["STACK_PASSWORD"]
-PARTS = Path(sys.argv[1])
 SCENARIOS = json.loads(Path(__file__).with_name("scenarios.json").read_text())
+CLASSIC_TARGET = "esp32-mini-1-n4"
+C6_TARGET = "esp32-c6-mini-1-n4"
+C6_GPIO_RESPONSE_NS = 200_000_000
 ENDLESS_RUN_NS = 3600_000_000_000  # No machine gets to its end during this test.
 LONG_RUN_NS = 11_000_000_000  # Above 10 s a run is a long one.
 SHORT_RUN_NS = 1_000_000_000
@@ -28,7 +29,8 @@ CLIENT = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.coo
 def request(path, payload=None, expected=200):
     body = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(
-        URL + path, data=body, headers={"Content-Type": "application/json", "X-Trace-Request": "1"},
+        os.environ["TRACE_PUBLIC_URL"] + path, data=body,
+        headers={"Content-Type": "application/json", "X-Trace-Request": "1"},
     )
     try:
         response = CLIENT.open(req, timeout=30)
@@ -50,7 +52,7 @@ def design(name, component):
         "ref": "U1", "value": "ESP32-MINI-1-N4", "mpn": "ESP32-MINI-1-N4",
         "footprint": "RF_Module:ESP32-MINI-1", "x": 20, "y": 20,
         "pins": {"11": "feedback", "13": "output", "15": "input"},
-        "mcu": {"target": "esp32-mini-1-n4", "pads": {"32": "11", "25": "13", "27": "15"},
+        "mcu": {"target": CLASSIC_TARGET, "pads": {"32": "11", "25": "13", "27": "15"},
                 "source": "https://www.espressif.com/sites/default/files/documentation/esp32-mini-1_datasheet_en.pdf"},
     }
     part = {**default, **component}
@@ -60,10 +62,16 @@ def design(name, component):
         part["mcu"] = {**default["mcu"], **part["mcu"]}
     if "mpn" in component and "value" not in component:
         part["value"] = component["mpn"]
-    return {
+    result = {
         "name": name, "width": 40, "height": 40, "layers": 2,
         "components": [part],
     }
+    if part["footprint"] == "Project:c6-module":
+        # The emulation fixture represents the 22 reviewed GPIO pads.
+        result["project_footprints"] = {
+            "c6-module": json.loads(Path(__file__).with_name("c6-footprint.json").read_text()),
+        }
+    return result
 
 
 def wait_for(path, predicate, timeout=150):
@@ -170,35 +178,117 @@ def run_sessions(name):
     print(f"{name}: qualification unchanged: pass", flush=True)
 
 
-def run_scenario(row):
+def upload_payload(row, files):
+    if not row.get("flash_bytes"):
+        return "/build", {key + "_b64": base64.b64encode(data).decode() for key, data in files.items()}
+
+    # Independently assemble the pinned PlatformIO fixture layout to exercise raw upload.
+    flash = bytearray(b"\xff" * row["flash_bytes"])
+    for part_name, start, end in (("bootloader", row["bootloader_offset"], 0x8000),
+                                  ("partitions", 0x8000, 0x10000),
+                                  ("firmware", 0x10000, len(flash))):
+        data = files[part_name]
+        if not data or not 0 <= start <= end - len(data):
+            raise ValueError(f"Invalid {part_name} size or offset")
+        flash[start:start + len(data)] = data
+    return "/register", {"flash_b64": base64.b64encode(flash).decode()}
+
+
+def trace_events(run_path):
+    cursor = 0
+    while True:
+        page = request(f"{run_path}/trace?after={cursor}&limit=512")
+        yield from page["events"]
+        if not page["more"]:
+            return
+        cursor = page["next"]
+
+
+def check_c6_mirror(scenario, edges, resets, markers):
+    start = scenario["observe_from_ns"]
+    initial = next((level for at, level in reversed(edges) if at <= start), None)
+    changes = [(at, level) for at, level in edges if at > start]
+    if initial != 0 or [level for _, level in changes] != [1, 0] or resets:
+        raise RuntimeError(f"Expected GPIO3 low, one high pulse and no reset: {edges=}, {resets=}")
+    for (at, level), stimulus in zip(changes, scenario["inputs"], strict=True):
+        if level != stimulus["level"] or not 0 <= at - stimulus["at_ns"] <= C6_GPIO_RESPONSE_NS:
+            raise RuntimeError(f"GPIO3 edge {(at, level)} did not follow GPIO2 stimulus {stimulus}")
+    if markers != ["C6 APP READY", "C6 GPIO3 HIGH", "C6 GPIO3 LOW"]:
+        raise RuntimeError(f"Unexpected C6 UART markers: {markers}")
+    rise, fall = (at for at, _ in changes)
+    print(f"GPIO3 high at {rise} ns, low at {fall} ns, width {fall - rise} ns, no reset", flush=True)
+
+
+def check_c6_reset(edges, resets, markers):
+    if (len(resets) != 1 or resets[0]["scope"] != "digital"
+            or resets[0]["detail"] not in ("SW", "SW_CPU")):
+        raise RuntimeError(f"Expected one digital software reset: {resets}")
+    reset = resets[0]["at_ns"]
+    before = [(at, level) for at, level in edges if at < reset]
+    after = [(at, level) for at, level in edges if at > reset]
+    if (len(before) < 3 or [level for _, level in before[-3:]] != [0, 1, "Z"]
+            or not after or after[-1][1] != 0):
+        raise RuntimeError(f"Expected GPIO3 to drive low, high, release, and recover low: {edges}")
+    released = before[-1][0]
+    if not 400_000_000 <= reset - released <= 700_000_000:
+        raise RuntimeError(f"GPIO3 release at {released} ns did not precede reset at {reset} ns by 500 ms")
+    expected = ["C6 APP READY", "C6 GPIO3 HIGH", "C6 GPIO3 RELEASED", "C6 SOFTWARE RESET", "C6 APP READY"]
+    if markers[:len(expected)] != expected or markers.count("C6 APP READY") != 2:
+        raise RuntimeError(f"Expected release and reset markers followed by a second app boot: {markers}")
+    print(f"GPIO3 released at {released} ns, software reset at {reset} ns, app rebooted", flush=True)
+
+
+def check_c6_run(row, run_path, checks):
+    scenario = row["scenario"]
+    evidence = checks[0].get("c6_evidence", {})
+    app = evidence.get("app_ns")
+    if (type(app) is not int or not 0 <= app < scenario["observe_from_ns"]
+            or evidence.get("terminal_ns") != scenario["end_ns"]
+            or any(check.get("c6_evidence") != evidence for check in checks)):
+        raise RuntimeError(f"Missing complete C6 application and terminal evidence: {checks}")
+    events = list(trace_events(run_path))
+    resets = [event for event in events if event["kind"] == "reset"]
+    output = [event for event in events if event["kind"] == "gpio" and event["gpio"] == 3 and not event.get("boot")]
+    edges = [(next(same)["at_ns"], level) for level, same in groupby(output, key=lambda event: event["level"])]
+    serial = request(run_path + "/serial")
+    markers = [line for line in serial["text"].splitlines()
+               if line.startswith(("C6 APP READY", "C6 GPIO3 ", "C6 SOFTWARE RESET"))]
+    if row["status"] == "pass":
+        check_c6_mirror(scenario, edges, resets, markers)
+    else:
+        check_c6_reset(edges, resets, markers)
+    print(f"C6 application entry {app} ns, terminal {evidence['terminal_ns']} ns", flush=True)
+
+
+def scenario_available(capabilities, target):
+    profile = capabilities.get("profiles", {}).get(target)
+    if profile is not None:
+        return profile["available"]
+    # Older servers only advertised classic readiness.
+    return target != C6_TARGET and capabilities["available"]
+
+
+def run_scenario(row, parts):
     name = row["project"]
     print(f"{name}: starting", flush=True)
     component = row.get("component", {})
     revision = request("/api/snapshots", {"design": design(name, component), "expected": None})["revision"]
     base = f"/api/projects/{name}/firmware"
     target = {"expected": revision, "ref": component.get("ref", "U1")}
-    directory = (PARTS / row.get("firmware_dir", "lab-diagnostic")).resolve()
-    directory.relative_to(PARTS.resolve())
+    directory = (parts / row.get("firmware_dir", "lab-diagnostic")).resolve()
+    directory.relative_to(parts.resolve())
     files = {name: (directory / f"{name}.bin").read_bytes() for name in ("bootloader", "partitions", "firmware")}
-    if row.get("flash_bytes"):
-        flash = bytearray(b"\xff" * row["flash_bytes"])
-        for part_name, start, end in (("bootloader", 0x1000, 0x8000), ("partitions", 0x8000, 0x10000),
-                                      ("firmware", 0x10000, len(flash))):
-            data = files[part_name]
-            if not data or len(data) > end - start:
-                raise ValueError(f"Invalid {part_name} size")
-            flash[start:start + len(data)] = data
-        request(base + "/register", {**target, "flash_b64": base64.b64encode(flash).decode()})
-    else:
-        images = {key + "_b64": base64.b64encode(data).decode() for key, data in files.items()}
-        request(base + "/build", {**target, **images})
+    upload_path, images = upload_payload(row, files)
+    request(base + upload_path, {**target, **images})
     request(base + "/scenario", {**target, "scenario": row["scenario"]})
-    capabilities = wait_for(base + "/capabilities", lambda value: value["available"])
+    scenario_target = row.get("target", CLASSIC_TARGET)
+    capabilities = wait_for(base + "/capabilities", lambda value: scenario_available(value, scenario_target))
     if "target" in row and not any(mcu["ref"] == target["ref"] and mcu["target"] == row["target"]
                                    for mcu in capabilities["mcus"]):
         raise RuntimeError(f"{name}: expected target {row['target']}")
     run = request(base + "/run", {**target, "scenario_id": row["scenario"]["id"]})
-    status = wait_for(base + "/runs/" + run["id"], lambda value: value["status"] not in ("queued", "running"))
+    run_path = f"{base}/runs/{run['id']}"
+    status = wait_for(run_path, lambda value: value["status"] not in ("queued", "running"))
     if status["status"] != row["status"]:
         raise RuntimeError(f"{name}: expected {row['status']}, got {status}")
     checks = status["checks"]
@@ -209,29 +299,27 @@ def run_scenario(row):
     ):
         raise RuntimeError(f"{name}: unexpected checks: {checks}")
     if "serial_contains" in row:
-        serial = request(base + "/runs/" + run["id"] + "/serial")
+        serial = request(run_path + "/serial")
         if row["serial_contains"] not in serial["text"]:
             raise RuntimeError(f"{name}: serial text missing")
     print(f"{name}: {status['status']}", flush=True)
     if "trace_pulse_gpio" in row:
-        events = []
-        cursor = 0
-        while True:
-            page = request(f"{base}/runs/{run['id']}/trace?after={cursor}&limit=512")
-            events.extend(page["events"])
-            if not page["more"]:
-                break
-            cursor = page["next"]
         gpio = row["trace_pulse_gpio"]
-        levels = [event["level"] for event in events if event.get("kind") == "gpio" and event.get("gpio") == gpio]
+        levels = [event["level"] for event in trace_events(run_path)
+                  if event.get("kind") == "gpio" and event.get("gpio") == gpio]
         if not any(level == 1 and levels[index + 1] == 0 for index, level in enumerate(levels[:-1])):
             raise RuntimeError(f"GPIO{gpio} pulse missing")
         print(f"GPIO{gpio} pulse: pass", flush=True)
-    if row["status"] == "pass":
+    c6 = row.get("target") == C6_TARGET
+    if c6:
+        check_c6_run(row, run_path, checks)
+    if row["status"] == "pass" or c6:
         qualification = request(base + "/qualification")
-        if qualification["status"] != "pass":
-            raise RuntimeError(f"Qualification did not pass: {qualification}")
-        print("Qualification: pass", flush=True)
+        expected = "pass" if row["status"] == "pass" else "blocked"
+        if (qualification["status"] != expected
+                or c6 and [item["status"] for item in qualification["rows"]] != [row["status"]]):
+            raise RuntimeError(f"{name}: expected {expected} qualification, got {qualification}")
+        print(f"Qualification: {expected}", flush=True)
 
 
 class ImpedanceRequest:
@@ -445,37 +533,43 @@ def take_turns(name, command):
     print("One emulator: long runs and impedance take turns: pass", flush=True)
 
 
-request("/api/auth/login", {"email": "stack@example.test", "password": PASSWORD})
-mode, details = sys.argv[2], sys.argv[3:]
-PROJECT = SCENARIOS[0]["project"]
-if mode == "run":
-    for scenario in SCENARIOS:
-        run_scenario(scenario)
-    run_sessions(PROJECT)
-elif mode == "simulation":
-    simulation()
-elif mode == "simulation-offline":
-    simulation_offline()
-elif mode == "cad-restart":
-    cad_restart(PROJECT, details)
-elif mode == "works":
-    works_with(PROJECT, int(details[0]))
-elif mode == "qualify":
-    qualify(PROJECT)
-elif mode == "wait":
-    leave_waiting(PROJECT, Path(details[0]))
-elif mode == "off":
-    switched_off(PROJECT, Path(details[0]), details[1:])
-elif mode == "go-on":
-    check_done(json.loads(Path(details[0]).read_text())["waiting"])
-    print("The run that waited has worked: pass", flush=True)
-elif mode == "one":
-    check_stored()
-    take_turns(PROJECT, details)
-elif mode == "old":
-    check_places(PROJECT, 0)
-    check_stored()
-    refuses(PROJECT)
-    print("Old Compose: run refused with HTTP 503", flush=True)
-else:
-    raise ValueError("Unknown mode: " + mode)
+def main():
+    request("/api/auth/login", {"email": "stack@example.test", "password": os.environ["STACK_PASSWORD"]})
+    mode, details = sys.argv[2], sys.argv[3:]
+    project = SCENARIOS[0]["project"]
+    if mode == "run":
+        parts = Path(sys.argv[1])
+        for scenario in SCENARIOS:
+            run_scenario(scenario, parts)
+        run_sessions(project)
+    elif mode == "simulation":
+        simulation()
+    elif mode == "simulation-offline":
+        simulation_offline()
+    elif mode == "cad-restart":
+        cad_restart(project, details)
+    elif mode == "works":
+        works_with(project, int(details[0]))
+    elif mode == "qualify":
+        qualify(project)
+    elif mode == "wait":
+        leave_waiting(project, Path(details[0]))
+    elif mode == "off":
+        switched_off(project, Path(details[0]), details[1:])
+    elif mode == "go-on":
+        check_done(json.loads(Path(details[0]).read_text())["waiting"])
+        print("The run that waited has worked: pass", flush=True)
+    elif mode == "one":
+        check_stored()
+        take_turns(project, details)
+    elif mode == "old":
+        check_places(project, 0)
+        check_stored()
+        refuses(project)
+        print("Old Compose: run refused with HTTP 503", flush=True)
+    else:
+        raise ValueError("Unknown mode: " + mode)
+
+
+if __name__ == "__main__":
+    main()

@@ -12,7 +12,7 @@ from pathlib import Path
 from . import evidence, pintrace
 from .engineering import measurement_only_ids
 from .esp32.acceptance_profile import OUTPUT_PINS
-from .firmware.inventory import esp32_with_pins
+from .firmware.inventory import esp32_with_pins, is_classic_esp32_target
 from .store import Store
 
 SCENARIO_TITLES = {
@@ -304,7 +304,8 @@ def firmware_view(store: Store, name: str, revision: str | None = None) -> dict 
             seen_physical.add(item["id"])
             if len(seen_physical) == len(measured):
                 break
-    accepts = esp32 is not None and any(str(pin) in esp32["pins"] for pin in OUTPUT_PINS)
+    accepts = (esp32 is not None and is_classic_esp32_target(esp32["target"])
+               and any(str(pin) in esp32["pins"] for pin in OUTPUT_PINS))
     view = {"revision": project["revision"], "current_firmware": None,
             "record_command": f'tracecad esp32 accept --project {project["name"]}' if accepts else None,
             "physical_items": physical, "records": [], "unreadable": []}

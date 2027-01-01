@@ -525,7 +525,7 @@ def test_the_fault_command_accepts_a_project_on_its_esp32_pins(world):
 
 def test_the_fault_command_refuses_a_project_without_an_esp32_before_launching(world):
     world.store.save(example("led-circuit"), None)
-    with pytest.raises(ValueError, match="the project needs one supported ESP32 with GPIO 25, 27 and 32 connected"):
+    with pytest.raises(ValueError, match="one supported classic ESP32 with GPIO 25, 27 and 32 connected"):
         run_faults(world, cases=["A8"], project="led-circuit")
     assert world.calls() == []
 

@@ -39,7 +39,7 @@ def test_sessions_do_not_advance_evidence_transition_order(tmp_path):
 @pytest.fixture
 def ledger(tmp_path):
     result = Ledger(tmp_path)
-    result.assign(REVISION, "U1", "target", IMAGE)
+    result.assign(REVISION, "U1", "esp32-mini-1-n4", IMAGE)
     return result
 
 
@@ -57,7 +57,7 @@ def test_session_inputs_and_validation(ledger, kind):
     run = session(ledger, kind)
     digest = hashlib.sha256(json.dumps(SCENARIO, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     assert (run["kind"], run["status"], run["target"], run["image"], run["scenario"], run["digest"]) == (
-        kind, "queued", "target", IMAGE, SCENARIO, digest
+        kind, "queued", "esp32-mini-1-n4", IMAGE, SCENARIO, digest
     )
     with ledger._db() as db:
         assert db.execute("SELECT count(*) FROM scenarios").fetchone()[0] == 0

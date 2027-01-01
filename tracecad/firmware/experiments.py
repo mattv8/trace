@@ -3,8 +3,11 @@
 import json
 import shutil
 
+from tracecad.esp32.flash import ESP32_PROFILE
+
 from . import presence
 from .emulator_service import END_NS_LIMIT
+from .inventory import target_emulator
 from .ledger import MAX_JSON_BYTES
 from .models import Scenario
 from .network_link import make_peer
@@ -18,22 +21,30 @@ def capabilities(store, hosted: bool) -> dict[str, bool]:
     return {"firmware_couple": ready and bool(shutil.which("ngspice")), "firmware_network": ready}
 
 
+def _require_network_target(target: str) -> None:
+    if target_emulator(target) != ESP32_PROFILE:
+        raise ValueError(f"Network experiments require classic ESP32; {target} is unsupported")
+
+
 def register_tools(expose, store, *, hosted: bool):
     lab = Lab(store, "hosted" if hosted else "local", "agent")
 
     @expose
     def firmware_couple(name: str, expected: str, ref: str, coupling: str, corner: str = "nominal") -> dict:
-        """Run the assigned ESP32 image against a saved circuit coupling, not a recording.
+        """Run the assigned classic ESP32 image against a saved circuit coupling, not a recording.
 
         One corner, one solver, no fault scripts. Follow lab_run_status for the closed-loop report.
         This experiment cannot qualify firmware or hardware.
         """
+        from tracecad.sim.firmware.esp32 import require_coupling_target
+
         from . import coupled
 
         if not capabilities(store, hosted)["firmware_couple"]:
             raise ValueError("Hosted closed-loop emulator and ngspice required")
 
-        def prepare(design, _mcu, image):
+        def prepare(design, mcu, image):
+            require_coupling_target(mcu["target"])
             return coupled.prepare(design, ref, image, coupling, corner)
 
         return _followed(lab._session(name, expected, ref, "experiment", prepare))
@@ -41,7 +52,7 @@ def register_tools(expose, store, *, hosted: bool):
     @expose
     def firmware_network(name: str, expected: str, ref: str, hostname: str, path: str, message: str,
                          gpio: int, level: int, end_ns: int) -> dict:
-        """Run a hosted ESP32 against an isolated WebSocket peer on trace-netsim (open AP, port 80).
+        """Run a hosted classic ESP32 against a trace-netsim WebSocket peer (open AP, port 80).
 
         The peer answers local DNS, checks the upgrade and Host, sends one ASCII message (up to 256 bytes),
         closes and checks for reconnect and a subsequent GPIO change. No external network. Up to 60 s.
@@ -51,6 +62,7 @@ def register_tools(expose, store, *, hosted: bool):
             raise ValueError("Hosted network emulator required")
 
         def prepare(_design, mcu, _image):
+            _require_network_target(mcu["target"])
             if str(gpio) not in mcu["pins"] or not 0 <= gpio < 34 or level not in (0, 1):
                 raise ValueError("Select a connected output GPIO and level 0 or 1")
             if not 1 <= end_ns <= END_NS_LIMIT:
@@ -101,6 +113,7 @@ def _reply_time(folder, observations, gpio, level):
 
 
 def network(run, backend, folder, pins, look):
+    _require_network_target(run["target"])
     scenario = run["scenario"]
     request = scenario["network"]
     peer = {key: request[key] for key in ("hostname", "path", "message")}

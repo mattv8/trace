@@ -56,6 +56,7 @@ IS_DISPOSABLE = "kind IN ('experiment','start','live') AND status NOT IN ('queue
 RUN_OVERHEAD_BYTES = 64 * 1024  # What the rows and pages of a removed run may free beyond its contents and events.
 EVENT_OVERHEAD_BYTES = 256  # SQLite's row and index entries take more room than the text of a small event.
 BUILD_PARTS = ("bootloader", "partitions", "firmware")
+_CLASSIC_BUILD_PROFILE = "qemu-esp32"
 MAX_MARKS = 2000
 EVIDENCE_STOPPED = "stopped before the run ended"
 NOT_IN_ORDER = 'Read this recording from the start with "after": its events are not stored in the order of time.'
@@ -66,6 +67,13 @@ FIRST_LEDGER_BYTES = 256 * 1024  # A new ledger is 32 pages of 4 KiB; this leave
 
 def interactive(kind: str) -> bool:
     return kind in INTERACTIVE
+
+
+def accepts_commands(run: dict) -> bool:
+    """Only classic ESP32 accepts commands alongside the saved script."""
+    from tracecad.firmware.inventory import is_classic_esp32_target
+
+    return interactive(run["kind"]) and is_classic_esp32_target(run["target"])
 
 
 class CapacityReached(ValueError):
@@ -98,6 +106,13 @@ def _check_build_part(part: str, sha256: str, size: int) -> None:
     _hex(sha256, 64)
     if type(size) is not int or size <= 0:
         raise ValueError("invalid build part size")
+
+
+def _build_bootloader_offset(profile: str) -> int:
+    # The checking worker opens ledgers without loading the design engine.
+    from tracecad.esp32.flash import bootloader_offset
+
+    return bootloader_offset(profile)
 
 
 def stage_image_transfer(root: Path, source_path: Path, digest: str, expected_size: int):
@@ -1161,7 +1176,7 @@ class Ledger:
                 raise ValueError("analog input requires a live run")
             work = works.row_of(db, run_id)
             has_ended = run["status"] != "running" or work is not None and not work["takes_inputs"]
-            if not interactive(run["kind"]) or has_ended:
+            if not accepts_commands(run) or has_ended:
                 raise ValueError("run is not a running experiment")
             state = _input_state(db, run_id)
             if mv is None:
@@ -1186,7 +1201,7 @@ class Ledger:
     def commands(self, run_id: str) -> list[dict]:
         with self._db() as db:
             run = self._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
-            if not interactive(run["kind"]) or run["status"] != "running":
+            if not accepts_commands(run) or run["status"] != "running":
                 raise ValueError("run is not a running experiment")
             rows = db.execute("SELECT command FROM commands WHERE run_id=? AND dispatched=0 ORDER BY seq",
                               (run_id,)).fetchall()
@@ -1198,7 +1213,7 @@ class Ledger:
         matched = False
         with self._db() as db:
             run = self._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
-            if not interactive(run["kind"]) or run["status"] != "running":
+            if not accepts_commands(run) or run["status"] != "running":
                 raise ValueError("run is not a running experiment")
             row = db.execute(
                 "SELECT seq,command FROM commands WHERE run_id=? AND dispatched=1 ORDER BY seq LIMIT 1",
@@ -1307,22 +1322,28 @@ class Reader:
     def _read_with_timeout(self, timeout: float = 0.5):
         return _reading(self.path, timeout=timeout)
 
-    def find_build_part(self, part: str, sha256: str, size: int, *, timeout: float = 0.5) -> list[dict]:
-        """The stored images that contain this part, and where."""
+    def find_build_part(self, part: str, sha256: str, size: int, *,
+                        profile: str = _CLASSIC_BUILD_PROFILE, timeout: float = 0.5) -> list[dict]:
+        """The stored images of this profile that contain this part, and where."""
         _check_build_part(part, sha256, size)
+        offset = _build_bootloader_offset(profile)
         if not self.path.exists():
             return []
         with self._read_with_timeout(timeout) as db:
             if not _has_table(db, "build_parts"):
                 return []
             return [dict(row) for row in db.execute(
-                "SELECT image,offset,size FROM build_parts WHERE part=? AND sha256=? AND size=? ORDER BY image",
-                (part, sha256, size))]
+                """SELECT item.image,item.offset,item.size FROM build_parts item
+                   JOIN build_parts boot ON boot.image=item.image AND boot.part='bootloader'
+                   WHERE item.part=? AND item.sha256=? AND item.size=? AND boot.offset=?
+                   ORDER BY item.image""", (part, sha256, size, offset))]
 
-    def find_assembled_image(self, boot_sha: str, part_sha: str, app_sha: str, *, timeout: float = 0.5) -> list[str]:
-        """The stored images that were built from exactly these three parts."""
+    def find_assembled_image(self, boot_sha: str, part_sha: str, app_sha: str, *,
+                             profile: str = _CLASSIC_BUILD_PROFILE, timeout: float = 0.5) -> list[str]:
+        """The stored images of this profile built from exactly these three parts."""
         for digest in (boot_sha, part_sha, app_sha):
             _hex(digest, 64)
+        offset = _build_bootloader_offset(profile)
         if not self.path.exists():
             return []
         with self._read_with_timeout(timeout) as db:
@@ -1333,7 +1354,8 @@ class Reader:
                    JOIN build_parts partitions ON partitions.image=boot.image AND partitions.part='partitions'
                    JOIN build_parts firmware ON firmware.image=boot.image AND firmware.part='firmware'
                    WHERE boot.part='bootloader' AND boot.sha256=? AND partitions.sha256=? AND firmware.sha256=?
-                   ORDER BY boot.image""", (boot_sha, part_sha, app_sha))]
+                     AND boot.offset=?
+                   ORDER BY boot.image""", (boot_sha, part_sha, app_sha, offset))]
 
     def reclaimable_upper_bound(self, revision: str,
                                 shared_inodes: set[tuple[int, int]] | None = None) -> tuple[int, int]:

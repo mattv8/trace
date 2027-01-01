@@ -6,11 +6,32 @@ from threading import Barrier, Event
 
 import pytest
 
-from tracecad.firmware.ledger import Ledger
+from tracecad.firmware.ledger import Ledger, Reader
 
 REVISION = "a" * 32
 DESIGN = "b" * 64
 IMAGE = "c" * 64
+
+
+def test_build_cache_keeps_architectures_separate(tmp_path):
+    ledger = Ledger(tmp_path)
+    boot, partitions, app = ("1" * 64, "2" * 64, "3" * 64)
+    base_parts = [("partitions", partitions, 0x8000, 32), ("firmware", app, 0x10000, 48)]
+    classic, c6 = "4" * 64, "5" * 64
+    ledger.assign(REVISION, "U1", "esp32-mini-1-n4", classic,
+                  parts=[("bootloader", boot, 0x1000, 48), *base_parts])
+    ledger.assign("f" * 32, "U1", "esp32-c6-mini-1-n4", c6,
+                  parts=[("bootloader", boot, 0, 48), *base_parts])
+
+    reader = Reader(tmp_path)
+    assert reader.find_assembled_image(boot, partitions, app) == [classic]
+    assert reader.find_assembled_image(boot, partitions, app, profile="qemu-esp32c6") == [c6]
+    assert reader.find_build_part("partitions", partitions, 32) == [
+        {"image": classic, "offset": 0x8000, "size": 32},
+    ]
+    assert reader.find_build_part("partitions", partitions, 32, profile="qemu-esp32c6") == [
+        {"image": c6, "offset": 0x8000, "size": 32},
+    ]
 
 
 def prepared(tmp_path):
@@ -409,6 +430,20 @@ def test_run_captures_immutable_inputs_and_complete_history(tmp_path):
     with pytest.raises(ValueError):
         ledger.finish(run["id"], "fail", [], "engine")
     assert ledger.snapshot(REVISION)["runs"][0]["status"] == "pass"
+
+
+def test_c6_experiment_cannot_queue_or_dispatch_interactive_commands(tmp_path):
+    ledger = Ledger(tmp_path)
+    ledger.assign(REVISION, "U1", "esp32-c6-mini-1-n4", IMAGE)
+    ledger.save_scenario(REVISION, "U1", {"id": "test", "end_ns": 100})
+    run = ledger.enqueue(REVISION, DESIGN, "U1", "test", "experiment", "local")
+    ledger.claim("local")
+    with pytest.raises(ValueError):
+        ledger.inject(run["id"], 2, 1)
+    with pytest.raises(ValueError):
+        ledger.commands(run["id"])
+    with pytest.raises(ValueError):
+        ledger.acknowledge(run["id"], 2, 1)
 
 
 def test_claim_is_atomic_and_experiments_are_separate(tmp_path):

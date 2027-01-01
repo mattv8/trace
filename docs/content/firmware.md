@@ -6,23 +6,19 @@ Firmware Lab runs a program on a virtual device. It emulates firmware; it doesn�
 
 Open a project with a supported microcontroller and choose **Lab → Firmware**, then **Upload firmware**. Use only firmware you trust.
 
-The centered **No firmware runs yet** panel fills the bench until you select a run. The device offers **Power on**, **Record** and **Scenarios**. **Copy prompt** asks your agent for a test. Titles and summaries don’t change test identity.
+For the **ESP32-C6-MINI-1-N4**, upload a 4 MiB flash image or the bootloader, partition table and application files. A saved C6 scenario can run from **Scenarios** once your agent writes it. C6 inputs are scripted; there's no live bench or manual input. See the [ESP32-C6 reference](https://github.com/mattv8/trace/blob/development/docs/firmware-lab.md#esp32-c6). The screenshots use a classic ESP32.
 
-![The U1 device of an example project with Upload firmware and no runs yet](shot:firmware)
+![The U1 classic ESP32 device with Upload firmware and no runs yet](shot:firmware)
 
-## 2. Explore the live bench
+## 2. Explore the classic ESP32 live bench
 
-Choose **Power on** for the live bench. In **Board I/O**, hold button cards, choose **Restart**, or adjust analog sliders and presets. **Serial output** streams firmware text. Under **Pins → Show**, pick **Last 10 s** or **Last 60 s**. **Power off** restores the idle panel.
-
-On very wide screens, **Board I/O**, **Serial output** and **Pins** sit in three columns below the live power bar. **Board I/O** and **Serial output** stay visible as you scroll.
+Choose **Power on** for the live bench. In **Board I/O**, hold button cards, choose **Restart**, or adjust analog sliders. **Serial output** streams firmware text. Under **Pins → Show**, pick **Last 10 s** or **Last 60 s**. **Power off** restores the idle panel.
 
 ![The live bench with Board I/O cards, Serial output and live Pins](shot:firmware-live)
 
 ## 3. Review a run
 
-Select a run under **Runs**. Compare **Pins** with what you expected, then review **Checks** below it. On wide screens, checks use two columns. Replay **Board I/O** tiles are compact horizontal readouts; an empty ended or restricted **Serial output** collapses.
-
-In this example, the **quiet** check began at 1.5 s; it doesn’t establish the voltage during startup.
+Select a run under **Runs**. Compare **Pins** with what you expected, then review **Checks**. In this example, the **quiet** check starts at 1.5 s, so it doesn’t establish the startup level.
 
 ![Five passing checks with GPIO27’s uncertainty ending before observation](shot:firmware-checks)
 
@@ -36,11 +32,7 @@ Expand **Stored firmware records**, then **Scenarios and checks**. An ESP32 faul
 
 ![The PRO-only reset under Scenarios and checks, with the failed modelled check still visible](shot:diagnostic-reset)
 
-## 5. Ask for a hosted experiment
-
-Ask your agent about hosted experiments. These don’t count toward qualification. The [Firmware Lab reference](https://github.com/mattv8/trace/blob/development/docs/firmware-lab.md) lists their limits.
-
-## 6. Make room for another run
+## 5. Make room for another run
 
 In **Account → Firmware storage**, owners can select finished recordings and choose **Review deletion**. Check the project before permanently deleting them. Running jobs and qualification records stay protected.
 
@@ -48,6 +40,7 @@ In **Account → Firmware storage**, owners can select finished recordings and c
 
 ## Next
 
+- [Run a scenario or hosted experiment](https://github.com/mattv8/trace/blob/development/docs/firmware-lab.md#run-a-scenario)
 - [Simulate a circuit](/docs/lab/)
 - [Read Lab results](/docs/results/)
 - [Download project files](/docs/files/)

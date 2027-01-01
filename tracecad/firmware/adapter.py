@@ -2,9 +2,16 @@
 
 import re
 
-from tracecad.firmware.models import UART_BYTE_NS, Check, Scenario, validate_scenario
+from tracecad.firmware.models import (
+    C6_TARGET,
+    UART_BYTE_NS,
+    Check,
+    Scenario,
+    validate_scenario,
+)
 
 _GPIO = set(range(20)) | {21, 22, 23, 25, 26, 27} | set(range(32, 40))
+_C6_GPIO = set(range(24)) - {10, 11}
 _NUMBER = re.compile(r"0|[1-9][0-9]*", re.ASCII)
 
 
@@ -17,7 +24,8 @@ def lab_script(scenario: Scenario, mcu: dict) -> str:
     used |= {int(pin) for pin in scenario.pulls}
     used |= {pin for link in scenario.feedback for pin in (link.input, link.output)}
     used |= {item.gpio for item in scenario.analog or []}
-    if not used <= _GPIO or any(link.output >= 34 for link in scenario.feedback):
+    supported = _C6_GPIO if mcu.get("target") == C6_TARGET else _GPIO
+    if not used <= supported or any(link.output >= 34 for link in scenario.feedback):
         raise ValueError("unsupported physical GPIO")
     inputs = sorted(scenario.inputs, key=lambda item: (item.at_ns, item.gpio))
     if any(item.at_ns >= scenario.end_ns for item in inputs):
@@ -43,7 +51,7 @@ def lab_events(text: str, end_ns: int) -> list[dict]:
     return [event for event, _ in _lab_records(text, end_ns)]
 
 
-def _lab_records(text: str, end_ns: int) -> list[tuple[dict, int | None]]:
+def _lab_records(text: str, end_ns: int, *, c6: bool = False) -> list[tuple[dict, int | None]]:
     if not text.endswith("\n"):
         raise ValueError("incomplete lab event stream")
     lines = text.splitlines()
@@ -53,6 +61,14 @@ def _lab_records(text: str, end_ns: int) -> list[tuple[dict, int | None]]:
     previous = 0
     for line in lines[1:]:
         fields = line.split(" ")
+        if c6 and fields[0] not in ("I", "T", "B"):
+            raise ValueError("unsupported ESP32-C6 lab record")
+        if c6 and fields[0] == "B":
+            if len(fields) != 2 or not _NUMBER.fullmatch(fields[1]) or not previous <= int(fields[1]) < end_ns:
+                raise ValueError("invalid ESP32-C6 application entry")
+            previous = int(fields[1])
+            events.append(({"at_ns": previous, "kind": "application"}, None))
+            continue
         if fields[0] in ("U", "T"):
             if len(fields) != 3 or any(not _NUMBER.fullmatch(value) for value in fields[1:]):
                 raise ValueError("invalid UART event")
@@ -80,7 +96,7 @@ def _lab_records(text: str, end_ns: int) -> list[tuple[dict, int | None]]:
         numbers = [int(value) for value in fields[1:-1]]
         timestamp, *pins = numbers
         if (timestamp < previous or timestamp >= end_ns
-                or any(pin not in _GPIO for pin in pins)
+                or any(pin not in (_C6_GPIO if c6 else _GPIO) for pin in pins)
                 or (fields[0] == "F" and pins[0] >= 34)
                 or fields[-1] not in ("0", "1", "Z", "X")):
             raise ValueError("invalid lab event value")

@@ -157,6 +157,20 @@ describe('device power', () => {
   const session = { ...newSession({ id: 'live', ref: 'U1', revision: 'older' }), phase: 'on' as const, elapsedMs: 12000, measuredAt: 1000, limitMs: 60000 }
   const input = { mcu, capabilities: caps, session: null, listed: undefined, places: 7, busy: false, canWrite: true, current: true, now: 3000 }
 
+  it('keeps an offline classic board off even when the C6 worker is ready', () => {
+    const capabilities = { ...caps, available: true, profiles: { esp32: { available: false, live: true } } }
+    expect(devicePower({ ...input, capabilities })).toMatchObject({ label: 'Power on', disabled: true, action: null })
+  })
+
+  it('offers scripted runs instead of Power on for C6 but can still stop a session from another revision', () => {
+    const target = 'esp32-c6-mini-1-n4'
+    const capabilities = { ...caps, available: true, profiles: { [target]: { available: false, live: false } } }
+    const c6 = { ...input, mcu: { ...mcu, target }, capabilities }
+    expect(devicePower(c6)).toMatchObject({ label: '', action: null })
+    expect(devicePower(c6).status).toMatch(/scripted/i)
+    expect(devicePower({ ...c6, session, current: false })).toMatchObject({ label: 'Power off', action: 'off', disabled: false })
+  })
+
   it('switches a device off that was switched on for another revision', () => {
     expect(devicePower({ ...input, session, current: false })).toMatchObject({ label: 'Power off', action: 'off', disabled: false, clock: '0:14 of 1:00' })
   })

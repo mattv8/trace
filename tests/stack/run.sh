@@ -9,9 +9,12 @@ if [[ "$STACK_IMAGE" == "hub.docker.visnovsky.us/library/trace:latest" ]]; then
   exit 1
 fi
 docker image inspect "$STACK_IMAGE" >/dev/null
-for file in bootloader.bin partitions.bin firmware.bin; do
-  test -s "$parts/lab-diagnostic/$file" || { echo "Missing $parts/lab-diagnostic/$file" >&2; exit 1; }
-done
+fixtures=$(jq -er '[.[] | .firmware_dir // "lab-diagnostic"] | unique[]' "$root/tests/stack/scenarios.json")
+while IFS= read -r fixture; do
+  for file in bootloader.bin partitions.bin firmware.bin; do
+    test -s "$parts/$fixture/$file" || { echo "Missing $parts/$fixture/$file" >&2; exit 1; }
+  done
+done <<< "$fixtures"
 
 work=$(mktemp -d "${HOME}/.trace-stack.XXXXXXXX")
 project=

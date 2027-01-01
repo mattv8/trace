@@ -275,6 +275,47 @@ def test_serial_after_a_lost_piece_is_not_joined_to_the_beginning(tmp_path, monk
     assert ledger.serial(item["id"], 0) == {"data": "b25lIA==", "next": 4, "more": False, "bytes": 13}
 
 
+def test_c6_experiment_observes_only_scripted_inputs(tmp_path):
+    run = {"id": "test", "target": "esp32-c6-mini-1-n4", "kind": "experiment"}
+    scenario = Scenario.model_validate({"id": "test", "end_ns": 100, "pulls": {"2": 0},
+                                        "inputs": [{"at_ns": 32, "gpio": 2, "level": 1}]})
+    inputs = runner._Inputs(Ledger(tmp_path), run, scenario)
+    inputs.check([{"at_ns": 0, "kind": "input", "gpio": 2, "level": 0},
+                  {"at_ns": 32, "kind": "input", "gpio": 2, "level": 1}])
+    with pytest.raises(ValueError, match="unexpected input"):
+        inputs.check([{"at_ns": 48, "kind": "input", "gpio": 3, "level": 1}])
+
+
+def test_c6_experiment_pumps_progress_without_fetching_commands(tmp_path):
+    from test_firmware_worker import c6_project
+
+    store, lab = c6_project(tmp_path, "local")
+    lab.scenario("test", store.revision, "U1", {
+        "id": "scripted", "end_ns": 100, "inputs": [{"at_ns": 48, "gpio": 2, "level": 1}],
+        "checks": [{"kind": "serial", "contains": "A"}],
+    })
+    run = lab.run("test", store.revision, "U1", "scripted", "experiment")
+
+    class Backend(FakeBackend):
+        def ready(self, *, profile):
+            return profile == "qemu-esp32c6"
+
+    def execute(root, image, end_ns, pump, *_identity, allowance):
+        assert (root.path / "lab.script").read_text() == "I 48 2 1\n"
+        allowance.accepted()
+        assert allowance.tick(None, can_pause=True)
+        tap = "trace-tap 1\n" + "".join(f"P 0 {gpio} Z N gpio c\n" for gpio in range(31)) + "R 0 f 1 1\n"
+        (root.path / "tap.txt").write_text(tap)
+        (root.path / "lab.events").write_text(f"trace-lab 1\nB 10\nT 20 65\nI 48 2 1\nE 100 {len(tap)} 1\n")
+        (root.path / "uart.log").write_bytes(b"A")
+        write_clock(root, 100)
+        assert pump() == []
+        return "engine"
+
+    assert run_one(store, "test", "local", Backend(execute))
+    assert lab.status("test", run["id"])["status"] == "pass"
+
+
 def test_runner_acknowledges_only_observed_live_commands(tmp_path, monkeypatch):
     store, ledger, item = prepared_runner(tmp_path, "experiment")
 

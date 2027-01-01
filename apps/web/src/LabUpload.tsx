@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from 'react'
+import { useId, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from 'react'
 import { checkFile, checkSet, formatBytes, guessRole, probeFile, ROLE_WORDS, type UploadPayload, type UploadProbe, type UploadRole } from './labUpload'
 import './LabUpload.css'
 
@@ -16,12 +16,15 @@ const roles: UploadRole[] = ['bootloader', 'partitions', 'firmware', 'flash']
 
 export function LabUpload({ mcuRef, target, flashBytes, busy, error, onUpload, onCancel }: Props) {
   const inputRef = useRef<HTMLInputElement>(null)
+  const errorId = useId()
   const generation = useRef(0)
   const [files, setFiles] = useState<UploadFile[]>([])
   const [reading, setReading] = useState(false)
   const [localError, setLocalError] = useState('')
+  const uploadTarget = { target, flashBytes }
   const setError = files.length ? checkSet(files) : ''
-  const fileError = files.some(({ probe, role }) => role && checkFile(probe, role, flashBytes))
+  const rowErrors = files.map(({ probe, role }) => role ? checkFile(probe, role, uploadTarget) : '')
+  const fileError = rowErrors.filter(Boolean).join(' ')
   const alert = error || localError || setError
 
   async function chooseFiles(chosen: File[]) {
@@ -33,7 +36,7 @@ export function LabUpload({ mcuRef, target, flashBytes, busy, error, onUpload, o
     try {
       const next = await Promise.all(chosen.map(async file => {
         const probe = await probeFile(file)
-        return { file, probe, role: guessRole(probe, flashBytes) }
+        return { file, probe, role: guessRole(probe, uploadTarget) }
       }))
       if (current === generation.current) setFiles(next)
     } catch {
@@ -77,23 +80,26 @@ export function LabUpload({ mcuRef, target, flashBytes, busy, error, onUpload, o
   return (
     <form data-upload-for={mcuRef} className="lab-upload" noValidate onSubmit={submit} onDragOver={event => event.preventDefault()} onDrop={onDrop} aria-label={`Upload firmware for ${mcuRef} (${target})`}>
       <div className="lab-upload-picker">
-        <input ref={inputRef} className="sr-only" type="file" multiple accept=".bin,application/octet-stream" disabled={busy || reading} tabIndex={-1}
+        <input ref={inputRef} hidden type="file" multiple accept=".bin,application/octet-stream" disabled={busy || reading}
           onChange={event => { void chooseFiles(Array.from(event.target.files ?? [])); event.target.value = '' }} />
         <button type="button" className="btn" data-variant="secondary" aria-disabled={busy || reading} onClick={() => { if (!busy && !reading) inputRef.current?.click() }}>Choose files</button>
         <span>or drop bootloader.bin, partitions.bin and firmware.bin here, or one full flash image of {formatBytes(flashBytes)}</span>
       </div>
       {files.map(({ file, probe, role }, index) => {
-        const problem = role ? checkFile(probe, role, flashBytes) : ''
+        const problem = rowErrors[index]
+        const description = problem ? `${errorId}-${index}` : undefined
         return <div className="lab-upload-row" data-upload-role={role ?? 'unknown'} key={`${file.name}-${file.lastModified}-${index}`}>
           <span className="mono lab-upload-name" title={file.name}>{file.name}</span>
-          <select className="field-quiet" aria-label={`Type of ${file.name}`} value={role ?? ''} disabled={busy || reading} onChange={event => updateRole(index, event)}>
+          <select className="field-quiet" aria-label={`Type of ${file.name}`} aria-invalid={problem ? true : undefined} aria-describedby={description}
+            value={role ?? ''} disabled={busy || reading} onChange={event => updateRole(index, event)}>
             {!role && <option value="">Choose type</option>}
             {roles.map(value => <option key={value} value={value}>{ROLE_WORDS[value]}</option>)}
           </select>
           <span className="num">{formatBytes(file.size)}</span>
-          {problem && <span className="lab-upload-problem">{problem}</span>}
+          {problem && <span id={description} className="lab-upload-problem">{problem}</span>}
         </div>
       })}
+      <span className="sr-only" role="status" aria-atomic="true">{fileError}</span>
       {alert && <p role="alert">{alert}</p>}
       <div className="lab-upload-actions">
         <button type="submit" className="btn" data-variant="primary" disabled={!files.length || Boolean(alert) || Boolean(fileError)} aria-disabled={busy || reading}>{busy ? 'Uploading…' : 'Upload'}</button>

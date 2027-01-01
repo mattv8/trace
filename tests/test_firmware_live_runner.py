@@ -56,7 +56,7 @@ def test_analog_seed_is_not_acknowledged_and_live_updates_are():
     scenario = Scenario.model_validate({"id": "live", "end_ns": 100, "pulls": {"32": 1},
                                         "analog": [{"at_ns": 0, "gpio": 33, "mv": 200}]})
     ledger = Mock()
-    inputs = _Inputs(ledger, {"id": "r", "kind": "live"}, scenario)
+    inputs = _Inputs(ledger, {"id": "r", "kind": "live", "target": "esp32-mini-1-n4"}, scenario)
     inputs.check([{"kind": "analog", "pin": 33, "mv": 200, "at_ns": 0}])
     assert not inputs.has_begun
     inputs.check([{"kind": "input", "gpio": 32, "level": 1, "at_ns": 0}])
@@ -101,7 +101,7 @@ def test_interleaved_live_inputs_acknowledge_in_fifo_order(tmp_path):
         "analog": [{"at_ns": 0, "gpio": 32, "mv": 200}, {"at_ns": 0, "gpio": 33, "mv": 300}],
     })
     pins = {"25": "d1", "26": "d2", "27": "pull", "32": "a1", "33": "a2", "34": "a1"}
-    inputs = _Inputs(ledger, {"id": run_id, "kind": "live"}, scenario)
+    inputs = _Inputs(ledger, {"id": run_id, "kind": "live", "target": "esp32-mini-1-n4"}, scenario)
     inputs.check([
         {"kind": "analog", "pin": 32, "mv": 200, "at_ns": 0},
         {"kind": "input", "gpio": 27, "level": 1, "at_ns": 0},

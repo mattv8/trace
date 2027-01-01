@@ -1,4 +1,4 @@
-import type { FirmwareCapabilities, FirmwareEndings, FirmwareReuse, FirmwareRun, FirmwareTimes } from './firmwareLive'
+import { firmwareSupportsLive, firmwareUnavailableReason, type FirmwareCapabilities, type FirmwareEndings, type FirmwareReuse, type FirmwareRun, type FirmwareTimes } from './firmwareLive'
 import type { LabFirmwareRun, LabRunReasonCode } from './lab'
 import { isOpen } from './labOpenRuns'
 import type { RunEntry } from './labOpenRuns'
@@ -214,6 +214,11 @@ type DevicePowerInput = {
 // A session belongs to the device with its ref, whatever its revision: one started before a design change must be possible to switch off.
 export function devicePower({ mcu, capabilities, session, listed, places, busy, canWrite, current, now }: DevicePowerInput): PowerView {
   const own = session?.ref === mcu.ref ? session : null
+  const unavailable = firmwareUnavailableReason(capabilities, mcu.target)
+  if ((!own || own.phase === 'off') && !firmwareSupportsLive(capabilities, mcu.target)) {
+    const status = 'No live mode. Use a scripted scenario.'
+    return { label: '', action: null, disabled: true, status: unavailable ? `${status} ${unavailable}` : status, clock: '', allowS: null }
+  }
   const view = powerView({
     phase: own?.phase ?? 'off',
     elapsedMs: own && elapsedNow(own, now),
@@ -225,7 +230,7 @@ export function devicePower({ mcu, capabilities, session, listed, places, busy, 
     otherOn: !own && !!session && session.phase !== 'off',
     hasFirmware: !!capabilities.assignments?.[mcu.ref],
     issues: mcu.issues,
-    available: capabilities.available !== false,
+    available: !unavailable,
     canWrite, current, busy,
   })
   // A server that takes no chip time has a fixed limit for live views, too.

@@ -402,6 +402,28 @@ def test_waiting_runs_know_how_many_go_first():
     assert runs[2].ahead == 0
 
 
+@pytest.mark.parametrize("reverse", [True, False])
+def test_mixed_three_seat_pool_does_not_strand_short_runs(reverse):
+    scheduler = Machine(3, 8, []).scheduler
+    shared_kind, short_only, _ = scheduler.places
+    jobs = [Job("A", Kind.SHORT, 0, eligible=(shared_kind,)), Job("B", Kind.SHORT, 0, eligible=(short_only,))]
+    for job in reversed(jobs) if reverse else jobs:
+        scheduler.enter(job)
+    assert set(scheduler.update(scheduler.places, 1)) == set(jobs)
+    assert [job.place for job in jobs] == [shared_kind, short_only]
+
+
+def test_queue_position_counts_only_jobs_competing_for_the_same_places():
+    scheduler = Machine(6, 8, []).scheduler
+    a, b = scheduler.places[:2]
+    jobs = [Job("member", Kind.LONG, index, eligible=eligible)
+            for index, eligible in enumerate([(a,), (b,), (), (a, b), (b,)])]
+    for job in jobs:
+        scheduler.enter(job)
+    scheduler.update([], 5)
+    assert [job.ahead for job in jobs] == [0, 0, 0, 2, 2]
+
+
 def test_a_free_place_goes_to_the_member_who_has_fewest():
     scheduler = Machine(8, 16, []).scheduler
     first, second, other = Job("A", Kind.LONG, 0), Job("A", Kind.LONG, 1), Job("B", Kind.LONG, 2)

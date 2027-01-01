@@ -68,6 +68,34 @@ def test_experiment_pins_source_after_assignment_changes(tmp_path):
     assert experiment["digest"] == source["digest"]
 
 
+@pytest.mark.parametrize("action", ["discovery", "inject"])
+def test_c6_experiment_keeps_script_and_stop_but_no_interactive_gpio(tmp_path, action):
+    from test_firmware_uploads import C6_MPN, assembled, esp_build, esp_design
+
+    from tracecad.firmware.refusals import Refusal
+
+    store = Store(tmp_path)
+    store.design = esp_design("test", C6_MPN)
+    module = next(part for part in store.design["components"] if part["ref"] == "U1")
+    module["pins"]["6"] = "SPARE"
+    lab = Lab(store, "local")
+    image = assembled(esp_build(13), bootloader_offset=0)
+    lab.register("test", store.revision, "U1", base64.b64encode(image).decode())
+    inputs = [{"at_ns": 50, "gpio": 2, "level": 1}]
+    lab.scenario("test", store.revision, "U1", {"id": "script", "end_ns": 100, "inputs": inputs})
+    run = lab.run("test", store.revision, "U1", "script", "experiment")
+    assert run["scenario"]["inputs"] == inputs
+    ledger_for(store, "test").claim("local")
+    if action == "discovery":
+        assert run["injectable"] == []
+        assert lab.status("test", run["id"])["injectable"] == []
+    else:
+        with pytest.raises(Refusal) as error:
+            lab.inject("test", store.revision, run["id"], 3, 1)
+        assert error.value.code == "not-injectable"
+    assert lab.stop("test", run["id"]) == {"stopping": True}
+
+
 def test_serial_only_scenario_allows_experiment_injection(tmp_path):
     store = Store(tmp_path)
     lab = Lab(store, "local")

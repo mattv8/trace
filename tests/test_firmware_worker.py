@@ -11,10 +11,11 @@ from contextlib import contextmanager
 import pytest
 from esp32_fixtures import initial_pads
 from firmware_fakes import FakeBackend, run_one
+from test_firmware_uploads import C6_MPN, assembled, esp_build, esp_design
 
 from tracecad.firmware import emulator_service, presence, runner, worker
 from tracecad.firmware.ledger import Ledger
-from tracecad.firmware.service import Lab
+from tracecad.firmware.service import FirmwareUnavailable, Lab
 from tracecad.store import Store as RealStore
 
 
@@ -79,6 +80,238 @@ def test_run_publishes_validated_stream_and_evaluates(tmp_path):
     assert run_one(store, "test", "local", backend) is True
     assert lab.status("test", run["id"])["status"] == "pass"
     assert lab.trace("test", run["id"])["events"] == [first, last]
+
+
+def c6_project(tmp_path, origin):
+    store = Store(tmp_path)
+    store.design = esp_design("test", C6_MPN)
+    lab = Lab(store, origin)
+    raw = assembled(esp_build(13), bootloader_offset=0)
+    lab.register("test", store.revision, "U1", base64.b64encode(raw).decode())
+    lab.scenario("test", store.revision, "U1", {
+        "id": "functional", "end_ns": 100, "checks": [{"kind": "serial", "contains": "A"}],
+    })
+    return store, lab
+
+
+def test_c6_registration_without_a_compatible_worker(tmp_path):
+    lease = presence.Lease(tmp_path, "hosted")
+    lease.hold()
+    try:
+        store, lab = c6_project(tmp_path, "hosted")
+        caps = lab.capabilities("test")
+        assert caps["assignments"]["U1"]["target"] == "esp32-c6-mini-1-n4"
+        assert caps["profiles"]["esp32-mini-1-n4"]["available"]
+        assert not caps["profiles"]["esp32-c6-mini-1-n4"]["available"]
+        with pytest.raises(FirmwareUnavailable):
+            lab.run("test", store.revision, "U1", "functional")
+        with pytest.raises(FirmwareUnavailable):
+            lab.start("test", store.revision, "U1")
+        assert lab.capabilities("test")["runs"] == []
+    finally:
+        lease.release()
+
+
+@pytest.mark.parametrize("classic", [True, False])
+def test_c6_worker_advertises_its_own_profile(tmp_path, classic):
+    store, lab = c6_project(tmp_path, "hosted")
+    store.list = list
+    lease = presence.Lease(tmp_path, "hosted")
+    place, = worker.execution.places([tmp_path])
+
+    class Backend(FakeBackend):
+        def ready(self, *, profile="qemu-esp32"):
+            return profile == "qemu-esp32c6" or classic
+
+    serving = worker.Serving(store, "hosted", {place: Backend()}, lease, 4)
+    try:
+        serving.emulators[place].answers()
+        serving.step()
+        profiles = lab.capabilities("test")["profiles"]
+        assert profiles["esp32-c6-mini-1-n4"]["available"]
+        assert profiles["esp32-mini-1-n4"]["available"] is classic
+        assert lab.run("test", store.revision, "U1", "functional")["status"] == "queued"
+    finally:
+        serving.close()
+        lease.release()
+    assert not lab.capabilities("test")["profiles"]["esp32-c6-mini-1-n4"]["available"]
+
+
+def test_c6_places_sharing_one_image_do_not_launch_duplicate_probes(tmp_path):
+    store = Store(tmp_path)
+    probes = []
+
+    class Backend(FakeBackend):
+        def ready(self, *, profile="qemu-esp32"):
+            probes.append(profile)
+            return True
+
+    places = worker.execution.places([tmp_path] * 6)
+    serving = worker.Serving(store, "local", dict.fromkeys(places, Backend()), presence.Lease(tmp_path, "local"), 4)
+    try:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            assert all(pool.map(lambda emulator: emulator.answers(), serving.emulators.values()))
+        assert probes.count("qemu-esp32c6") == 1
+        assert all(emulator.c6_ready for emulator in serving.emulators.values())
+    finally:
+        serving.close()
+
+
+CLASSIC_TARGET = "esp32-mini-1-n4"
+C6_TARGET = "esp32-c6-mini-1-n4"
+
+
+@pytest.fixture
+def placement(tmp_path, monkeypatch):
+    """Use the worker queue and real scheduler, stopping before launching a guest thread."""
+    store = Store(tmp_path)
+    store.list = list
+    lease = presence.Lease(tmp_path, "local")
+    seats = worker.execution.places([tmp_path] * 6)
+    serving = worker.Serving(store, "local", dict.fromkeys(seats, FakeBackend()), lease, 8)
+    monkeypatch.setattr(serving, "_has_store", lambda: True)
+    monkeypatch.setattr(serving, "_reconcile", lambda now: None)
+    started = {}
+    monkeypatch.setattr(serving, "_begin", lambda entry: started.update({entry.id: entry.job.place}))
+
+    def queue(name, target, kind="start", end_ns=100):
+        row = {"id": name, "target": target, "kind": kind, "scenario": {"end_ns": end_ns},
+               "submitted": len(serving._entries), "work": {"member": name}}
+        serving._enter("test", [row])
+        return serving._entries["test", name].job
+
+    try:
+        yield serving, seats, queue, started
+    finally:
+        for entry in list(serving._entries.values()):
+            serving._leave(entry)
+        serving.close()
+        lease.release()
+
+
+@pytest.mark.parametrize("classic_index", [0, 1])
+@pytest.mark.parametrize("first", [CLASSIC_TARGET, C6_TARGET])
+def test_mixed_profile_seats_start_both_jobs_without_retry(placement, classic_index, first):
+    serving, seats, queue, started = placement
+    classic, c6 = seats[classic_index], seats[1 - classic_index]
+    serving.emulators[classic].is_ready = True
+    serving.emulators[c6].c6_ready = True
+    queue(first, first)
+    second = C6_TARGET if first == CLASSIC_TARGET else CLASSIC_TARGET
+    queue(second, second)
+    serving.step()
+    assert started == {CLASSIC_TARGET: classic, C6_TARGET: c6}
+
+
+@pytest.mark.parametrize("offline", [C6_TARGET, "unknown"])
+def test_offline_local_profile_does_not_consume_a_classic_seat(placement, offline):
+    serving, seats, queue, started = placement
+    serving.emulators[seats[0]].is_ready = True
+    pending = queue("offline", offline)
+    queue("classic", CLASSIC_TARGET)
+    serving.step()
+    assert started == {"classic": seats[0]}
+    assert pending.place is None and pending.waits_for == worker.WaitsFor.EMULATOR
+    serving.emulators[seats[1]].c6_ready = True
+    serving.step()
+    assert ("offline" in started) == (offline == C6_TARGET)
+
+
+def test_unavailable_qualification_cannot_pause_a_compatible_long_run(placement):
+    serving, seats, queue, started = placement
+    serving.emulators[seats[0]].is_ready = True
+    serving.emulators[seats[4]].is_ready = True
+    long = queue("long", CLASSIC_TARGET, end_ns=worker.SHORT_NS + 1)
+    serving.step()
+    assert started == {"long": seats[0]}
+    check = queue("check", C6_TARGET, kind="qualification")
+    serving.step()
+    assert check.place is None and check.interlock is None
+    assert serving.scheduler.may_work(long, 1)
+    serving.emulators[seats[4]].c6_ready = True
+    serving.step()
+    assert check.place == seats[4] and not check.has_begun
+    assert not serving.scheduler.may_work(long, 2)
+    serving.emulators[seats[4]].c6_ready = False
+    serving.step()
+    assert serving.scheduler.may_work(long, 3)
+    assert "check" not in started
+
+
+def test_offline_long_run_does_not_block_short_borrowing(placement):
+    serving, seats, queue, started = placement
+    serving.emulators[seats[0]].is_ready = True
+    queue("long", C6_TARGET, end_ns=worker.SHORT_NS + 1)
+    queue("short", CLASSIC_TARGET)
+    serving.step()
+    assert started == {"short": seats[0]}
+
+
+def test_preserve_a_dual_profile_seat_for_the_only_job_that_needs_it(placement):
+    serving, seats, queue, started = placement
+    serving.emulators[seats[0]].is_ready = serving.emulators[seats[0]].c6_ready = True
+    serving.emulators[seats[1]].is_ready = True
+    queue("classic", CLASSIC_TARGET)
+    queue("c6", C6_TARGET)
+    serving.step()
+    assert started == {"classic": seats[1], "c6": seats[0]}
+
+
+def test_offline_job_is_not_counted_ahead_of_compatible_waiters(placement):
+    serving, seats, queue, started = placement
+    serving.emulators[seats[0]].is_ready = True
+    queue("offline", C6_TARGET)
+    queue("first", CLASSIC_TARGET)
+    second = queue("second", CLASSIC_TARGET)
+    third = queue("third", CLASSIC_TARGET)
+    serving.step()
+    assert started == {"first": seats[0]}
+    assert (second.ahead, third.ahead) == (0, 1)
+
+
+def test_c6_does_not_accept_live_mode(tmp_path):
+    store, lab = c6_project(tmp_path, "local")
+    with pytest.raises(ValueError, match="live"):
+        lab.live("test", store.revision, "U1")
+
+
+@pytest.mark.parametrize("kind", ["qualification", "experiment"])
+@pytest.mark.parametrize("ready", [True, False])
+def test_c6_emulator_and_terminal_evidence(tmp_path, kind, ready):
+    store, lab = c6_project(tmp_path, "local")
+    run = lab.run("test", store.revision, "U1", "functional", kind)
+    calls = []
+
+    class Backend(FakeBackend):
+        def ready(self, *, profile):
+            calls.append(profile)
+            return ready
+
+        def stage(self, run_id, marker):
+            calls.append("stage")
+            return super().stage(run_id, marker)
+
+    def execute(root, *_args):
+        assert (root.path / "efuse.bin").read_bytes() == b""
+        tap = "trace-tap 1\n" + "".join(f"P 0 {gpio} Z N gpio c\n" for gpio in range(31)) + "R 0 f 1 1\n"
+        (root.path / "tap.txt").write_text(tap)
+        (root.path / "lab.events").write_text(f"trace-lab 1\nB 10\nT 20 65\nE 100 {len(tap)} 1\n")
+        (root.path / "lab.clock").write_bytes((100).to_bytes(8, "little"))
+        (root.path / "uart.log").write_bytes(b"A")
+        return "sha256:" + "b" * 64
+
+    backend = Backend(execute)
+    assert run_one(store, "test", "local", backend)
+    result = lab.status("test", run["id"])
+    if not ready:
+        assert calls == ["qemu-esp32c6"]
+        assert result["status"] == "error"
+        return
+    assert calls == ["qemu-esp32c6", "stage"]
+    assert backend.options[0]["profile"] == "qemu-esp32c6"
+    assert result["status"] == "pass"
+    assert result["checks"][0]["c6_evidence"] == {"app_ns": 10, "terminal_ns": 100}
+    assert "USB" in result["checks"][0]["limitations"]
 
 
 def test_execution_error_does_not_leak_diagnostics(tmp_path):
@@ -474,7 +707,8 @@ def test_sigterm_worker_main_cleans_and_records_run(tmp_path, monkeypatch):
         'case "$1" in\n'
         f'  image) echo "sha256:{"a" * 64}" ;;\n'
         "  ps) ;;\n"
-        f'  run) while [ "$#" -gt 0 ]; do if [ "$1" = --cidfile ]; then echo {"c" * 64} > "$2"; fi; shift; done\n'
+        '  run) while [ "$#" -gt 0 ]; do if [ "$1" = --cidfile ]; then cidfile=$2; fi; shift; done\n'
+        f'    [ -n "$cidfile" ] || exit 1; echo {"c" * 64} > "$cidfile"\n'
         f'    touch "{started}"; exec sleep 60 ;;\n'
         f'  rm) touch "{removed}" ;;\n'
         "esac\n"

@@ -1,0 +1,103 @@
+Subject: [PATCH] esp32c6: Load file-backed ROM segments from the licensed ELF
+
+Treat a BIOS ELF as sparse internal ROM rather than a kernel. The licensed
+ELF contains empty headers, a RAM reservation and unwind metadata at flash
+addresses; none of these belong in internal ROM. Leave uncovered ROM
+addresses to the model's default contents.
+
+--- a/hw/riscv/esp32c6.c
++++ b/hw/riscv/esp32c6.c
+@@ -176,6 +176,74 @@
+                        qdev_get_gpio_in(DEVICE(&ms->intmatrix), 0 /* WIFI_MAC / ETH_MAC */));
+ }
+ 
++/*
++ * Load only the ROM contents from Espressif's redistributable ELF. It
++ * also carries RAM layout and unwind metadata outside the ROM range.
++ */
++static bool esp32c6_load_bios_elf(const char *filename, bool *is_elf)
++{
++    g_autoptr(GMappedFile) mapped = g_mapped_file_new(filename, false, NULL);
++    const char *data;
++    size_t length;
++    Elf32_Ehdr header;
++    uint32_t phoff;
++    uint16_t phnum;
++    bool has_reset_vector = false;
++    const uint64_t rom_end = ESP32C6_RESET_ADDRESS + ESP32C6_IROM_SIZE;
++
++    if (!mapped) {
++        return false;
++    }
++    data = g_mapped_file_get_contents(mapped);
++    length = g_mapped_file_get_length(mapped);
++    if (length < SELFMAG || memcmp(data, ELFMAG, SELFMAG)) {
++        return false;
++    }
++    *is_elf = true;
++    if (length < sizeof(header)) {
++        return false;
++    }
++    memcpy(&header, data, sizeof(header));
++    phoff = le32_to_cpu(header.e_phoff);
++    phnum = le16_to_cpu(header.e_phnum);
++    if (header.e_ident[EI_CLASS] != ELFCLASS32 ||
++        header.e_ident[EI_DATA] != ELFDATA2LSB ||
++        le16_to_cpu(header.e_machine) != EM_RISCV ||
++        le32_to_cpu(header.e_entry) != ESP32C6_RESET_ADDRESS ||
++        le16_to_cpu(header.e_phentsize) != sizeof(Elf32_Phdr) ||
++        phoff < sizeof(header) || phoff > length ||
++        phnum > (length - phoff) / sizeof(Elf32_Phdr)) {
++        return false;
++    }
++
++    for (unsigned i = 0; i < phnum; i++) {
++        Elf32_Phdr segment;
++        uint32_t addr, size, offset;
++
++        memcpy(&segment, data + phoff + i * sizeof(segment), sizeof(segment));
++        size = le32_to_cpu(segment.p_filesz);
++        if (le32_to_cpu(segment.p_type) != PT_LOAD || size == 0) {
++            continue;
++        }
++        addr = le32_to_cpu(segment.p_paddr);
++        if (addr >= rom_end || (uint64_t)addr + size <= ESP32C6_RESET_ADDRESS) {
++            continue;
++        }
++        offset = le32_to_cpu(segment.p_offset);
++        if (addr < ESP32C6_RESET_ADDRESS || (uint64_t)addr + size > rom_end ||
++            size != le32_to_cpu(segment.p_memsz) ||
++            offset > length || size > length - offset) {
++            return false;
++        }
++        if (addr == ESP32C6_RESET_ADDRESS &&
++            (le32_to_cpu(segment.p_flags) & PF_X)) {
++            has_reset_vector = true;
++        }
++        rom_add_blob_fixed("esp32c6 ROM ELF segment", data + offset, size, addr);
++    }
++    return has_reset_vector;
++}
++
+ static void esp32c6_load_firmware(MachineState *machine)
+ {
+     Esp32C6MachineState *ms = ESP32C6_MACHINE(machine);
+@@ -182,7 +250,18 @@
+     const char *bios_filename = NULL;
+ 
+     if (machine->firmware) {
++        bool is_elf = false;
++
+         bios_filename = machine->firmware;
++        if (!machine->kernel_filename) {
++            if (esp32c6_load_bios_elf(bios_filename, &is_elf)) {
++                return;
++            }
++            if (is_elf) {
++                error_report("Invalid ESP32-C6 ROM ELF '%s'", bios_filename);
++                exit(1);
++            }
++        }
+     }
+ 
+     if (machine->kernel_filename) {

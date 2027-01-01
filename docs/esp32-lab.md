@@ -2,9 +2,49 @@
 
 This guide covers the ESP32 firmware path: running a firmware build in an offline, patched QEMU emulator, recording what its pins did, running a production image on a simulated network, and reading the records in the Lab. An emulator result is not hardware proof. The record says so, the Lab says so, and the design gates count it as emulation only. Read [what firmware evidence is worth](firmware-evidence.md) before you use a result for a design decision.
 
-Pulse and fault acceptance run a fixture: a small application that sends known pulses on the pins of your board. An [acceptance profile](#acceptance-profiles), stored with the fixture's source, declares its pulses, pins, markers and fault cases. One fixture needs no profile: the built-in fixture of the [controller example](../examples/garage-controller/firmware/README.md). The emulator runs only the [classic ESP32](#limits). A closed loop also requires a module and pin mapping reviewed by Trace.
+Pulse and fault acceptance run a fixture: a small application that sends known pulses on the pins of your board. An [acceptance profile](#acceptance-profiles), stored with the fixture's source, declares its pulses, pins, markers and fault cases. One fixture needs no profile: the built-in fixture of the [controller example](../examples/garage-controller/firmware/README.md). The legacy pulse, fault and network acceptance commands and circuit coupling are for [classic ESP32](#limits). Use a [Firmware Lab scenario](#run-the-esp32-c6-fixture) for the ESP32-C6.
+
+## Run the ESP32-C6 fixture
+
+Build the [ESP-IDF fixture](../firmware/esp32_guest/lab_c6/README.md) and the
+[emulator image](#the-emulator-image). Start the [firmware
+worker](firmware-lab.md#worker-and-access) with that image. On a hosted stack
+check the C6 runtime profile in `firmware_capabilities` before starting a run.
+
+Use a project with the [reviewed ESP32-C6-MINI-1-N4 footprint and
+mapping](firmware-lab.md#esp32-c6). Connect module pads 5 (GPIO2 input) and
+6 (GPIO3 output) to distinct nets. Upload the three build files or a 4 MiB
+raw image for the current revision. The fixture's factory app starts at
+`0x10000`; use the partition table to locate the app in other builds.
+
+Save and run the `scenario` from the `c6-mirror-split` entry in the
+[stack scenarios](../tests/stack/scenarios.json) as described under
+[Run a scenario](firmware-lab.md#run-a-scenario). It starts observing at
+1 s of chip time, drives GPIO2 high at 5 s and low at 7 s, then ends at 9 s.
+Check for a single GPIO3 high pulse between 1.8 and 2.2 s, final low and
+the UART0 messages `C6 APP READY`, `C6 GPIO3 HIGH` and `C6 GPIO3 LOW`.
+
+In the offline QEMU run with the pinned ROM ELF, GPIO3 rose at
+5,006,847,888 ns and fell at 7,006,847,888 ns (a 2 s pulse). The observed
+application entry was 14,692,536 ns and the emulator stopped at
+9,000,000,000 ns. Holding GPIO2 low produced no pulse in a separate run.
+Changing the input schedule produced 1.25 s and 0.33 s pulses.
+
+The local hosted Compose stack passed both upload cases with the same
+application entry and 9 s stop. The split upload produced the 2 s pulse above. The raw upload
+case drove GPIO2 high at 4 s and low at 5 s; GPIO3 rose at 4,006,847,888 ns
+and fell at 5,006,847,888 ns.
+
+The separate `c6-release-reset` scenario holds GPIO2 high from 10 s. The
+fixture prints `C6 GPIO3 RELEASED` and `C6 SOFTWARE RESET`. The 14 s QEMU run
+observed GPIO3 release at 11,036,848,744 ns, software reset at 11,536,919,064 ns
+and application re-entry at 11,551,619,992 ns. Check the trace and serial log
+for these observations; the reset leaves its qualification result unknown.
+All times in this example come from emulation.
 
 ## What you need
+
+These prerequisites are for classic ESP32 acceptance.
 
 - Docker, with the `docker` command on your `PATH`. The emulator and the firmware builds run in containers. Networked runs also use `docker compose`.
 - Python tooling for the project, run with `uv` from the repository root.
@@ -966,7 +1006,7 @@ The size of a launch's directory is bounded for each file, not in total. A conta
 These limits are the ones the code and the tool READMEs state. Check them before you rely on a result.
 
 - **Not hardware.** No result says anything about a physical board, its pins, its drive strength, its power-up glitches, its supply or its contacts. The design items for those are listed in [firmware evidence](firmware-evidence.md#what-only-a-measurement-can-close).
-- **One model of one chip.** The emulator runs only the classic `esp32` machine. The base has no RMT or IO_MUX model; the local patches add them. In this series every model rule is `documented` or `assumed`. Read the text of an `assumed` rule in `models.json` before you rely on it.
+- **Classic ESP32 acceptance.** These checks use the classic `esp32` machine. The base has no RMT or IO_MUX model; the local patches add them. Read the text of an `assumed` rule in `models.json` before you rely on it. The separate `esp32c6` machine is available for [Firmware Lab scenarios](firmware-lab.md#esp32-c6).
 - **Unknown levels.** A pad whose state the model cannot state reads `X`. A check does not pass on it. Look at the pin trace where a check fails on an unknown level.
 - **Unmodelled writes.** A write the emulator does not implement fails `modelled`. For the required diagnostic `reset=mwdt0-cpu` only, that failure alone does not block the fault gate. The case never counts as passed. See [what to expect from a real run](#what-to-expect-from-a-real-run).
 - **Emulator timing.** The emulator runs for a short time past its virtual-time bound. In the emulator's own measurement, with a different firmware, a 400 ms bound and five runs, the clock read 444824 ns past the bound at exit. The pin tap writes nothing with a time above a run's bound, so the overrun adds no events to a trace.

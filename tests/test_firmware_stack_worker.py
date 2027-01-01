@@ -28,6 +28,85 @@ class Projects(RecordStore):
         return [{"name": "test"}]
 
 
+def test_stack_exercises_c6_split_and_raw_with_different_gpio_stimuli():
+    from stack.client import SCENARIOS, upload_payload
+
+    qualification = [
+        row for row in SCENARIOS
+        if row.get("target") == "esp32-c6-mini-1-n4" and row["status"] == "pass"
+    ]
+    assert {bool(row.get("flash_bytes")) for row in qualification} == {False, True}
+    split, = (row for row in qualification if not row.get("flash_bytes"))
+    raw, = (row for row in qualification if row.get("flash_bytes"))
+    assert split["scenario"]["inputs"] == [
+        {"at_ns": 5_000_000_000, "gpio": 2, "level": 1},
+        {"at_ns": 7_000_000_000, "gpio": 2, "level": 0},
+    ]
+    assert raw["scenario"]["inputs"] != split["scenario"]["inputs"]
+
+    files = {"bootloader": b"\xe9boot", "partitions": b"\xaa\x50parts", "firmware": b"\xe9app"}
+    route, payload = upload_payload(split, files)
+    assert route == "/build"
+    assert {key: base64.b64decode(value) for key, value in payload.items()} == {
+        "bootloader_b64": files["bootloader"], "partitions_b64": files["partitions"],
+        "firmware_b64": files["firmware"],
+    }
+    route, payload = upload_payload(raw, files)
+    assert route == "/register"
+    flash = base64.b64decode(payload["flash_b64"])
+    assert len(flash) == 4_194_304
+    assert flash[:5] == b"\xe9boot"
+    assert flash[0x1000] == 0xff
+    assert flash[0x8000:0x8007] == b"\xaa\x50parts"
+    assert flash[0x10000:0x10004] == b"\xe9app"
+
+
+def test_c6_stack_cases_infer_gpio_mapping_from_the_project_footprint():
+    from stack.client import SCENARIOS, design
+
+    from tracecad.engine import Design
+    from tracecad.firmware.inventory import inventory
+    from tracecad.firmware.models import Scenario, validate_scenario
+
+    for row in SCENARIOS:
+        if row.get("target") != "esp32-c6-mini-1-n4":
+            continue
+        board = design(row["project"], row["component"])
+        component, = board["components"]
+        assert component["footprint"] == "Project:c6-module" and "mcu" not in component
+        normalized = Design.model_validate(board).model_dump(exclude_none=True)
+        mcu, = inventory(normalized)
+        assert mcu["target"] == "esp32-c6-mini-1-n4"
+        assert mcu["pins"] == {"2": "input", "3": "output"}
+        assert mcu["issues"] == []
+        validate_scenario(Scenario.model_validate(row["scenario"]), mcu)
+
+
+def test_c6_stack_rejects_pulse_that_does_not_follow_changed_input():
+    from stack.client import SCENARIOS, check_c6_mirror
+
+    raw = next(row for row in SCENARIOS if row["project"] == "c6-mirror-raw")
+    old_pulse = [(30_000_000, 0), (5_001_000_000, 1), (7_001_000_000, 0)]
+    markers = ["C6 APP READY", "C6 GPIO3 HIGH", "C6 GPIO3 LOW"]
+    with pytest.raises(RuntimeError, match="did not follow GPIO2"):
+        check_c6_mirror(raw["scenario"], old_pulse, [], markers)
+    changed_pulse = [(30_000_000, 0), (4_001_000_000, 1), (5_001_000_000, 0)]
+    check_c6_mirror(raw["scenario"], changed_pulse, [], markers)
+
+
+def test_c6_stack_requires_gpio_release_before_software_reset():
+    from stack.client import check_c6_reset
+
+    reset_ns = 11_540_000_000
+    resets = [{"at_ns": reset_ns, "scope": "digital", "detail": "SW"}]
+    markers = ["C6 APP READY", "C6 GPIO3 HIGH", "C6 GPIO3 RELEASED", "C6 SOFTWARE RESET", "C6 APP READY"]
+    edges = [(30_000_000, 0), (10_001_000_000, 1), (reset_ns, "Z"), (11_570_000_000, 0)]
+    with pytest.raises(RuntimeError, match="release"):
+        check_c6_reset(edges, resets, markers)
+    edges[2] = (11_040_000_000, "Z")
+    check_c6_reset(edges, resets, markers)
+
+
 @pytest.fixture
 def volume():
     path = Path(tempfile.mkdtemp(prefix="es-"))
