@@ -248,6 +248,8 @@ def assemble(design: dict, bench: dict, corner: dict) -> Assembly:
     for index, part in enumerate(parts):
         if part.kind in DEVICES and bench["analysis"] not in part.manifest["effects"]:
             raise ValueError(f"UNSUPPORTED: {part.ref}: device does not support this analysis")
+        if check := getattr(DEVICES.get(part.kind), "validate_bench", None):
+            check(joined[index], bench, nodes)
         # Neighbours share a net, whatever wiring lies between their pads.
         surroundings = start.surroundings(joined[index]) if start else corner
         contexts.append(_context(joined[index], joined, surroundings))

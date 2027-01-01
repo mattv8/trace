@@ -1,0 +1,62 @@
+{
+  "name": "tps63802",
+  "width": 50,
+  "height": 40,
+  "layers": 2,
+  "project_footprints": {
+    "ti-dla0010a": {
+      "source": "TI SLVSEU9D, DLA0010A example board layout 4223750/D. Simulation only: averaged behavior is not ripple, stability, independent characterization or board qualification; do not fabricate without review.",
+      "courtyard": {"x": -1.7, "y": -1.8, "width": 3.4, "height": 3.6},
+      "outline": {"x": -1, "y": -1.5, "width": 2, "height": 3},
+      "pads": [
+        {"number":"1","x":-0.9,"y":-1,"width":0.6,"height":0.25,"shape":"roundrect","roundrect_rratio":0.2},
+        {"number":"2","x":-0.9,"y":-0.5,"width":0.6,"height":0.25,"shape":"roundrect","roundrect_rratio":0.2},
+        {"number":"3","x":-0.9,"y":0,"width":0.6,"height":0.25,"shape":"roundrect","roundrect_rratio":0.2},
+        {"number":"4","x":-0.9,"y":0.5,"width":0.6,"height":0.25,"shape":"roundrect","roundrect_rratio":0.2},
+        {"number":"5","x":-0.9,"y":1,"width":0.6,"height":0.25,"shape":"roundrect","roundrect_rratio":0.2},
+        {"number":"6","x":0.75,"y":1,"width":0.9,"height":0.25,"shape":"roundrect","roundrect_rratio":0.2},
+        {"number":"7","x":0.75,"y":0.5,"width":0.9,"height":0.25,"shape":"roundrect","roundrect_rratio":0.2},
+        {"number":"8","x":0.55,"y":0,"width":1.3,"height":0.25,"shape":"roundrect","roundrect_rratio":0.2},
+        {"number":"9","x":0.75,"y":-0.5,"width":0.9,"height":0.25,"shape":"roundrect","roundrect_rratio":0.2},
+        {"number":"10","x":0.75,"y":-1,"width":0.9,"height":0.25,"shape":"roundrect","roundrect_rratio":0.2}
+      ]
+    }
+  },
+  "components": [
+    {"ref":"U1","value":"TPS63802","mpn":"TPS63802DLAR","footprint":"Project:ti-dla0010a","x":20,"y":20,"pins":{"1":"EN","2":"MODE","3":"GND","4":"FB","5":"PG","6":"OUT","7":"SW2","8":"GND","9":"SW1","10":"VIN"}},
+    {"ref":"L1","value":"0.47u","footprint":"Inductor_SMD:L_0603_1608Metric","x":25,"y":20,"pins":{"1":"SW1","2":"SW2"}},
+    {"ref":"R1","value":"295k","footprint":"Resistor_SMD:R_0603_1608Metric","x":30,"y":20,"pins":{"1":"OUT","2":"FB"}},
+    {"ref":"R2","value":"50k","footprint":"Resistor_SMD:R_0603_1608Metric","x":35,"y":20,"pins":{"1":"FB","2":"GND"}},
+    {"ref":"R3","value":"100k","footprint":"Resistor_SMD:R_0603_1608Metric","x":30,"y":25,"pins":{"1":"OUT","2":"PG"}},
+    {"ref":"C1","value":"10u","footprint":"Capacitor_SMD:C_0603_1608Metric","x":15,"y":25,"pins":{"1":"VIN","2":"GND"}},
+    {"ref":"C2","value":"22u","footprint":"Capacitor_SMD:C_0603_1608Metric","x":25,"y":25,"pins":{"1":"OUT","2":"GND"}}
+  ],
+  "simulation_spec": {
+    "version":1,
+    "ground":"GND",
+    "bindings":{
+      "U1":{"model":"tps63802","manufacturer":"Texas Instruments","pin_map":{"en":"1","mode":"2","agnd":"3","fb":"4","pg":"5","vout":"6","l2":"7","gnd":"8","l1":"9","vin":"10"}},
+      "L1":{"model":"inductor","pin_map":{"p":"1","n":"2"},"parameters":{"value":0.00000047}},
+      "R1":{"model":"resistor","pin_map":{"p":"1","n":"2"},"parameters":{"value":295000}},
+      "R2":{"model":"resistor","pin_map":{"p":"1","n":"2"},"parameters":{"value":50000}},
+      "R3":{"model":"resistor","pin_map":{"p":"1","n":"2"},"parameters":{"value":100000}},
+      "C1":{"model":"capacitor","pin_map":{"p":"1","n":"2"},"parameters":{"value":0.00001}},
+      "C2":{"model":"capacitor","pin_map":{"p":"1","n":"2"},"parameters":{"value":0.000022}}
+    },
+    "testbenches":[{
+      "id":"load-step","analysis":"tran","duration_s":0.01,"step_s":0.0000002,
+      "sources":[
+        {"id":"vin","kind":"dc","net":"VIN","value":3.6},
+        {"id":"enable","kind":"dc","net":"EN","value":3.6},
+        {"id":"mode","kind":"dc","net":"MODE","value":0}
+      ],
+      "loads":[{"id":"load","net":"OUT","current":{"kind":"pwl","value":0.1,"knee_v":1,"points":[[0,0.1],[0.004,0.1],[0.0041,1],[0.01,1]]}}],
+      "probes":[
+        {"id":"out","kind":"voltage","net":"OUT"},
+        {"id":"pg","kind":"voltage","net":"PG"},
+        {"id":"input","kind":"device_current","ref":"U1","observable":"input"},
+        {"id":"output","kind":"device_current","ref":"U1","observable":"output"}
+      ]
+    }]
+  }
+}

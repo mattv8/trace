@@ -1,0 +1,126 @@
+"""Power-stage and external circuit requirements for the TPS63802."""
+
+import hashlib
+import json
+from pathlib import Path
+from shutil import which
+
+import pytest
+from power_transients_reference import run
+
+from tracecad.sim import models, service
+
+
+@pytest.fixture
+def board():
+    return json.loads((Path(__file__).parents[1] / "examples/tps63802.json").read_text())
+
+
+def test_pinned_converter_reproduces_the_reference_deck(board):
+    digest = "b565f466d9575b25018eefb0a9eb079b2d5e7fa6268fc1b3a4276191a46f1f58"
+    assert models.inspect_pinned("tps63802", digest=digest)["version"] == "1"
+    board["simulation_spec"]["bindings"]["U1"]["digest"] = digest
+    deck = service._compile(board, {})[2]["deck"]
+    assert hashlib.sha256(deck.encode()).hexdigest() == "b99232572aacb5c068095834c3bebfd9902c6ef0fab06657b640e5adc18a3fd5"
+
+
+@pytest.mark.parametrize(("ref", "pad", "net"), [
+    ("L1", "1", "OUT"), ("R1", "1", "VIN"), ("R2", "2", "OUT"), ("U1", "3", "PG"),
+])
+def test_miswired_power_stage_is_refused(board, ref, pad, net):
+    next(part for part in board["components"] if part["ref"] == ref)["pins"][pad] = net
+    report = service.compile_report(board, {})
+    assert report["status"] == "unavailable"
+    assert "TPS63802" in report["limitations"][0]
+
+
+@pytest.mark.parametrize("pin,net", [("1", "FB"), ("2", "SW1"), ("5", "SW2")])
+def test_controls_cannot_share_the_power_stage_or_feedback(board, pin, net):
+    board["components"][0]["pins"][pin] = net
+    report = service.compile_report(board, {})
+    assert report["status"] == "unavailable" and "TPS63802" in report["limitations"][0]
+
+
+@pytest.mark.parametrize("net", ["SW1", "SW2", "FB"])
+@pytest.mark.parametrize("field", ["net", "return_net"])
+def test_bench_cannot_bypass_the_feedback_or_bridge(board, net, field):
+    bench = board["simulation_spec"]["testbenches"][0]
+    bench["sources"].append({"id": "extra", "kind": "dc", "net": "OUT", "value": 0.5, field: net})
+    report = service.compile_report(board, {})
+    assert report["status"] == "unavailable" and "TPS63802" in report["limitations"][0]
+
+
+@pytest.mark.skipif(not which("ngspice"), reason="needs ngspice")
+def test_overvoltage_protection_is_outside_the_model(board):
+    bench = board["simulation_spec"]["testbenches"][0]
+    bench["sources"][0]["value"] = 5.8
+    report = service.run(board, {})
+    assert report["status"] == "unavailable"
+    assert "TPS63802" in report["limitations"][0]
+
+
+@pytest.mark.skipif(not which("ngspice"), reason="needs ngspice")
+def test_startup_follows_enable_and_external_divider(board):
+    spec = board["simulation_spec"]
+    spec["bindings"]["R1"]["parameters"]["value"] = 280000
+    bench = spec["testbenches"][0]
+    bench["sources"][1].update(kind="pwl", points=[[0, 0], [0.001, 0], [0.00101, 3.3]])
+    solved = run(board)
+    assert abs(solved.at("out", 0.00125)) < 0.01
+    assert 0.00132 < solved.crossing("out", 0.1) < 0.0016
+    assert solved.at("out", 0.003) == pytest.approx(3.3, abs=0.03)
+    assert solved.at("pg", 0.003) > 3
+    assert 0 < solved.at("input", 0.003) < 0.1
+    assert solved.at("output", 0.003) == pytest.approx(0.1, abs=0.001)
+
+
+@pytest.mark.skipif(not which("ngspice"), reason="needs ngspice")
+@pytest.mark.parametrize("vin", [3, 3.45, 3.6, 4.4])
+def test_power_save_start_does_not_send_current_back_to_the_source(board, vin):
+    bench = board["simulation_spec"]["testbenches"][0]
+    bench["sources"][0]["value"] = vin
+    solved = run(board)
+    assert min(solved.traces["input"]) >= -1e-5
+    assert min(solved.traces["output"]) >= -1e-5
+
+
+@pytest.mark.skipif(not which("ngspice"), reason="needs ngspice")
+def test_coarse_step_cannot_pass_a_false_reverse_pulse(board):
+    bench = board["simulation_spec"]["testbenches"][0]
+    bench["step_s"] = 2e-6
+    result = service.run(board, {})
+    if result["status"] == "simulated":
+        assert min(next(trace["values"] for trace in result["traces"] if trace["name"] == "input")) > -1e-5
+    else:
+        assert result["status"] == "unavailable"
+        assert "max_step_s" in result["limitations"][0]
+
+
+@pytest.mark.skipif(not which("ngspice"), reason="needs ngspice")
+def test_power_good_preserves_state_between_falling_and_rising_thresholds(board):
+    bench = board["simulation_spec"]["testbenches"][0]
+    bench["loads"] = []
+    bench["sources"].append({"id": "prebias", "net": "OUT", "kind": "pwl", "value": 3.2,
+                             "points": [[0, 3.2], [0.002, 3.2], [0.003, 3.45],
+                                        [0.004, 3.2], [0.005, 3.2], [0.006, 3.0]]})
+    solved = run(board)
+    assert solved.at("pg", 0.001) < 0.01
+    assert solved.at("pg", 0.003) > 3
+    assert solved.at("pg", 0.0045) > 3
+    assert solved.at("pg", 0.006) < 0.01
+
+
+@pytest.mark.skipif(not which("ngspice"), reason="needs ngspice")
+@pytest.mark.parametrize("method", ["gear", "trap"])
+def test_crossover_peak_and_regulation_survive_refinement(board, method):
+    bench = board["simulation_spec"]["testbenches"][0]
+    # Include the whole load step, leaving room for adaptive steps in the 100k sample budget.
+    bench["duration_s"] = 0.006
+    bench["sources"][0]["value"] = 3.45
+    bench["solver"] = {"method": method}
+    baseline = run(board)
+    bench["solver"].update(max_step_s=1e-7, reltol=1e-5)
+    board["components"].reverse()
+    refined = run(board)
+    assert baseline.peak("out")[1] == pytest.approx(refined.peak("out")[1], abs=0.005)
+    assert baseline.at("out", 0.0055) == pytest.approx(refined.at("out", 0.0055), abs=0.001)

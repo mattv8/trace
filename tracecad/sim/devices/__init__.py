@@ -15,6 +15,7 @@ from . import (
     tlv803ea29dckr,
     tps3808,
     tps3890,
+    tps63802,
 )
 from .buck_lmr36510 import SwitchingLMR36510A
 from .charging import BQ24074, TPS22950
@@ -28,6 +29,7 @@ _LMR36510A = ("LMR36510ADDAR", "123456789", "Texas Instruments",
               "Package_SO:Texas_HTSOP-8-1EP_3.9x4.9mm_P1.27mm_EP2.95x4.9mm_Mask2.4x3.1mm_ThermalVias")
 # Pads follow the emitter's terminal order, not numeric package order. An empty MPN is a generic device.
 _PACKAGES = {
+    "tps63802": (tps63802, "TPS63802DLAR", tuple(map(str, range(1, 11))), "Texas Instruments", "Project:ti-dla0010a"),
     "tps22950": (TPS22950, "TPS22950CDDCR", "123456", "Texas Instruments", "Package_TO_SOT_SMD:SOT-23-6"),
     "bq24074": (BQ24074, "BQ24074RGTR", tuple(map(str, range(1, 18))), "Texas Instruments",
                 "Package_DFN_QFN:VQFN-16-1EP_3x3mm_P0.5mm_EP1.68x1.68mm"),
@@ -84,6 +86,7 @@ _CONVERTER_START = StartFacts(rests=("sw",))
 _SUPERVISOR_START = StartFacts(feeds=((("gnd",), "reset"),), settled_delays=True)
 _AMPLIFIER_START = StartFacts(feeds=((("vp", "vn"), "out"),))
 _START_FACTS = {
+    "tps63802": StartFacts(),
     "tps22950": StartFacts(feeds=((("vin",), "vout"), (("vin", "gnd"), "ilim"))),
     "bq24074": StartFacts(feeds=((("in",), "out"), (("bat",), "out"),
                                  *((("in", "vss"), pin) for pin in ("bat", "ilim", "iset", "pgood", "chg")),

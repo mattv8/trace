@@ -20,6 +20,7 @@ _EITHER_WAY = {"resistor": [("p", "n")], "inductor": [("p", "n")], "switch": [("
                "pmos": [("d", "s")], "tps2116": [("out1", "out2")], "fuse0466": [("p", "n")], "thermal_fuse": [("p", "n")]}
 _ONE_WAY = {"diode": [("a", "k")], "led": [("a", "k")], "ss110": [("a", "k")], "npn": [("c", "e")], "pnp": [("e", "c")],
             "ap2112": [("vin", "out")], "tps2116": [("in1", "out1"), ("in2", "out1")], "power_mux": [("in1", "out"), ("in2", "out")],
+            "tps63802": [("vin", "l1"), ("l2", "vout")],
             **{kind: [("vin", "sw")] for kind in ("lmr36510a", "lmr36510a_switching", "buck_averaged", "buck_switching")},
             **{kind: [(supply, output)] for kind, (supply, _, output) in IDEAL.items()}}
 _OPEN_FAULTS = {"open", "contact_open"}
