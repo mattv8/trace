@@ -193,6 +193,33 @@ def test_corrupt_stored_board_does_not_stop_the_libraries(tmp_path, monkeypatch,
     assert "fp_circle" in (tmp_path / "Project.pretty" / "part.kicad_mod").read_text()
 
 
+@pytest.mark.parametrize("identifier", ["esp32-c6-mini-1", "custom-c6"])
+def test_unused_invalid_c6_does_not_break_project_library(tmp_path, monkeypatch, identifier):
+    monkeypatch.delenv("KICAD10_FOOTPRINT_DIR", raising=False)
+    box = {"x": -1, "y": -1, "width": 2, "height": 2}
+    pad = {"number": "1", "x": 0, "y": 0, "width": 1, "height": 1, "shape": "rect"}
+    definition = {"source": "Drawing", "courtyard": box, "outline": box, "pads": [pad]}
+    broken = {**definition, **({"antenna_keepout": "esp32-c6-mini-1"} if identifier == "custom-c6" else {})}
+    (tmp_path / "design.json").write_text(json.dumps(
+        {"project_footprints": {"part": definition, identifier: broken}, "components": []}))
+    (tmp_path / "board.kicad_sch").write_text("(kicad_sch (lib_symbols))")
+    prepare_libraries(tmp_path)
+    assert (tmp_path / "Project.pretty" / "part.kicad_mod").is_file()
+    assert not (tmp_path / "Project.pretty" / f"{identifier}.kicad_mod").exists()
+
+
+def test_referenced_invalid_c6_is_not_silently_omitted(tmp_path, monkeypatch):
+    monkeypatch.delenv("KICAD10_FOOTPRINT_DIR", raising=False)
+    box = {"x": -1, "y": -1, "width": 2, "height": 2}
+    pad = {"number": "1", "x": 0, "y": 0, "width": 1, "height": 1, "shape": "rect"}
+    definition = {"source": "Drawing", "courtyard": box, "outline": box, "pads": [pad]}
+    (tmp_path / "design.json").write_text(json.dumps({"project_footprints": {"esp32-c6-mini-1": definition},
+        "components": [{"ref": "U1", "footprint": "Project:esp32-c6-mini-1"}]}))
+    (tmp_path / "board.kicad_sch").write_text("(kicad_sch (lib_symbols))")
+    with pytest.raises(ValueError, match="C6 antenna"):
+        prepare_libraries(tmp_path)
+
+
 def test_untrusted_schematic_symbol_names_are_not_used_as_paths(tmp_path, monkeypatch):
     monkeypatch.delenv("KICAD10_FOOTPRINT_DIR", raising=False)
     (tmp_path / "board.kicad_sch").write_text(

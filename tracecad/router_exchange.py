@@ -43,6 +43,7 @@ class _Board:
     parts: list = field(default_factory=list)
     nets: dict = field(default_factory=dict)
     keepouts: list = field(default_factory=list)
+    plane_keepouts: list = field(default_factory=list)
     via_keepouts: list = field(default_factory=list)
     hole_keepouts: list = field(default_factory=list)
     images: list = field(default_factory=list)
@@ -115,9 +116,11 @@ def _part_pins(board, component, part):
 
 def _collect(design):
     board = _Board()
-    board.keepouts.extend(_rectangle(area) for area in design.get("constraints", {}).get("keepouts", []))
+    board.plane_keepouts.extend(_rectangle(area) for area in design.get("constraints", {}).get("keepouts", []))
+    board.keepouts.extend(board.plane_keepouts)
     for component, part in _placed_parts(design):
         board.keepouts.extend(part.keepouts)
+        board.plane_keepouts.extend(part.keepouts)
         pins = _part_pins(board, component, part)
         if pins:
             board.parts.append(component)
@@ -135,7 +138,8 @@ def _structure(design, board):
                  for index, layer in enumerate(LAYERS))
     lines.append(f"  (boundary (path pcb 0 {_points(boundary)}))")
     if len(board.nets.get("GND", ())) >= 2:
-        areas = [_rectangle(area) for area in constraints.get("plane_cutouts", [])] + board.hole_keepouts
+        areas = ([_rectangle(area) for area in constraints.get("plane_cutouts", [])] + board.hole_keepouts
+                 + [area.buffer(ROUNDING_GUARD_UM / 1000, join_style="mitre") for area in board.plane_keepouts])
         windows = " ".join(f'(window {_polygon(ground_layer, area)})' for area in areas)
         lines.append(f"  (plane GND {_polygon(ground_layer, boundary)} {windows})")
     lines.append("  (via Via)")

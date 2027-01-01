@@ -59,6 +59,7 @@ class ProjectFootprint(BaseModel):
     courtyard: Rectangle
     outline: Rectangle
     pads: Annotated[list[Pad], Field(min_length=1, max_length=256)]
+    antenna_keepout: Literal["esp32-c6-mini-1"] | None = None
     solder_mask_margin: Annotated[float, Field(strict=True, ge=-0.5, le=0.5, allow_inf_nan=False)] | None = None
     solder_paste_margin: Annotated[float, Field(strict=True, ge=-0.5, le=0.5, allow_inf_nan=False)] | None = None
     solder_paste_margin_ratio: Annotated[float, Field(strict=True, ge=-0.5, le=0, allow_inf_nan=False)] | None = None
@@ -72,6 +73,8 @@ class ProjectFootprint(BaseModel):
 
     @model_validator(mode="after")
     def check_containment(self):
+        from .sim.parasitics.kicad import CURVE_ERROR_MM, rounded_box
+
         courtyard = self.courtyard
 
         def contains(x, y, width, height):
@@ -83,16 +86,27 @@ class ProjectFootprint(BaseModel):
         outline = self.outline
         if not contains(outline.x, outline.y, outline.width, outline.height):
             raise ValueError("outline must fit within courtyard")
-        numbers = set()
+        bounds_by_number = {}
         for pad in self.pads:
-            if pad.number in numbers:
-                raise ValueError("pad numbers must be distinct")
-            numbers.add(pad.number)
             angle = math.radians(pad.angle or 0)
             width = abs(pad.width * math.cos(angle)) + abs(pad.height * math.sin(angle))
             height = abs(pad.width * math.sin(angle)) + abs(pad.height * math.cos(angle))
             if not contains(pad.x - width / 2, pad.y - height / 2, width, height):
                 raise ValueError("pads must fit within courtyard")
+            bounds = (pad.x - width / 2, pad.y - height / 2, pad.x + width / 2, pad.y + height / 2)
+            for other, other_pad in bounds_by_number.get(pad.number, []):
+                if not (bounds[2] + 1e-6 < other[0] or other[2] + 1e-6 < bounds[0]
+                        or bounds[3] + 1e-6 < other[1] or other[3] + 1e-6 < bounds[1]):
+                    def copper(item):
+                        ratio = (0 if item.shape == "rect" else item.roundrect_rratio
+                                 if item.shape == "roundrect" else 0.5)
+                        return rounded_box((item.x, item.y), item.width, item.height,
+                                           ratio * min(item.width, item.height), item.angle or 0)
+
+                    # Rounded curves are approximated up to CURVE_ERROR_MM inside the true copper.
+                    if copper(pad).distance(copper(other_pad)) <= 2 * CURVE_ERROR_MM + 1e-6:
+                        raise ValueError("same-number pads must have disjoint copper")
+            bounds_by_number.setdefault(pad.number, []).append((bounds, pad))
         return self
 
 
@@ -136,6 +150,35 @@ def uses_legacy_fab_artwork(board_footprints: list, identifier: str, refs: set[s
     return bool(copies) and all(_has_legacy_fab_artwork(footprint) for footprint in copies)
 
 
+def is_c6_mini_1(value: object) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"ESP32-C6-MINI-1(?:-[A-Z0-9][A-Z0-9-]*)?",
+                                                        value.strip(), re.IGNORECASE))
+
+
+class C6AntennaError(ValueError):
+    """A project C6 footprint cannot locate its antenna safely."""
+
+
+def _c6_antenna_zone(footprint: ProjectFootprint) -> list:
+    lands = [(pad.x, pad.y) for pad in footprint.pads if pad.number == "49"]
+    pin_one = [(pad.x, pad.y) for pad in footprint.pads if pad.number == "1"]
+    if len(lands) != 9 or len(pin_one) != 1:
+        raise C6AntennaError("C6 antenna requires nine pad 49 lands and one pad 1")
+    cx = sum(x for x, _ in lands) / 9
+    cy = sum(y for _, y in lands) / 9
+    expected = sorted((cx + x, cy + y) for x in (-1.975, 0, 1.975) for y in (-1.975, 0, 1.975))
+    if (any(math.dist(a, b) > 1e-6 for a, b in zip(sorted(lands), expected))
+            or math.dist(pin_one[0], (cx - 5.9, cy - 4)) > 1e-6):
+        raise C6AntennaError("C6 antenna pad pattern has an unsupported orientation")
+    points = ((cx - 21.6, cy - 26), (cx + 21.6, cy - 26),
+              (cx + 21.6, cy - 5.6), (cx - 21.6, cy - 5.6))
+    return [S("zone"), [S("layers"), "*.Cu"], [S("hatch"), S("edge"), 0.508],
+            [S("connect_pads"), [S("clearance"), 0]], [S("min_thickness"), 0.254],
+            [S("keepout"), *([S(kind), S("not_allowed")]
+                             for kind in ("tracks", "vias", "pads", "copperpour", "footprints"))],
+            [S("polygon"), [S("pts"), *([S("xy"), round(x, 6), round(y, 6)] for x, y in points)]]]
+
+
 def footprint_node(identifier: str, definition: dict, *, fab_artwork: bool = True) -> list:
     """Build native KiCad geometry without loading or parsing external content.
 
@@ -145,6 +188,8 @@ def footprint_node(identifier: str, definition: dict, *, fab_artwork: bool = Tru
     footprint = ProjectFootprint.model_validate(definition)
     node = [S("footprint"), f"Project:{identifier}", [S("layer"), "F.Cu"],
             _rectangle(footprint.outline, "F.Fab"), _rectangle(footprint.courtyard, "F.CrtYd")]
+    if footprint.antenna_keepout or is_c6_mini_1(identifier):
+        node.append(_c6_antenna_zone(footprint))
     for name in ("solder_mask_margin", "solder_paste_margin", "solder_paste_margin_ratio"):
         value = getattr(footprint, name)
         if value is not None:

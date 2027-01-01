@@ -288,6 +288,22 @@ def test_footprint_keepouts_follow_the_placed_part():
     assert matching_layers == {"F.Cu", "In2.Cu", "B.Cu"}
 
 
+def test_ground_plane_windows_cover_placed_and_board_keepouts_not_smd_pads(board):
+    board["components"][0]["pins"] = {"1": "GND"}
+    board["components"].append({**board["components"][0], "ref": "U2", "x": 12})
+    antenna = {"ref": "U3", "value": "Test", "footprint": "Espressif:ESP32-MINI-1",
+               "x": 0, "y": 10, "rotation": 30, "pins": {}}
+    board["components"].append(antenna)
+    board["constraints"] = {"keepouts": [{"x": 15, "y": 15, "width": 2, "height": 2}]}
+    expected = place_part(antenna).keepouts[0]
+    assert expected.bounds[0] < 0
+    plane = children(children(parsed(board), "structure")[0], "plane")[0]
+    windows = [polygon_of(children(window, "polygon")[0]) for window in children(plane, "window")]
+    assert len(windows) == 2
+    assert any(window.covers(expected) for window in windows)
+    assert any(window.covers(Polygon([(15, 15), (17, 15), (17, 17), (15, 17)])) for window in windows)
+
+
 def test_board_only_hole_is_a_clearance_keepout_not_a_pin(board, tmp_path):
     footprint = tmp_path / "X.pretty" / "Y.kicad_mod"
     footprint.write_text(
