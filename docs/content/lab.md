@@ -46,7 +46,11 @@ To vary uncertain inputs together, use a [study](https://github.com/mattv8/trace
 
 For a [TPS389001DSER supervisor](https://github.com/mattv8/trace/blob/development/docs/simulation.md#check-a-tps389001dser-reset), ask your agent to bind the pins and probe the rail and EN. Add up **all** the time EN exceeds 0.6 V while the rail is below 3.0 V. A run outside the part's stated operating limits is **Unavailable**, and its limitations show above the board.
 
-**Timestep too small** means the solver stopped. When available, the time and net identify where it stopped. The cause may lie elsewhere in the circuit. A failed solve has no usable waveform or checks and cannot qualify the board.
+**Timestep too small** means the solver stopped. Look above the board for the failure time and net, when available. Inspect transitions around that time, including on other nets. A failed solve has no usable waveform or checks and cannot qualify the board.
+
+For a BQ24074 with ITERM open, ask your agent to mark pad `15` with an empty net (`""`) and keep `"iterm": "15"` in the full `pin_map`. To upgrade a pinned v1 binding, reapply it without the old digest. [Version 2](https://github.com/mattv8/trace/blob/development/docs/usb-charging.md) accepts the open terminal and smooths the transition at 1.8 V. Termination remains unsimulated.
+
+For a [TPS63802 buck-boost supply](https://github.com/mattv8/trace/blob/development/docs/tps63802.md), try `load-step` at 3.0, 3.45 and 4.4 V. Compare VOUT and power good as the load rises to 1 A. The averaged model shows rail excursions. Switching ripple, stability and hardware accuracy still need independent checks.
 
 ## 4. Resume a campaign
 
@@ -55,10 +59,6 @@ Ask your agent to use `simulation_campaign_create` with your saved benches and a
 ![The USB recovery campaign has one completed case and one missing corner](shot:campaign)
 
 The [USB charging example](https://github.com/mattv8/trace/blob/development/docs/usb-charging.md) compares two charger modes under a weak source. Near input lockout, the simulated ILIM pin voltage falls even with the same setting resistor. Check the input current before and after the load step. A case with no assertions is unknown even when the solver finishes. Campaigns do not qualify the board.
-
-For a BQ24074 with ITERM open, mark pad `15` with an empty net (`""`). Keep `"iterm": "15"` in the full `pin_map` when applying the bench. Version 2 accepts this connection; version 1 requires a wired pad. Trace reports the open terminal and leaves charge termination unsimulated.
-
-For a [TPS63802 buck-boost supply](https://github.com/mattv8/trace/blob/development/docs/tps63802.md), try `load-step` at 3.0, 3.45 and 4.4 V. Compare VOUT and power good as the load rises to 1 A. The averaged model shows rail excursions. Switching ripple, stability and hardware accuracy still need independent checks.
 
 For larger runs, ask your agent to start a [bulk campaign batch](https://github.com/mattv8/trace/blob/development/docs/case-matrices.md#bulk-campaign-batches) from a revision or existing campaigns. It can check, stop, or resume the batch without changing those campaigns.
 

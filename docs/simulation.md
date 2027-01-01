@@ -219,16 +219,17 @@ model terminal names to pad strings and covers connected pads exactly once.
 Component reference prefixes do not select models.
 
 For separate copper lands of the same numbered terminal, list the number
-once. A `driver_group` in sourced pin roles instead groups distinct output
-pins for contention checks: keep both pins in the model. BQ24074 OUT pins
+once in `pin_map`. A `driver_group` in sourced pin roles groups distinct
+output pins for [contention checks](content/checks.md). Keep both pins in the model. BQ24074 OUT pins
 10 and 11, for instance, still map to `out` and `out2`.
 
 `optional_open` in `model_inspect` lists terminals that may have an empty
 net. For BQ24074 v2, retain `"iterm": "15"` and explicitly set pin 15 to
 `""` for [TI's internal default](https://www.ti.com/lit/ds/symlink/bq24074.pdf)
 (SLUS810N §9.3.5.2). The solver gives the terminal a private node and a
-1 GΩ numerical bleed. There is no new PCB connection, pad current or
-voltage limit for that node. Termination behavior remains outside the model.
+1 GΩ numerical bleed. There is no new PCB connection or recorded pad current.
+Trace refuses `operating_limits` naming an open terminal. Termination
+behavior remains outside the model.
 Pinned v1 bindings still require a connected ITERM. To change versions,
 inspect the current mapping and reapply the binding without the old digest.
 

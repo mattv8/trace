@@ -16,7 +16,7 @@ If a transient KiCad stop shows **Run checks again**, select it to rerun. Any ti
 
 `generic_symbols` means Trace drew the pins as passive. Compare them with the datasheet, then rerun checks after changes. For parts with sourced `pin_roles`, driver conflicts and undriven inputs are errors. A `pin_driver_uncertain` warning is advisory. Check enable signals and record findings in project evidence.
 
-When a datasheet identifies multiple package pins as one power output, an editor can give those `power_out` pin roles the same `driver_group` within that component. Each group needs at least two pins on the same connected net. Trace counts the group as one driver but still reports each pin if it conflicts with another driver. It never infers groups from pin names; check the source before declaring one. KiCad's generated pins remain passive, so its ERC does not verify the declared roles.
+If the datasheet identifies two or more pins as one power output, ask your agent to give their `power_out` roles the same `driver_group`. All members must share one component and one connected net. Trace counts the group once and names every pin in a conflict. Matching pin names alone never group outputs. KiCad’s generated pins remain passive, so ERC cannot verify these roles.
 
 For a `routed_path` finding, read the **Supply route** and **Return path** summary. When available, select **Show route ↗** to inspect the highlighted path on Layout.
 

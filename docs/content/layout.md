@@ -38,9 +38,9 @@ For a drill clearance error, use the reported pad and gap to move the track or v
 
 For a missing footprint, give your agent the maker’s drawing and page. Compare the project footprint’s dimensions and pin numbers with the drawing before recording a decision under **Checks** through your agent.
 
-Use the same pad number for separate lands of one terminal. Assign its net and role once. Trace routes each land and rejects touching or overlapping copies of that number. Check every connection in the native DRC report. Lab binds the terminal once; parasitic extraction can still reject repeated numbers.
+In the project footprint definition, give separate lands of one terminal the same pad number. Assign its net and role once. The lands must not touch or overlap. Check for unconnected pads in native DRC and missing lands in parity. If parasitic extraction refuses repeated numbers, use the schematic model and leave the copper effects unverified.
 
-The stock `RF_Module:ESP32-C6-MINI-1` footprint includes an antenna keepout. A project footprint named `esp32-c6-mini-1` or with a hyphenated suffix gets the same keepout automatically. For another project footprint name, set `antenna_keepout` to `esp32-c6-mini-1`. Trace checks the stock pad-1 and nine-pad-49 orientation; an unsupported pattern or a missing keepout on a component identified as this module blocks routing. Verify the module maker’s antenna and placement requirements independently.
+Trace accepts the exact KiCad 10.0.9 file for `RF_Module:ESP32-C6-MINI-1`, including its antenna keepout. Project footprints named `esp32-c6-mini-1` or that name with a hyphenated suffix get the keepout automatically. For other names, set `"antenna_keepout": "esp32-c6-mini-1"` in the footprint definition. Trace checks the positions of pin 1 and all nine lands of pin 49. Keep pads and drills clear of the antenna and verify placement against the maker’s drawing.
 
 ## 5. Improve placement and routing
 
