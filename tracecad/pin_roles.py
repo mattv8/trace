@@ -25,13 +25,16 @@ class PinRoleSpec(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)] | None = None
     enable_pin: PinNumber | None = None
     active_level: Literal["high", "low"] | None = None
+    driver_group: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)] | None = None
 
     @model_validator(mode="after")
-    def validate_enable(self):
+    def validate_role_options(self):
         if (self.enable_pin is None) != (self.active_level is None):
             raise ValueError("enable_pin and active_level must be specified together")
         if self.enable_pin is not None and self.role not in {"output", "tri_state"}:
             raise ValueError("enable is only supported for output or tri_state pins")
+        if self.driver_group is not None and self.role != "power_out":
+            raise ValueError("driver_group is only supported for power_out pins")
         return self
 
 
@@ -114,10 +117,12 @@ def validate_pin_roles(design: dict) -> list[dict]:
         uncertain = [item for item in typed if item[3] == "unknown_enable"]
         open_outputs = [item for item in typed if item[3] in {"open_collector", "open_emitter"}]
         drivers = active + open_outputs
-        if len(active) >= 2 or (active and open_outputs):
+        active_count = len({(ref, ("group", spec["driver_group"]) if spec.get("driver_group") else ("pin", pin))
+                            for ref, pin, spec, _ in active})
+        if active_count >= 2 or (active and open_outputs):
             findings.append({"severity": "error", "code": "pin_driver_conflict",
                              "message": f"Net {net} has conflicting drivers: {', '.join(map(_label, drivers))}."})
-        elif uncertain and len(drivers) + len(uncertain) >= 2:
+        elif uncertain and active_count + len(open_outputs) + len(uncertain) >= 2:
             findings.append({"severity": "warning", "code": "pin_driver_uncertain",
                              "message": f"Net {net}: {', '.join(map(_label, drivers + uncertain))}; enable exclusivity cannot be statically verified."})
         inputs = [item for item in typed if item[3] == "input"]
