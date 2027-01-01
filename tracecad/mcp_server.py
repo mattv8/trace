@@ -987,7 +987,9 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None, upload_sto
         the release gate. Multi-pad terminals show shared_pads. Exploratory efuse_qod and efuse_flt list control_pins;
         an OMITTED_BEHAVIOR diagnostic marks what the model leaves out. stress_limits report transient advisories.
         Companion diagnostic suites use
-        diagnostic_suite_read/apply/copy/history/restore; diagnostic benches never gate manufacturing sign-off."""
+        diagnostic_suite_read/apply/copy/history/restore; diagnostic benches never gate manufacturing sign-off.
+        reconciliation reflects the revision's completed manufacturing gate alongside exploratory Lab matches;
+        Lab passes do not qualify a release."""
         return simulation.inspect_design(store, name, revision, hosted=hosted)
 
     @expose

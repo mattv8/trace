@@ -86,6 +86,48 @@ def _save_result(store, revision, settings, compiled, *, purpose="release", chec
     lab_results.remember(store, "board", revision, "page", json.dumps(report))
 
 
+def test_latest_manufacturing_gate_handles_missing_and_malformed_candidates():
+    from tracecad.lab_reconciliation import (
+        latest_manufacturing_gate,
+        latest_manufacturing_gate_readonly,
+    )
+
+    project = {"revision": "rev", "jobs": []}
+    assert latest_manufacturing_gate(object(), None, "board", project) == (None, None)
+    for job_id in (None, 5, "invalid"):
+        project["jobs"] = [{"revision": "rev", "kind": "manufacturing", "status": "ready", "id": job_id}]
+        with pytest.raises(ValueError, match="manufacturing gate metadata is invalid"):
+            latest_manufacturing_gate(object(), None, "board", project)
+        with pytest.raises(ValueError, match="manufacturing gate metadata is invalid"):
+            latest_manufacturing_gate_readonly(object(), "board", project)
+
+
+def test_latest_manufacturing_gate_refreshes_latest_and_propagates_missing_metadata():
+    from tracecad.lab_reconciliation import latest_manufacturing_gate
+
+    candidate = {"id": "a" * 32, "revision": "rev", "kind": "manufacturing"}
+    project = {"revision": "rev", "jobs": [candidate, {**candidate, "id": "b" * 32}]}
+    gate = {"revision": "rev"}
+    jobs = SimpleNamespace(get=lambda name, job_id: {"id": job_id, "status": "ready", "gate": gate})
+    manufacturing, refreshed_gate = latest_manufacturing_gate(object(), jobs, "board", project)
+    assert manufacturing["id"] == "a" * 32
+    assert refreshed_gate == gate
+
+    def missing_job(*_):
+        raise FileNotFoundError("/private/job.json")
+
+    jobs.get = missing_job
+    with pytest.raises(ValueError, match="^manufacturing gate metadata is unavailable$"):
+        latest_manufacturing_gate(object(), jobs, "board", project)
+
+    def denied_job(*_):
+        raise PermissionError("denied")
+
+    jobs.get = denied_job
+    with pytest.raises(PermissionError, match="denied"):
+        latest_manufacturing_gate(object(), jobs, "board", project)
+
+
 @pytest.mark.parametrize(("step", "probe_count", "stage", "estimate", "cap"), [
     (12.5e-6, 30, "preflight binary output estimate", "19443448", "16.0 MiB"),
     (1e-6, 1, "preflight transient sample budget", "1000001", "100000"),

@@ -24,7 +24,7 @@ FRESH = {**SPACING, "message": "fresh", "pad_spacing": {"status": "below"}}
 def reviewed(monkeypatch, stored, jobs):
     """The pad spacing messages of a review, with the jobs newest first."""
     project = {"revision": "r", "name": "board", "design": {}, "findings": stored,
-               "jobs": [{"id": f"job{index}", "revision": "r", "status": "ready", "findings": [], **job}
+               "jobs": [{"id": f"{index:032x}", "revision": "r", "status": "ready", "findings": [], **job}
                         for index, job in enumerate(jobs)]}
 
     class Store:

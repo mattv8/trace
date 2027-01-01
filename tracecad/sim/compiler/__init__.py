@@ -266,6 +266,8 @@ def assemble(design: dict, bench: dict, corner: dict) -> Assembly:
             if driven is None:
                 driven = _driven_nodes(design, bench, connectivity)
             check(joined[index], driven)
+        if check_bench := getattr(DEVICES.get(part.kind), "validate_bench", None):
+            check_bench(joined[index], joined, bench, nodes, corner, connectivity)
         # Neighbours share a net, whatever wiring lies between their pads.
         surroundings = start.surroundings(joined[index]) if start else corner
         contexts.append(_context(joined[index], joined, surroundings))
