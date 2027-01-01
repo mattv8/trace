@@ -49,8 +49,11 @@ coverage counts requirements with assertions, including failing assertions.
 without any other message, and the version that cures it. Remove the binding's
 `digest` to use the current version, and check your results again.
 An unavailable run has no usable measurements. `CONVERGENCE: Timestep too
-small` means ngspice stopped before it could solve the transient. Even if it
-wrote samples, Lab returns no waveform or checks for that run. For a completed
+small` means ngspice stopped before it could solve the transient. The
+diagnostic can include `time_s` and, for a solver node that maps to a public
+circuit net, `net`. Inspect transitions around that time; the cause can be
+elsewhere. Even if ngspice wrote samples, Lab returns no waveform or checks
+for that run. For a completed
 run, checks use the full solver waveform; the chart may show fewer points.
 A long record keeps 2,000 samples evenly spaced by row number, and when the report
 size allows it, the lowest and highest sample of each trace in up to 1,500 stretches.

@@ -675,8 +675,28 @@ def test_a_failed_imported_model_shows_no_message_of_its_solver(isolated_run):
 @pytest.mark.parametrize("prefix", ["", "doAnalyses: TRAN: "])
 def test_an_imported_timestep_abort_refuses_even_a_complete_plot(isolated_run, code, prefix):
     with pytest.raises(ValueError, match="Timestep too small.*converg") as error:
-        isolated_run(code=code, message=f"{prefix}Timestep too small; secret_node", pause=0)
+        isolated_run(code=code, message=f"{prefix}Timestep too small; time = 0.00394, "
+                     "trouble with node '12'; secret_node", pause=0)
     assert "secret_node" not in str(error.value)
+    assert error.value.time_s == pytest.approx(0.00394)
+    assert error.value.node == "12"
+
+
+def test_streamed_timestep_fields_survive_split_blocks():
+    messages = pipe.Messages(ngspice.PATTERNS)
+    for block in (b'doAnalyses: TRAN: Timestep too small; ti', b'me = 0.00394, trouble with ',
+                  b'node "12"\n'):
+        messages.feed(block)
+    messages.finish()
+    assert messages.diagnostic == {"time_s": pytest.approx(0.00394), "node": "12"}
+
+
+def test_streamed_timestep_fields_do_not_combine_different_failures():
+    messages = pipe.Messages(ngspice.PATTERNS)
+    messages.feed(b"Timestep too small; time = 0.00394\n")
+    messages.feed(b'Timestep too small; trouble with node "12"\n')
+    messages.finish()
+    assert not ({"time_s", "node"} <= messages.diagnostic.keys())
 
 
 def test_streamed_operating_point_takes_precedence_over_timestep():

@@ -21,6 +21,7 @@ from pathlib import Path
 from threading import Lock
 
 from ..allowance import Broken, interrupt_check
+from . import pipe
 
 MAX_RAW_BYTES = 16 * 1024 * 1024
 MAX_DIAGNOSTIC_BYTES = 1024 * 1024
@@ -81,25 +82,31 @@ class NoSettledState(ValueError):
 class TimestepTooSmall(ValueError):
     """A sanitized explanation of an explicit transient convergence failure."""
 
-    def __init__(self) -> None:
+    def __init__(self, detail: dict | None = None) -> None:
+        detail = detail or {}
+        self.time_s = detail.get("time_s")
+        self.node = detail.get("node")
         super().__init__("CONVERGENCE: Timestep too small; the transient simulation could not converge")
 
 
-def _failure(diagnostic: bytes) -> ValueError:
+def _failure(*diagnostics: bytes) -> ValueError:
     """Why a failed run failed, as far as the user can act on it."""
-    if START_DIAGNOSTIC.search(diagnostic):
+    if any(START_DIAGNOSTIC.search(text) for text in diagnostics):
         return NoSettledState()
-    return TimestepTooSmall() if TIMESTEP_DIAGNOSTIC.search(diagnostic) else ValueError()
+    if any(TIMESTEP_DIAGNOSTIC.search(text) for text in diagnostics):
+        detail = next((found for text in diagnostics if (found := pipe.timestep_detail(text))), {})
+        return TimestepTooSmall(detail)
+    return ValueError()
 
 
-def refuse_failed(code: int, found: Container[str], text: str) -> None:
+def refuse_failed(code: int, found: Container[str], text: str, detail: dict | None = None) -> None:
     """Refuse a run with an allowance by its exit code and the names of the `PATTERNS` in its messages."""
     if "failure" not in found and is_ended_by_signal(code):
         raise Broken(f"The solver was ended from outside with {code}")
     if code or "failure" in found:
         if "start" in found:
             raise NoSettledState
-        raise TimestepTooSmall() if "timestep" in found else ValueError(text)
+        raise TimestepTooSmall(detail) if "timestep" in found else ValueError(text)
 
 
 def is_ended_by_signal(code: int) -> bool:
@@ -334,14 +341,14 @@ def _container_io(command: list[str], deck: bytes, name: str, timeout_s: float |
                         if len(target) > limit:
                             raise ValueError
         if process.wait(timeout=max(0.01, deadline - time.monotonic())):
-            raise _failure(bytes(stdout + stderr))
+            raise _failure(bytes(stdout), bytes(stderr))
         completed = True
         return bytes(stdout), bytes(stderr)
     except (TimeoutError, subprocess.TimeoutExpired):
-        if START_DIAGNOSTIC.search(stdout + stderr):
+        if any(START_DIAGNOSTIC.search(text) for text in (stdout, stderr)):
             raise NoSettledState from None
-        if TIMESTEP_DIAGNOSTIC.search(stdout + stderr):
-            raise TimestepTooSmall from None
+        if any(TIMESTEP_DIAGNOSTIC.search(text) for text in (stdout, stderr)):
+            raise _failure(bytes(stdout), bytes(stderr)) from None
         raise
     finally:
         if not completed:
@@ -439,7 +446,7 @@ def _execute_private(deck: str, vectors: int, timeout_s: float | None = None, *,
         try:
             return _container_raw(output, stderr, vectors)
         except ValueError:
-            raise _failure(output + stderr) from None
+            raise _failure(output, stderr) from None
     except (NoSettledState, TimestepTooSmall):
         raise
     except (OSError, UnicodeError, subprocess.SubprocessError, ValueError, TimeoutError):

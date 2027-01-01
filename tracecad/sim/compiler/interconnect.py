@@ -27,7 +27,7 @@ def apply(design: dict, parts: list[Element], nodes: dict, corner: dict | None =
     unknown = scales.keys() - {entry["id"] for entry in entries}
     if unknown:
         raise ValueError(f"UNKNOWN_INTERCONNECT: {min(unknown)}: no extracted network has this id")
-    lines, pins, links, limitations = [], {}, [], []
+    lines, pins, links, limitations, node_nets = [], {}, [], [], {}
     free = max(map(int, nodes.values())) + 1
     for index, entry in enumerate(entries):
         _refuse_outdated(entry)
@@ -38,12 +38,13 @@ def apply(design: dict, parts: list[Element], nodes: dict, corner: dict | None =
             if name not in located:
                 located[name] = str(free)
                 free += 1
+        node_nets.update({node: entry["net"] for node in located.values()})
         pins.update({(item["ref"], item["pad"]): located[item["node"]] for item in entry["terminals"]})
         links.extend((located[branch["start"]], located[branch["end"]]) for branch in entry["branches"])
         lines.extend(_lower(index, entry, located, nodes[entry["return_net"]], _factors(entry, scales, corner)))
         limitations.append(_scope(entry, sweep))
     limitations.extend(_shared_returns(entries))
-    return Wiring([_split(design, part, pins) for part in parts], lines, pins, links, limitations)
+    return Wiring([_split(design, part, pins) for part in parts], lines, pins, links, limitations, node_nets)
 
 
 def _refuse_outdated(entry: dict) -> None:

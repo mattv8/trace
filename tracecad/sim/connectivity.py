@@ -1,6 +1,6 @@
 """Deterministic electrical connectivity and resolved model elements."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,7 @@ class Wiring:
     pins: dict[tuple[str, str], str]
     links: list[tuple[str, str]]
     limitations: list[str]
+    node_nets: dict[str, str] = field(default_factory=dict)
 
 
 def graph(design: dict) -> dict:

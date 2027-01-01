@@ -44,7 +44,9 @@ Check the **Requirement** column for **Assumed limit**. The [results guide](/doc
 
 To vary uncertain inputs together, use a [study](https://github.com/mattv8/trace/blob/development/docs/variability.md). The [example studies](https://github.com/mattv8/trace/blob/development/examples/garage-controller/simulation/tolerance-studies.md) examine the 3.3 V rail during USB takeover and explain how to repeat them from the command line. In `recovering-limit`, the converter gradually restores its current limit; in `every-range`, recovery is off by default.
 
-For a [TPS389001DSER supervisor](https://github.com/mattv8/trace/blob/development/docs/simulation.md#check-a-tps389001dser-reset), ask your agent to bind the pins and probe the rail and EN. Add up **all** the time EN exceeds 0.6 V while the rail is below 3.0 V. **Timestep too small** means the solver could not finish; the check has no result. A run outside the part's stated operating limits is **Unavailable**, and its limitations show above the board.
+For a [TPS389001DSER supervisor](https://github.com/mattv8/trace/blob/development/docs/simulation.md#check-a-tps389001dser-reset), ask your agent to bind the pins and probe the rail and EN. Add up **all** the time EN exceeds 0.6 V while the rail is below 3.0 V. A run outside the part's stated operating limits is **Unavailable**, and its limitations show above the board.
+
+**Timestep too small** means the solver stopped. When available, the time and net identify where it stopped. The cause may lie elsewhere in the circuit. A failed solve has no usable waveform or checks and cannot qualify the board.
 
 ## 4. Resume a campaign
 

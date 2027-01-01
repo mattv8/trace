@@ -29,6 +29,12 @@ class Assembly:
     source_names: dict[str, str]
 
 
+class Compiled(dict):
+    """Circuit content with transient, non-serialized solver-node provenance."""
+
+    node_nets: dict[str, str]
+
+
 def _device(part: Element, index: int, fault: str | None, **context) -> list[str]:
     kind, pins, params = part.kind, part.nodes, part.parameters
     nodes = " ".join(map(str, pins))
@@ -273,8 +279,9 @@ def assemble(design: dict, bench: dict, corner: dict) -> Assembly:
         raise ValueError("BUDGET: invalid or excessive deck")
     limitations = [*wiring.limitations, *assumptions(bench, corner), *tolerances, *coarse(bench, decides), *(start.notes() if start else []),
                    *(["Short faults use 1 µΩ."] if "short" in faults.values() else [])]
-    compiled = {"deck": deck, "vectors": vectors, "models": models, "nodes": nodes,
-                "private": any(m["private"] for m in models.values()), "limitations": limitations}
+    compiled = Compiled(deck=deck, vectors=vectors, models=models, nodes=nodes,
+                        private=any(m["private"] for m in models.values()), limitations=limitations)
+    compiled.node_nets = {**{node: net for net, node in nodes.items()}, **wiring.node_nets}
     # Only circuits with range checks carry these keys, so the digests of all others stay the same.
     if guards:
         compiled["guards"] = guards
