@@ -550,8 +550,9 @@ Use `model_search` with the exact MPN, then inspect `pin_map`, `currents`,
 models require the listed device's MPN, footprint and package pad mapping.
 `buck_averaged`, `buck_switching`, `power_mux`, `thermal_fuse` and `tvs`
 describe no product and accept any pads.
-Most models support `op` and `tran`. The averaged step-down converters also
-support `ac`. The switching converters and `tps63802` support only `tran`.
+Most models support `op` and `tran`. The averaged step-down converters and
+`tps63802` v2 also support `ac`. Switching converters and pinned `tps63802`
+v1 support only `tran`.
 Their digests cover the model version,
 default parameters, pinout, limitations and source records. The compiled
 digest also covers the emitted circuit, including overrides.
@@ -578,7 +579,7 @@ always refused.
 | `fuse0466`, `thermal_fuse` | `fuse` | Heats, cools and opens once; forced open/short. States `melting`, `temperature` and `opened` |
 | `lmr36510a`, `buck_averaged` | `input`, `inductor` | Averaged step-down converter: losses, dropout, start-up and loop response. Needs one inductor at the switch pin |
 | `lmr36510a_switching`, `buck_switching` | `input`, `inductor` | The same converters pulse by pulse, for short windows: ripple, peak current and input current edges |
-| `tps63802` | `input`, `output` | [Averaged buck-boost supply](tps63802.md) with an external inductor, feedback divider and open-drain PG. Requires manufacturer `Texas Instruments`. |
+| `tps63802` | `input`, `output` | [Four-switch averaged buck-boost supply](tps63802.md); v2 supports `op`, `tran`, `ac`, adjustable parameters and corners. Requires an external inductor, feedback divider, open-drain PG and manufacturer `Texas Instruments`. |
 | `tps2116`, `power_mux` | `primary`, `secondary` | [Two-input supply selection](power-mux.md) with a gap between the inputs, hysteresis, reverse blocking and cold start |
 | `tps3808g01` | `sink` | Adjustable supervisor with CT open and MR tied to VDD. Ignores short dips as its datasheet curve says; a longer one restarts the whole release delay |
 | `tps389001dser` | `sink` | [Adjustable supervisor](#check-a-tps389001dser-reset) with separate SENSE, manual reset, external timing capacitor and open-drain RESET |
@@ -851,8 +852,16 @@ failed or incomplete required simulations cannot be waived.
 
 ### Reconcile release results
 
-`review.read` returns `simulation_reconciliation`, and `inspect_design` returns it as
-`reconciliation`. It matches the stored Lab results of a revision with the release cases: same
+`review.read` (`project_review`) returns `simulation_reconciliation`, and
+`simulation_inspect` returns `reconciliation`. Both read the revision's latest
+completed manufacturing gate's `simulation` step alongside retained Lab matches.
+`simulation_inspect` does not refresh package eligibility. Only jobs with finished
+status `ready`, `partial` or `failed` supply a gate; jobs from other revisions
+are ignored. If the latest job's metadata is unreadable or invalid during gate
+reload, both calls raise a path-free error and return no reconciliation rather
+than falling back to `not_run` or reporting a pass. Policy authorization denials
+propagate unchanged.
+Reconciliation matches the stored Lab results of a revision with the release cases: same
 revision, same bench and corner, `purpose` release, no generator and no fault case. For each case
 it checks the newest candidate's `compiled_sha256` and models. `unretained_results_count` counts
 evicted results. Before export, `project_review` reports in `simulation_reconciliation` any
@@ -860,7 +869,7 @@ bench/corner whose minimum output bytes, samples or solver steps exceed qualific
 It names the affected case, limiting stage, estimated size or count and configured cap, and
 marks matching Lab passes with `allowance_exceeded`. Its policy state is `configured`, `missing` or `invalid`, and nothing more:
 no policy contents, paths or reviewer names. It reports the match; a reconciled result does not
-qualify a design.
+qualify a design; Lab passes do not count as qualification.
 
 ### See what is missing
 

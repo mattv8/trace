@@ -36,6 +36,8 @@ Ask the agent to resolve partial or failed checks before applying the edit. Afte
 
 Open **Release package** to see automatic checks, blockers and any release decisions. If qualification was skipped, **Exploratory** Lab matches show which cases you have tried. They don’t replace the required runs. If a step timed out under server load, select **Recheck package** once the server is idle.
 
+Ask your agent to use `simulation_inspect` to see exploratory Lab matches beside the manufacturing simulation status for the same revision. It reports the same status as **Release package** (`project_review`); Lab passes do not count as qualification.
+
 An oversized simulation names its bench, corner and cap; a matching Lab pass does not clear it.
 
 An editor or editing agent can record a reason for an eligible exception. The original result remains visible. [Download project files](/docs/files/) explains the build.

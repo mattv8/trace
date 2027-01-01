@@ -50,7 +50,7 @@ For a [TPS389001DSER supervisor](https://github.com/mattv8/trace/blob/developmen
 
 For a BQ24074 with ITERM open, ask your agent to mark pad `15` with an empty net (`""`) and keep `"iterm": "15"` in the full `pin_map`. To upgrade a pinned v1 binding, reapply it without the old digest. [Version 2](https://github.com/mattv8/trace/blob/development/docs/usb-charging.md) accepts the open terminal and smooths the transition at 1.8 V. Termination remains unsimulated.
 
-For a [TPS63802 buck-boost supply](https://github.com/mattv8/trace/blob/development/docs/tps63802.md), try `load-step` at 3.0, 3.45 and 4.4 V. Compare VOUT and power good as the load rises to 1 A. The averaged model shows rail excursions. Switching ripple, stability and hardware accuracy still need independent checks.
+For a [TPS63802 buck-boost supply](https://github.com/mattv8/trace/blob/development/docs/tps63802.md), try `load-step` at 3.0, 3.45 and 4.4 V. Compare VOUT and power good as the load rises to 1 A. Version 2 supports operating-point (`op`), transient (`tran`) and small-signal (`ac`) checks. The [3.45 V example](https://github.com/mattv8/trace/blob/development/examples/converters/tps63802-3v45.json) uses adjustable datasheet and assumption corners and `operating_limits`. Pinned v1 remains `tran`-only. Switching ripple, loop stability on the real part and hardware accuracy still need independent checks.
 
 ## 4. Resume a campaign
 
