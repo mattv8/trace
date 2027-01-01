@@ -36,3 +36,7 @@ real hardware may collapse and retry instead. The model does not predict that
 cycling or prove stability. Check VIN and signed cell current on hardware.
 This short startup example says nothing about SOC, thermal behavior, safety,
 long-term charging or qualification.
+
+The BQ24074 version 2 model blends the precharge and fast-charge requests
+linearly between 1.79 V and 1.81 V BAT to help numerical convergence. This
+transition is an approximation, not a validated device characteristic.

@@ -178,6 +178,10 @@ def _attach(design: dict, bench: dict, nodes: dict, pins: dict) -> tuple[dict, d
 def _check_islands(parts: list[Element], bench: dict, nodes: dict, faults: dict,
                    links: list[tuple[str, str]] = (), scales: dict | None = None) -> None:
     adjacent = {node: set() for node in (*nodes.values(), *(node for link in links for node in link))}
+    for part in parts:
+        for terminal in part.manifest.get("optional_open", ()):
+            node = part.nodes[part.manifest["terminals"].index(terminal)]
+            adjacent.setdefault(node, set())
     for a, b in links:
         adjacent[a].add(b)
         adjacent[b].add(a)

@@ -312,6 +312,11 @@ def _inspect(design: dict, suite: DiagnosticSuiteSpec | None, diagnostic_suite_d
             continue
         terminals += count
         resolved[ref] = model
+        for terminal in model.get("optional_open", ()):
+            pad = binding["pin_map"][terminal]
+            if not component["pins"][pad]:
+                diagnostics.append({"code": "OPEN_TERMINAL", "ref": ref,
+                                    "message": f"{ref} pad {pad} ({terminal}) is open; no termination is simulated."})
         if not model["verified"]:
             unverified.append(ref)
         controls = model.get("control_pins") or inspect_efuse_controls(design, ref, component, binding, model)

@@ -234,7 +234,7 @@ class _Circuit:
 
     @property
     def nodes(self) -> set[str]:
-        return set(self.assembly.located.values()) - {"0"}
+        return (set(self.assembly.located.values()) | set(self.assembly.wiring.pins.values())) - {"0"}
 
     @cached_property
     def reader(self) -> "_Samples | _SmallSignals":
@@ -297,6 +297,13 @@ class _Circuit:
     def _terminals(self) -> dict[str, list[str]]:
         return {part.ref: part.manifest["terminals"] for part in self.assembly.parts}
 
+    @cached_property
+    def _open_pads(self) -> set[Pin]:
+        bindings = self.case.design["simulation_spec"]["bindings"]
+        optional = {(part.ref, bindings[part.ref]["pin_map"][terminal])
+                    for part in self.assembly.parts for terminal in part.manifest.get("optional_open", ())}
+        return optional.difference(self.nets_by_pad)
+
     def pads(self, balance: "_Balance", piece: "_Piece", nothing: np.ndarray) -> dict[Pin, np.ndarray]:
         """What the parts feed into the copper, less what charges its capacitance right at the pad."""
         found = dict.fromkeys(self.nets_by_pad, nothing)
@@ -309,7 +316,8 @@ class _Circuit:
                     share = piece.settled[balance.end(body, position)] / len(pads)
                     for pad in pads:
                         pin = body.name, pad
-                        found[pin] = found[pin] - share
+                        if pin not in self._open_pads:
+                            found[pin] = found[pin] - share
         for body, (pin, back) in zip(self.shunts, self._shunt_pads(), strict=True):
             current = piece.settled[balance.end(body, 0)]
             found[pin] = found[pin] - current

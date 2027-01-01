@@ -83,7 +83,8 @@ def resolve_elements(design: dict, corner: dict) -> list[Element]:
                 nodes = ()
             else:
                 nodes = tuple(
-                    connectivity["nodes"][connectivity["pads"][ref][binding["pin_map"][terminal]]]
+                    connectivity["nodes"][net] if (net := connectivity["pads"][ref][binding["pin_map"][terminal]])
+                    else f"open{ref.encode().hex()}z{terminal.encode().hex()}"
                     for terminal in manifest["terminals"]
                 )
         except (KeyError, ValueError) as exc:

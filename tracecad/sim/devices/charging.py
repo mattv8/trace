@@ -50,7 +50,6 @@ class BQ24074:
                  "ilim", "in", "tmr", "iterm", "iset", "ep")
     CURRENTS = ("input", "battery")
     FAULTS = ()
-    VERSIONS: ClassVar[dict] = {"1": {"named_in_results": True}}
     DEFAULTS: ClassVar[dict] = {}
     LIMITATIONS = (
         ("Quasistatic BQ24074 power path. Use EN2/EN1 low for USB100 or high/low for external ILIM. "
@@ -66,6 +65,15 @@ class BQ24074:
          "With valid input, supplement enters at about 40 mV of BAT-to-OUT drop. No supplement hysteresis "
          "or battery-path short-circuit protection is modeled."),
     )
+    VERSIONS: ClassVar[dict] = {
+        "1": {"named_in_results": True, "digest": "6ce3d6ec7bd17f8d13154b84750997836b6998da3f5d45470b9524a80d24484a"},
+        "2": {"named_in_results": True, "digest": "57f923a77ec7207108127b36783d028ab34f91849e7888fc6b447925e45df143",
+              "optional_open": ["iterm"], "limitations": [
+            *LIMITATIONS,
+            ("Precharge and fast-charge requests blend linearly from 1.79 to 1.81 V BAT for numerical convergence. "
+             "This transition is an approximation, not a validated device characteristic."),
+        ]},
+    }
 
     @staticmethod
     def validate(parameters):
@@ -86,6 +94,9 @@ class BQ24074:
         target = f"(0.22+2.005*{_gate(f'v({bat},{gnd})', 3)})"
         fast = f"min(1.5,max(0,10*({target}-v({iset},{gnd}))))"
         request = f"(v({bat},{gnd})<1.8 ? 0.0075 : {fast})"
+        if part.manifest.get("version") != "1":
+            blend = f"min(1,max(0,(v({bat},{gnd})-1.79)/0.02))"
+            request = f"((1-{blend})*0.0075+{blend}*{fast})"
         priority = f"min(1,max(0,(v({out},{gnd})-4.2)/0.1))"
         enabled = f"(1-{_gate(f'v({ce},{gnd})', 1)})"
         charge = f"{enabled}*{valid}*{priority}*min({request},max(0,(4.2-v({bat},{gnd}))/0.1))"

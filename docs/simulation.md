@@ -215,6 +215,20 @@ an empty net means intentional no-connect. Each binding's `pin_map` maps
 model terminal names to pad strings and covers connected pads exactly once.
 Component reference prefixes do not select models.
 
+For separate copper lands of the same numbered terminal, list the number
+once. A `driver_group` in sourced pin roles instead groups distinct output
+pins for contention checks: keep both pins in the model. BQ24074 OUT pins
+10 and 11, for instance, still map to `out` and `out2`.
+
+`optional_open` in `model_inspect` lists terminals that may have an empty
+net. For BQ24074 v2, retain `"iterm": "15"` and explicitly set pin 15 to
+`""` for [TI's internal default](https://www.ti.com/lit/ds/symlink/bq24074.pdf)
+(SLUS810N §9.3.5.2). The solver gives the terminal a private node and a
+1 GΩ numerical bleed. There is no new PCB connection, pad current or
+voltage limit for that node. Termination behavior remains outside the model.
+Pinned v1 bindings still require a connected ITERM. To change versions,
+inspect the current mapping and reapply the binding without the old digest.
+
 | Model ID | Terminals | Behavior |
 |---|---|---|
 | `resistor`, `capacitor`, `inductor` | `p,n` | Ideal; value from component or explicit SI parameter |
@@ -563,6 +577,7 @@ always refused.
 | `tps3808g01` | `sink` | Adjustable supervisor with CT open and MR tied to VDD. Ignores short dips as its datasheet curve says; a longer one restarts the whole release delay |
 | `tps389001dser` | `sink` | [Adjustable supervisor](#check-a-tps389001dser-reset) with separate SENSE, manual reset, external timing capacitor and open-drain RESET |
 | `ap2112` | `output` | Load-dependent dropout and shutdown discharge |
+| `bq24074` | `input`, `battery` | [USB power path](usb-charging.md); positive battery current charges the cell. Version 2 permits open ITERM and smooths the transition at 1.8 V BAT. |
 | `tlv803ea29` | `sink` | Fixed reset threshold with hysteresis. Ignores short dips as its datasheet curve says; a longer one restarts the whole release delay |
 
 For example, `{"id":"button","kind":"device_current","ref":"K1","observable":"contact"}`
