@@ -311,7 +311,8 @@ def test_project_pin_check_uses_profile_pulses(world, monkeypatch):
         "pulses": (legacy_acceptance_profile().pulses[0].model_copy(update={"gpio": 26}),),
     })
     seen = []
-    monkeypatch.setattr(accept, "esp32_with_pins", lambda design, pins: seen.append(tuple(pins)) or object())
+    monkeypatch.setattr(accept, "esp32_with_pins",
+                        lambda design, pins: seen.append(tuple(pins)) or {"target": "esp32-mini-1-n4"})
     accept.require_esp32(world.store, PROJECT, profile=profile)
     assert seen == [(26,)]
 
@@ -323,6 +324,45 @@ def test_project_pin_check_formats_one_profile_pin(world):
     profile = legacy.model_copy(update={"pulses": (legacy.pulses[0].model_copy(update={"gpio": 18}),)})
     with pytest.raises(ValueError, match=r"GPIO 18 connected$"):
         accept.require_esp32(world.store, PROJECT, profile=profile)
+
+
+@pytest.fixture(params=["classic", "c6", "mixed"])
+def acceptance_board(request, tmp_path):
+    classic = {"ref": "U1", "value": "ESP32-MINI-1-N4", "mpn": "ESP32-MINI-1-N4",
+               "footprint": "RF_Module:ESP32-MINI-1", "x": 10, "y": 10, "pins": {"20": "OUT"}}
+    c6 = {"ref": "U2", "value": "ESP32-C6-MINI-1-N4", "mpn": "ESP32-C6-MINI-1-N4",
+          "footprint": "RF_Module:ESP32-C6-MINI-1", "x": 25, "y": 10, "pins": {"5": "C6_IO"}}
+    components = {"classic": [classic], "c6": [c6], "mixed": [classic, c6]}
+    store = Store(tmp_path)
+    store.save({"name": "legacy-test", "width": 40, "height": 25, "layers": 2,
+                "components": components[request.param]}, None)
+    return store, request.param == "classic"
+
+
+def test_legacy_admission_needs_a_single_classic_gpio2(acceptance_board):
+    from tracecad.circuits.registry import legacy_acceptance_profile
+
+    store, classic_only = acceptance_board
+    legacy = legacy_acceptance_profile()
+    profile = legacy.model_copy(update={"pulses": (legacy.pulses[0].model_copy(update={"gpio": 2}),)})
+    if classic_only:
+        accept.require_esp32(store, "legacy-test", profile=profile)
+    else:
+        with pytest.raises(ValueError, match="GPIO 2 connected"):
+            accept.require_esp32(store, "legacy-test", profile=profile)
+
+
+def test_legacy_recommendation_requires_classic_but_records_remain_visible(acceptance_board, default_pulse_run):
+    store, classic_only = acceptance_board
+    world, result, _ = default_pulse_run
+    filename = f"{result.record_sha256}.json"
+    destination = store.evidence_dir("legacy-test")
+    destination.mkdir(exist_ok=True)
+    (destination / filename).write_bytes((world.evidence_dir() / filename).read_bytes())
+
+    view = firmware_view(store, "legacy-test")
+    assert view["record_command"] == ("tracecad esp32 accept --project legacy-test" if classic_only else None)
+    assert [item["sha256"] for item in view["records"]] == [result.record_sha256]
 
 
 def test_prepare_reads_profile_before_checking_real_project_pins(world):
@@ -687,7 +727,7 @@ def test_a_project_that_is_not_the_garage_is_accepted_on_its_esp32_pins(world):
 
 def test_a_project_without_an_esp32_is_refused_with_the_pins_it_needs(world):
     world.store.save(example("led-circuit"), None)
-    with pytest.raises(ValueError, match="the project needs one supported ESP32 with GPIO 25, 27 and 32 connected"):
+    with pytest.raises(ValueError, match="one supported classic ESP32 with GPIO 25, 27 and 32 connected"):
         run_accept(world, project="led-circuit")
 
 
@@ -695,7 +735,7 @@ def test_a_project_whose_esp32_has_issues_is_refused(world):
     design = esp32_board()
     next(part for part in design["components"] if part["ref"] == "U1")["mcu"] = {"target": "esp32-mini-1-n4"}
     world.store.save(design, None)
-    with pytest.raises(ValueError, match="the project needs one supported ESP32"):
+    with pytest.raises(ValueError, match="one supported classic ESP32"):
         run_accept(world, project="esp32-board")
 
 

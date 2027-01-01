@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from tracecad.esp32 import faults
-from tracecad.esp32.flash import assemble, efuse
+from tracecad.esp32.flash import ESP32_PROFILE, assemble, efuse
 from tracecad.firmware.execution import (
     OUTPUT_LIMIT,
     OUTPUTS,
@@ -18,7 +18,12 @@ from tracecad.firmware.execution import (
     DockerBackend,
     RunFolder,
 )
-from tracecad.firmware.inventory import EMULATOR_PARTS, inventory, target_module
+from tracecad.firmware.inventory import (
+    EMULATOR_PARTS,
+    inventory,
+    target_emulator,
+    target_module,
+)
 from tracecad.firmware.runner import staging, store_label
 
 from .esp32_lab import (
@@ -51,9 +56,16 @@ _POWER_PADS = {"esp32-mini-1": ("3", "8"), "esp32-wroom-32e": ("2", "3"),
 _NON_GROUND_PADS = {"nina-w106": ("9", "11", "15", "33")}
 
 
+def require_coupling_target(target: str) -> None:
+    """Only the classic ESP32 emulator models the circuit coupling signals."""
+    if target_emulator(target) != ESP32_PROFILE:
+        raise ValueError(f"UNSUPPORTED_TARGET: circuit coupling requires classic ESP32; {target} is unsupported")
+
+
 def check_mapping(design: dict, coupling: dict) -> None:
     """Refuse a chip, target or pad that differs from the reviewed module table."""
     ref, target = coupling["ref"], coupling["target"]
+    require_coupling_target(target)
     row = next((row for row in inventory(design) if row["ref"] == ref), None)
     module = next((part for part in EMULATOR_PARTS.values() if part["target"] == target), None)
     if row is None or module is None or row["target"] != target or row["issues"]:
@@ -87,6 +99,7 @@ def assemble_flash(build: Path, target: str) -> bytes:
     module = target_module(target)
     if module is None:
         raise ValueError(f"UNSUPPORTED_TARGET: {target}")
+    require_coupling_target(target)
     paths = [build / name for name in _BUILD_FILES]
     boot, table, firmware = (hashlib.sha256(path.read_bytes()).hexdigest() for path in paths)
     with tempfile.TemporaryDirectory() as directory:
@@ -115,6 +128,7 @@ class Esp32Firmware:
         module = target_module(target)
         if not module or type(flash) is not bytes or len(flash) != module["flash_bytes"]:
             raise ValueError("FLASH: the image does not fit the flash of a supported target")
+        require_coupling_target(target)
         if fault is not None and not faults.parse(fault):
             raise ValueError("FAULT: the fault schedule is empty")
         self.target, self.image_sha256 = target, hashlib.sha256(flash).hexdigest()

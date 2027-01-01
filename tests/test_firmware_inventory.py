@@ -13,6 +13,7 @@ from tracecad.firmware.inventory import (
     inventory,
     is_microcontroller,
     non_programmable,
+    target_emulator,
     target_module,
 )
 from tracecad.firmware.ledger import Ledger
@@ -21,6 +22,94 @@ from tracecad.firmware.qualification import circuit_digest, digest, evaluate
 ROOT = Path(__file__).resolve().parents[1]
 
 STATEMENT = {"mpn": "LM358", "reason": "Analog amplifier", "source": "https://example.com/lm358.pdf"}
+
+C6_MPN = "ESP32-C6-MINI-1-N4"
+C6_TARGET = "esp32-c6-mini-1-n4"
+C6_DATASHEET = "https://documentation.espressif.com/esp32-c6-mini-1_mini-1u_datasheet_en.pdf"
+# Espressif Table 3-1, in module pad order.
+C6_PAD_GPIOS = {
+    5: 2, 6: 3, 9: 4, 10: 5, 12: 0, 13: 1, 15: 6, 16: 7, 17: 12, 18: 13,
+    19: 14, 20: 15, 22: 8, 23: 9, 24: 18, 25: 19, 26: 20, 27: 21, 28: 22, 29: 23,
+    30: 17, 31: 16,
+}
+
+
+def _c6_component(**overrides):
+    return {
+        "ref": "U1", "value": "ESP32-C6-MINI-1", "mpn": C6_MPN,
+        "footprint": "RF_Module:ESP32-C6-MINI-1", "x": 10, "y": 10,
+        "pins": {str(pad): f"PAD{pad}" for pad in range(1, 54)},
+        **overrides,
+    }
+
+
+def test_c6_catalog_module_exposes_only_datasheet_gpios():
+    design = {"components": [_c6_component()]}
+    assert inventory(design) == [{
+        "ref": "U1", "mpn": C6_MPN, "target": C6_TARGET, "required": ["functional"],
+        "pins": {str(gpio): f"PAD{pad}" for pad, gpio in C6_PAD_GPIOS.items()}, "issues": [],
+    }]
+    assert target_module(C6_TARGET)["flash_bytes"] == 4194304
+    assert EMULATOR_PARTS[C6_MPN]["chip"] == "esp32c6"
+    assert target_emulator(C6_TARGET) == "qemu-esp32c6"
+
+
+@pytest.mark.parametrize("mpn", [None, "ESP32-C6-MINI-1", "ESP32-C6-MINI-1-H4",
+                                "ESP32-C6-MINI-1-H8", "ESP32-C6-MINI-1U-N4", "ESP32-MINI-1-N4"])
+def test_c6_target_needs_exact_mpn_even_with_matching_value_and_override(mpn):
+    component = _c6_component(mpn=mpn, value=C6_MPN, mcu={
+        "target": C6_TARGET, "pads": {"2": "5"}, "source": C6_DATASHEET,
+    })
+    assert inventory({"components": [component]})[0]["issues"]
+
+
+def test_c6_inference_rejects_exact_value_without_mpn():
+    row, = inventory({"components": [_c6_component(mpn=None, value=C6_MPN)]})
+    assert row["issues"]
+
+
+def test_c6_value_with_conflicting_mpn_stays_in_inventory():
+    component = _c6_component(ref="X1", mpn="UNKNOWN123", footprint="Project:c6", value=C6_MPN)
+    row, = inventory({"components": [component]})
+    assert row["target"] == "unsupported"
+    assert row["issues"]
+
+
+@pytest.mark.parametrize(("overrides", "issue"), [
+    ({"footprint": "RF_Module:ESP32-MINI-1"}, "footprint"),
+    ({"value": "ESP32-C6-MINI-1-H8"}, "identity"),
+    ({"mcu": {"target": C6_TARGET, "pads": {"2": "6", "3": "5"}}}, "not reviewed"),
+    ({"mcu": {"target": C6_TARGET, "pads": {"12": "18", "13": "17"}}}, "not reviewed"),
+    ({"mcu": {"target": C6_TARGET, "pads": {"16": "30", "17": "31"}}}, "not reviewed"),
+    ({"mcu": {"target": C6_TARGET, "pads": {"2": "5"}}, "pins": {"6": "SIGNAL"}}, "not connected"),
+    ({"mcu": {"target": "esp32-mini-1-n4", "pads": {"2": "20"}}}, "lack a reviewed mapping"),
+])
+def test_c6_rejects_conflicting_footprint_identity_or_override(overrides, issue):
+    row, = inventory({"components": [_c6_component(**overrides)]})
+    assert any(issue in problem for problem in row["issues"])
+
+
+@pytest.mark.parametrize("invalid", [None, "missing-pad", "missing-definition", "invalid-source"])
+def test_c6_project_footprint_must_have_reviewed_pads_and_source(invalid):
+    footprint = {
+        "source": "unverified" if invalid == "invalid-source" else C6_DATASHEET,
+        "courtyard": {"x": -1, "y": -1, "width": 55, "height": 2},
+        "outline": {"x": 0, "y": 0, "width": 53, "height": 1},
+        "pads": [{"number": str(pad), "x": pad, "y": 0, "width": 0.4, "height": 0.8, "shape": "rect"}
+                 for pad in range(1, 54) if not (invalid == "missing-pad" and pad == 18)],
+    }
+    design = Design.model_validate({
+        "name": "c6", "width": 60, "height": 20, "layers": 2,
+        "components": [_c6_component(footprint="Project:module", pins={"5": "INPUT", "6": "OUTPUT"})],
+        "project_footprints": {} if invalid == "missing-definition" else {"module": footprint},
+    }).model_dump(exclude_none=True)
+    row, = inventory(design)
+    assert row["target"] == C6_TARGET
+    if invalid:
+        assert any("footprint" in problem for problem in row["issues"])
+    else:
+        assert row["issues"] == []
+        assert row["pins"] == {"2": "INPUT", "3": "OUTPUT"}
 
 
 def test_board_only_parts_are_excluded_but_remain_in_circuit_fingerprint():
@@ -297,10 +386,11 @@ def test_wroom_catalog(family, suffix, size):
 
 def test_supported_targets_and_original_parts():
     assert SUPPORTED_TARGETS[:2] == ("esp32-mini-1-n4", "tinypico")
-    assert len(SUPPORTED_TARGETS) == len(set(SUPPORTED_TARGETS)) == 10
+    assert len(SUPPORTED_TARGETS) == len(set(SUPPORTED_TARGETS)) == 11
     for mpn, package in [("ESP32-MINI-1-N4", "u4wdh"), ("TINYPICO", "pico-d4")]:
         assert EMULATOR_PARTS[mpn]["flash_bytes"] == 4 * 1024 * 1024
         assert EMULATOR_PARTS[mpn]["package"] == package
+        assert target_emulator(EMULATOR_PARTS[mpn]["target"]) == "qemu-esp32"
 
 
 def test_wroom_implicit_pads_and_explicit_wrong_pad():

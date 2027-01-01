@@ -15,7 +15,12 @@ from tracecad.sim.campaign_manifest import _bindings
 from tracecad.sim.firmware.circuit import BenchCircuit, select
 from tracecad.sim.firmware.couple import corner_names, couple
 from tracecad.sim.firmware.coupling_contracts import Coupling
-from tracecad.sim.firmware.esp32 import Esp32Firmware, Esp32Guest, check_mapping
+from tracecad.sim.firmware.esp32 import (
+    Esp32Firmware,
+    Esp32Guest,
+    check_mapping,
+    require_coupling_target,
+)
 from tracecad.sim.firmware.history import NS, first_difference, loop_ends_s
 from tracecad.sim.tools import check_private
 
@@ -140,6 +145,7 @@ def prepare(design: dict, ref: str, image: str, coupling: str, corner: str) -> d
 
 def execute(design: dict, run: dict, flash: bytes, backend, marker, look: Callable[[], None]) -> tuple[str, dict]:
     """Run the pinned coupling on an already-owned hosted emulator."""
+    require_coupling_target(run["target"])
     if isinstance(backend, DockerBackend):
         raise ValueError("hosted coupling requires the emulator service")  # noqa: TRY004 - public error contract
     scenario = run["scenario"]

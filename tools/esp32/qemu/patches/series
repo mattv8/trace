@@ -30,3 +30,6 @@
 0030-esp32-lab-uart.patch
 0031-icount-no-warp-inside-virtual-timer-callback.patch
 0032-esp32-live-analog-control.patch
+0033-esp32c6-load-licensed-rom-elf.patch
+0034-esp32c6-lab.patch
+0035-esp32c6-model-rom-startup-data.patch

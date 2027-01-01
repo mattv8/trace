@@ -29,6 +29,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import NoReturn
 
@@ -80,6 +81,7 @@ _PR_GET_DUMPABLE = 3
 _LINUX = sys.platform == "linux"
 _TERMINATION = (signal.SIGTERM, signal.SIGINT)
 _O_PATH = getattr(os, "O_PATH", os.O_RDONLY)
+EMULATOR, CHIP = "qemu-esp32", "esp32"
 
 
 @dataclass(frozen=True)
@@ -88,10 +90,24 @@ class Part:
 
     params: tuple[str, ...]
     control: bool
+    profile: str = EMULATOR
 
 
-EMULATOR, CHIP = "qemu-esp32", "esp32"
-PARTS = {(EMULATOR, CHIP): Part(params=("end_ns",), control=True)}
+C6, C6_CHIP = "qemu-esp32c6", "esp32c6"
+C6_BINARY = "qemu-system-riscv32"
+C6_ROM = "esp32c6_rev0_rom.elf"
+C6_ROM_SHA256 = "788e1d38724aeb8fd974fa10c4a7b089c02627d35342ce84b9e0b12b239f3551"
+PARTS = {
+    (EMULATOR, CHIP): Part(params=("end_ns",), control=True),
+    (C6, C6_CHIP): Part(params=("end_ns", "sha256"), control=False, profile=C6),
+}
+
+
+def machine(profile: str) -> str:
+    for emulator, chip in PARTS:
+        if profile == emulator:
+            return chip
+    raise ValueError("unsupported emulator profile")
 
 
 class Refused(Exception):
@@ -184,6 +200,9 @@ def _request(message: dict) -> Request:
     end_ns = params["end_ns"]
     allowance = params.get("allowance", False)
     peer = params.get("peer")
+    if emulator == C6 and ("peer" in params or params.get("realtime") or type(params["sha256"]) is not str
+                           or not re.fullmatch("[0-9a-f]{64}", params["sha256"])):
+        raise ProtocolError("invalid C6 parameters")
     if "peer" in params:
         from tracecad.firmware.network_link import make_peer
 
@@ -219,6 +238,37 @@ def digest_file(path: Path) -> str:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def c6_files(binary: Path) -> tuple[Path, Path]:
+    """Fixed paths relative to the trusted installation, never supplied by a request."""
+    return binary.with_name(C6_BINARY), binary.parent.parent / "share/qemu" / C6_ROM
+
+
+@lru_cache(maxsize=4)
+def _artifact_digest(path: Path, _stamp: tuple[int, ...]) -> str:
+    """Avoid hashing the same read-only executable during every health check."""
+    return digest_file(path)
+
+
+def _installed_digest(path: Path) -> str:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("invalid C6 installation")
+    return _artifact_digest(path, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+
+
+def c6_digest(binary: Path) -> str:
+    """Bind the service identity to both the image's recorded executable and Espressif's ROM."""
+    program, rom = c6_files(binary)
+    manifest = program.with_suffix(".sha256")
+    info = manifest.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size != 65 or not os.access(program, os.X_OK):
+        raise ValueError("invalid C6 installation")
+    executable = _installed_digest(program)
+    if manifest.read_bytes() != (executable + "\n").encode() or _installed_digest(rom) != C6_ROM_SHA256:
+        raise ValueError("C6 installation differs")
+    return hashlib.sha256(f"{C6}:{executable}:{C6_ROM_SHA256}".encode()).hexdigest()
 
 
 def _prctl(option: int, value: int = 0) -> int | None:
@@ -478,7 +528,8 @@ def _oversized(folder: _Folder, stderr, limit: int = MAX_OUTPUT) -> bool:
 class _UserRun:
     """QEMU of a user's run and what its worker says about it."""
 
-    def __init__(self, process: subprocess.Popen, volume: Path):
+    def __init__(self, process: subprocess.Popen, volume: Path, profile: str = EMULATOR):
+        self._profile = profile
         self.outgoing = bytearray()
         self._process, self._volume = process, volume
         self._incoming = bytearray()
@@ -512,7 +563,7 @@ class _UserRun:
         if line in (PAUSE, CONTINUE):
             self._paused = line == PAUSE
             self._unanswered_pauses += self._paused
-        elif _execution().valid_command(line):
+        elif _execution().valid_command(line, profile=self._profile):
             self.outgoing.extend(line)
         elif line != ALIVE:
             return False
@@ -558,7 +609,14 @@ class Service:
         self.volume = Path(volume)
         self.binary = Path(binary)
         self.run_seconds = run_seconds
-        self.digest = digest_file(self.binary)
+        try:
+            self.digest = digest_file(self.binary)
+        except OSError as missing:
+            self.digest = None
+            try:
+                c6_digest(self.binary)
+            except (OSError, ValueError):
+                raise missing from None
         self.listener = None
         self.busy = False
 
@@ -649,6 +707,9 @@ class Service:
             return self._handle_kisi(connection, message)
         try:
             request = _request(message)
+            digest = self._identity(request.part.profile)
+            if request.part.profile == C6 and message["params"]["sha256"] != digest:
+                raise Refused("version")
             folder = self._run_folder(connection, request.run, _execution().INPUTS, _execution().OUTPUTS)
         except Refused as refusal:
             _send(connection, {"refused": refusal.reason})
@@ -657,13 +718,16 @@ class Service:
             _send(connection, {"refused": "invalid"})
             return False
         try:
+            # A seat may wait up to GO_SECONDS for the worker to finish staging.
+            if request.part.profile == C6 and self._identity(C6) != digest:
+                raise Refused("version")
             process, stderr = self._start(request)
         except Refused as refusal:
             folder.close()
             _send(connection, {"refused": refusal.reason})
             return False
         try:
-            _send(connection, {"accepted": True, "sha256": self.digest})
+            _send(connection, {"accepted": True, "sha256": digest})
             drive = self._drive_user if request.allowance else self._drive
             drive(connection, request, folder, process, stderr)
         finally:
@@ -673,10 +737,21 @@ class Service:
             stderr.close()
         return True
 
+    def _identity(self, profile: str) -> str:
+        if profile == EMULATOR and self.digest is not None:
+            return self.digest
+        if profile == C6:
+            with suppress(OSError, ValueError):
+                return c6_digest(self.binary)
+        raise Refused("unavailable")
+
     def ready_answer(self) -> dict:
         """What the service runs. While kisi runs it adds `busy`, so that no firmware run is sent to it."""
-        answer = {"ready": True, "supports": [
-            {"emulator": emulator, "chip": chip, "sha256": self.digest} for emulator, chip in PARTS]}
+        supports = []
+        for emulator, chip in PARTS:
+            with suppress(Refused):
+                supports.append({"emulator": emulator, "chip": chip, "sha256": self._identity(emulator)})
+        answer = {"ready": True, "supports": supports}
         return {**answer, "busy": "kisi"} if self.busy else answer
 
     def _handle_kisi(self, connection: socket.socket, message: dict) -> bool:
@@ -741,12 +816,18 @@ class Service:
 
     def _start(self, request: Request):
         execution, root = _execution(), str(self.volume / request.run)
+        profile = request.part.profile
+        binary = self.binary
         clock = f"{root}/{execution.CLOCK}"
         if request.allowance:
-            qemu = execution.user_arguments(root, request.end_ns, realtime=request.realtime, clock=clock)
+            qemu = execution.user_arguments(root, request.end_ns, realtime=request.realtime, clock=clock, profile=profile)
         else:
             sleeps = request.realtime or request.peer is not None  # With a clock its idle waits would be cut into short steps.
-            qemu = execution.qemu_arguments(root, request.end_ns, realtime=sleeps, clock=None if sleeps else clock)
+            qemu = execution.qemu_arguments(root, request.end_ns, realtime=sleeps,
+                                            clock=None if sleeps else clock, profile=profile)
+        if profile == C6:
+            binary, rom = c6_files(self.binary)
+            qemu.extend(["-bios", str(rom)])
         parent, child = (None, None)
         stderr = tempfile.TemporaryFile()  # noqa: SIM115 - closed by the caller
         try:
@@ -758,7 +839,7 @@ class Service:
                     "-global", "esp32_wifi.ssid=trace-netsim", "-global", "esp32_wifi.channel=1",
                 ]
             process = subprocess.Popen(
-                [str(self.binary), *qemu], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr,
+                [str(binary), *qemu], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr,
                 env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
                 preexec_fn=self._prepare_child(request.allowance),  # noqa: PLW1509 - the service runs one thread
                 **({"pass_fds": (child.fileno(),)} if child is not None else {}),
@@ -860,7 +941,7 @@ class Service:
         """Let QEMU work and stand still as the worker says, until it exits or the worker leaves. Then as `_drive`."""
         selector = selectors.DefaultSelector()
         pending: dict[socket.socket, tuple[bytearray, float]] = {}
-        run = _UserRun(process, self.volume)
+        run = _UserRun(process, self.volume, request.part.profile)
         connection.setblocking(False)
         self.listener.setblocking(False)
         os.set_blocking(process.stdin.fileno(), False)
@@ -987,7 +1068,7 @@ class Service:
         while (end := buffer.find(b"\n")) >= 0:
             line = bytes(buffer[:end + 1])
             del buffer[:end + 1]
-            if not request.part.control or not valid_command(line):
+            if not request.part.control or not valid_command(line, profile=request.part.profile):
                 return "invalid"
             outgoing.extend(line)
         if len(buffer) > MAX_LINE or len(outgoing) > MAX_LINE:

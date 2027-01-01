@@ -306,6 +306,27 @@ def test_passing_row_includes_exact_run_provenance(ledger):
         item["id"], "engine-tag", "hosted", item["digest"])
 
 
+@pytest.mark.parametrize("evidence, expected", [
+    (None, "unknown"), ({"app_ns": None, "terminal_ns": 100}, "unknown"),
+    ({"app_ns": 12, "terminal_ns": 99}, "unknown"), ({"app_ns": 12, "terminal_ns": 100}, "pass"),
+])
+def test_c6_qualification_requires_application_evidence_and_discloses_limits(ledger, evidence, expected):
+    target = "esp32-c6-mini-1-n4"
+    design = {"components": [{"ref": "U1", "mpn": "ESP32-C6-MINI-1-N4", "pins": {"6": "signal"},
+                              "footprint": "RF_Module:ESP32-C6-MINI-1",
+                              "mcu": {"target": target, "pads": {"3": "6"}, "source": "https://example.com/mcu"}}]}
+    ledger.assign(REV, "U1", target, IMAGE)
+    ledger.save_scenario(REV, "U1", {**SCENARIO, "checks": [{"kind": "level", "gpio": 3}]})
+    item = ledger.enqueue(REV, digest(design), "U1", "functional", "qualification", "hosted")
+    ledger.claim("hosted")
+    ledger.finish(item["id"], "pass", [{"status": "pass", "kind": "level", "gpio": 3,
+                                        "c6_evidence": evidence}], "engine")
+    row = evaluate(design, REV, ledger.snapshot(REV))["rows"][0]
+    assert row["status"] == expected
+    for term in ("Wi-Fi", "Bluetooth", "802.15.4", "USB", "LP CPU", "advanced peripherals", "coupling"):
+        assert term in row["detail"]
+
+
 def test_label_does_not_clear_failure(ledger):
     setup(ledger)
     item = ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "local",

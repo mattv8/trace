@@ -13,12 +13,12 @@ from functools import cache, partial
 from pathlib import Path
 
 from tracecad import lab_runs
-from tracecad.esp32.flash import efuse
+from tracecad.esp32.flash import ESP32_PROFILE, ESP32C6_PROFILE, efuse, validate_image
 from tracecad.firmware import adapter, checking, execution, owners, work
 from tracecad.firmware.allowance import RunAllowance, Storage, Turnstile, Upkeep
 from tracecad.firmware.emulator_service import remove_entry
 from tracecad.firmware.execution import RunFolder, open_child, open_directory
-from tracecad.firmware.inventory import inventory, target_module
+from tracecad.firmware.inventory import inventory, target_emulator, target_module
 from tracecad.firmware.ledger import (
     MAX_EVENTS,
     QUALIFICATION_MAX_EVENTS,
@@ -26,7 +26,7 @@ from tracecad.firmware.ledger import (
     Capacity,
     CapacityReached,
     Ledger,
-    interactive,
+    accepts_commands,
 )
 from tracecad.firmware.live import LiveStore, session_check
 from tracecad.firmware.models import Scenario, check_evidence
@@ -109,6 +109,7 @@ _REASONS = {
     "control stream disconnected": "The connection to QEMU was lost.",
     "emulator disconnected": "The connection to the emulator was lost.",
     "emulator refused the run": _NO_SERVICE,
+    "C6 unavailable": "The ESP32-C6 emulator is unavailable.",
     "the emulator service stayed busy": _NO_SERVICE,
     "the emulator service did not come back": _NO_SERVICE,
     "emulator binary differs": "The emulator service runs another version of the emulator.",
@@ -215,7 +216,7 @@ class _Inputs:
     """Compares the inputs that the chip saw with those that were asked for."""
 
     def __init__(self, ledger: Ledger, run: dict, scenario: Scenario):
-        self._ledger, self._run_id, self._is_interactive = ledger, run["id"], interactive(run["kind"])
+        self._ledger, self._run_id, self._is_interactive = ledger, run["id"], accepts_commands(run)
         self._pulls = sorted(map(int, scenario.pulls))
         self._scripted = {item.gpio for item in scenario.inputs}
         self._is_live = run["kind"] == "live"
@@ -256,6 +257,8 @@ class _Run:
     def __init__(self, store, name: str, ledger: Ledger, run: dict):
         self.store, self.name, self.ledger, self.run = store, name, ledger, run
         self.id = run["id"]
+        self.profile = target_emulator(run["target"])
+        self.profile_options = {"profile": self.profile} if self.profile == ESP32C6_PROFILE else {}
         self.engine = ""
         self.phase = "validation"
         self.upkeep: Upkeep | None = None
@@ -265,7 +268,7 @@ class _Run:
         self._last_disk_look = float("-inf")
         self.cleanup_error: execution.ContainerCleanupError | None = None  # Its container may still be there.
 
-    def prepare(self) -> None:
+    def prepare(self, backend) -> None:
         run = self.run
         design = self.store.inspect(self.name, run["revision"])["design"]
         if digest(design) != run["design_sha256"] or digest(run["scenario"]) != run["digest"]:
@@ -282,6 +285,9 @@ class _Run:
         self.part = target_module(run["target"])
         if len(self.flash) != self.part["flash_bytes"]:
             raise ValueError("invalid flash size")
+        validate_image(self.flash, profile=self.profile)
+        if self.profile == ESP32C6_PROFILE and backend.ready(profile=self.profile) is not True:
+            raise ValueError("C6 unavailable")
         self.pins = {int(pin) for pin in self.mcu["pins"]}
         self.inputs = _Inputs(self.ledger, run, self.scenario)
 
@@ -289,7 +295,8 @@ class _Run:
         self.phase = "staging"
         folder.create("flash.bin", self.flash)
         del self.flash  # Up to 16 MiB, and a run may wait long for its checks.
-        folder.create("efuse.bin", efuse(b"\x02\x00\x00\x00\x00\x01", self.part["package"]))
+        folder.create("efuse.bin", b"" if self.profile == ESP32C6_PROFILE else
+                      efuse(b"\x02\x00\x00\x00\x00\x01", self.part["package"]))
         folder.create("lab.script", self.script.encode("ascii"))
 
     def _watched_storage(self) -> Storage:
@@ -388,7 +395,7 @@ class _Evidence(_Run):
 
     def serve(self, backend, marker: RunFolder, turnstile: Turnstile) -> None:
         check_evidence(self.run["scenario"])
-        self.prepare()
+        self.prepare(backend)
         self.upkeep = Upkeep(self.ledger, self.run, turnstile)
         self.storage = self._watched_storage()
         with self.upkeep:
@@ -407,7 +414,7 @@ class _Evidence(_Run):
                 self.fill(folder)
                 folder.end_ns = self.scenario.end_ns
                 self.folder = folder
-                self.recorder = Recorder(folder, self.scenario, self.pins, evidence=True)
+                self.recorder = Recorder(folder, self.scenario, self.pins, evidence=True, **self.profile_options)
                 with self._keeping_last_serial():
                     self._emulate(backend, folder)
                     self._look()
@@ -424,7 +431,7 @@ class _Evidence(_Run):
     def _emulate(self, backend, folder: RunFolder) -> None:
         self.phase = "execution"
         try:
-            self.engine = backend.execute(self.id, folder, self.scenario.end_ns, self._pump)
+            self.engine = backend.execute(self.id, folder, self.scenario.end_ns, self._pump, **self.profile_options)
         finally:
             with self._reading:
                 self._has_ended = True
@@ -459,6 +466,8 @@ class _UsersRun(_Run):
         self._last_pump = float("-inf")
 
     def serve(self, backend, marker: RunFolder, turnstile: Turnstile) -> None:
+        if self.profile != ESP32_PROFILE and (self._live or {"coupled", "network"} & self.run["scenario"].keys()):
+            raise ValueError("unsupported emulator mode")
         if self._live is not None:
             self._live.create(self.id)
         self.upkeep = RunAllowance(self.ledger, self.run, turnstile, partial(lab_runs.limit, self.store, self.name),
@@ -487,11 +496,11 @@ class _UsersRun(_Run):
     def _work(self, backend, marker: RunFolder, turnstile: Turnstile) -> dict | None:
         if self.run["kind"] == "experiment" and {"coupled", "network"} & self.run["scenario"].keys():
             return self._experiment(backend, marker, turnstile)
-        self.prepare()
+        self.prepare(backend)
         with backend.stage(self.id, marker) as folder:
             self.fill(folder)
             self.folder = folder
-            self.recorder = Recorder(folder, self.scenario, self.pins, live=self._live is not None)
+            self.recorder = Recorder(folder, self.scenario, self.pins, live=self._live is not None, **self.profile_options)
             with self._keeping_last_serial():
                 try:
                     self._emulate(backend, folder)
@@ -559,7 +568,7 @@ class _UsersRun(_Run):
 
     def _emulate(self, backend, folder: RunFolder) -> None:
         self.phase = "execution"
-        options = {"realtime": True} if self._live is not None else {}
+        options = {"realtime": True} if self._live is not None else self.profile_options
         try:
             self.engine = backend.execute(self.id, folder, self.scenario.end_ns, self._pump, allowance=self.upkeep, **options)
         finally:
@@ -587,7 +596,7 @@ class _UsersRun(_Run):
                 self._read_on()
             self._last_pump = time.monotonic()
             # While it stands still, its commands wait in the ledger.
-            return self._commands() if interactive(self.run["kind"]) and self.upkeep.works else []
+            return self._commands() if accepts_commands(self.run) and self.upkeep.works else []
 
     def _look(self) -> None:
         self.upkeep.look()

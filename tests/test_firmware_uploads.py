@@ -28,6 +28,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp_sign_in import access_token
 from psycopg.types.json import Jsonb
 from starlette.requests import ClientDisconnect
+from test_esp32_flash import esp_image
 
 from tracecad import hosted_mcp
 from tracecad.api import create_app
@@ -65,6 +66,8 @@ MAX_PARTITIONS = 3072
 TOKEN = "secret"
 HEADER = "X-Trace-Upload-Token"
 BUILD_PARTS = ("bootloader", "partitions", "firmware")
+CLASSIC_MPN = "ESP32-MINI-1-N4"
+C6_MPN = "ESP32-C6-MINI-1-N4"
 BUILD = {
     "bootloader": b"\xe9boot",
     "partitions": struct.pack("<2sBBII16sI", b"\xaa\x50", 0, 0, APP_OFFSET, APP_SLOT_BYTES, b"factory", 0),
@@ -87,9 +90,9 @@ def specs(files: dict[str, bytes]) -> dict[str, dict]:
     return {part: {"size": len(data), "sha256": sha256(data)} for part, data in files.items()}
 
 
-def assembled(files: dict[str, bytes], size: int = FLASH_BYTES) -> bytes:
+def assembled(files: dict[str, bytes], size: int = FLASH_BYTES, *, bootloader_offset: int = BOOTLOADER_OFFSET) -> bytes:
     image = bytearray(b"\xff" * size)
-    for offset, part in ((BOOTLOADER_OFFSET, "bootloader"), (PARTITIONS_OFFSET, "partitions"), (APP_OFFSET, "firmware")):
+    for offset, part in ((bootloader_offset, "bootloader"), (PARTITIONS_OFFSET, "partitions"), (APP_OFFSET, "firmware")):
         image[offset:offset + len(files[part])] = files[part]
     return bytes(image)
 
@@ -99,6 +102,12 @@ def design(name: str = "main", mpn: str = "ESP32-MINI-1-N4", **changes) -> dict:
     module = {**board["components"][0], "ref": "U1", "mpn": mpn, "value": mpn,
               "pins": {"7": "SIGNAL", "8": "VCC", "11": "GND"}, **changes}
     return {**board, "components": [*board["components"], module]}
+
+
+def esp_design(name: str, mpn: str) -> dict:
+    if mpn == C6_MPN:
+        return design(name, mpn, footprint="RF_Module:ESP32-C6-MINI-1", pins={"5": "SIGNAL"})
+    return design(name, mpn)
 
 
 class Clock:
@@ -420,6 +429,64 @@ def test_a_raw_image_may_also_come_in_a_form(site):
     response = site.client.post(urlsplit(answer["url"]).path, files=form(RAW), headers={HEADER: answer["token"]})
     assert response.status_code == 200, response.text
     assert site.assigned() == sha256(RAW["flash"])
+
+
+def esp_build(chip_id: int) -> dict[str, bytes]:
+    return {**BUILD, "bootloader": esp_image(chip_id), "firmware": esp_image(chip_id, b"\x01\x02\x03\x05")}
+
+
+@pytest.mark.parametrize("mode", ["raw", "split"])
+def test_c6_upload_can_be_assigned_and_reused(site, mode):
+    first = site.save(esp_design("c6", C6_MPN))
+    build = esp_build(13)
+    raw = assembled(build, bootloader_offset=0)
+    files = {"flash": raw} if mode == "raw" else build
+    assert site.upload(files, project="c6")["image"] == sha256(raw)
+    assert site.images("c6")[sha256(raw)].read_bytes() == raw
+
+    second = site.revise("c6")
+    assert site.prepare(files, project="c6")["upload_parts"] == []
+    result = site.call("firmware_reuse", name="c6", expected=second, ref="U1", from_revision=first)
+    assert result["image"] == site.assigned("c6") == sha256(raw)
+
+
+@pytest.mark.parametrize(("source_mpn", "destination_mpn", "chip_id", "offset"), [
+    (CLASSIC_MPN, C6_MPN, 0, 0x1000),
+    (C6_MPN, CLASSIC_MPN, 13, 0),
+])
+def test_equal_size_raw_upload_and_revision_reuse_reject_the_other_chip(
+    site, source_mpn, destination_mpn, chip_id, offset,
+):
+    first = site.save(esp_design("board", source_mpn))
+    files = {"flash": assembled(esp_build(chip_id), bootloader_offset=offset)}
+    site.upload(files, project="board")
+    second = site.save(esp_design("board", destination_mpn))
+
+    with site.unchanged("board"):
+        answer = site.prepare(files, project="board")
+        assert answer["upload_parts"] == ["flash"]
+        assert site.send(answer, files).status_code == 400
+        with pytest.raises(ToolError) as caught:
+            site.call("firmware_reuse", name="board", expected=second, ref="U1", from_revision=first)
+        assert caught.value.__cause__.code == "target-changed"
+
+
+def test_split_cache_does_not_offer_classic_parts_to_c6(site):
+    classic = esp_build(0)
+    site.upload(classic)
+    site.save(esp_design("c6", C6_MPN))
+    answer = site.prepare(esp_build(13), project="c6")
+    assert answer["upload_parts"] == list(BUILD_PARTS)
+    assert answer["reused_parts"] == []
+
+
+@pytest.mark.parametrize("part", ["bootloader", "firmware"])
+def test_c6_split_upload_refuses_a_classic_binary(site, part):
+    site.save(esp_design("c6", C6_MPN))
+    mixed = {**esp_build(13), part: esp_build(0)[part]}
+    with site.unchanged("c6"):
+        response = site.send(site.prepare(mixed, project="c6"), mixed)
+        assert response.status_code == 400
 
 
 def test_a_build_fits_the_flash_of_a_larger_module(site):

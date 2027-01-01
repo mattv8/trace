@@ -30,23 +30,46 @@ RUN set -e; mkdir /downloads; \
     [ "$fetched" = 1 ]; \
     python3 -c 'import hashlib,json,pathlib; p=pathlib.Path("/downloads/qemu.tar.gz"); assert hashlib.sha256(p.read_bytes()).hexdigest()==json.load(open("/source.lock"))["qemu"]["sha256"]' \
     && mkdir /qemu-source && tar -xf /downloads/qemu.tar.gz --strip-components=1 -C /qemu-source
-RUN set -e; python3 -c 'import json; d=json.load(open("/source.lock")); [print(n, v["url"], v["sha256"]) for n,v in d.items() if n!="qemu"]' > /downloads/subprojects \
+RUN set -e; python3 -c 'import json; d=json.load(open("/source.lock")); [print(n, d[n]["url"], d[n]["sha256"]) for n in ("keycodemapdb", "berkeley-softfloat-3", "berkeley-testfloat-3")]' > /downloads/subprojects \
     && while read -r name url hash; do \
          curl -fL "$url" -o "/downloads/$name.tar.gz"; \
          echo "$hash  /downloads/$name.tar.gz" | sha256sum -c -; \
          mkdir "/qemu-source/subprojects/$name"; \
          tar -xf "/downloads/$name.tar.gz" --strip-components=1 -C "/qemu-source/subprojects/$name"; \
          if [ -d "/qemu-source/subprojects/packagefiles/$name" ]; then cp -a "/qemu-source/subprojects/packagefiles/$name/." "/qemu-source/subprojects/$name/"; fi; \
-       done < /downloads/subprojects
+        done < /downloads/subprojects
+RUN set -eu; \
+    python3 -c 'import json; r=json.load(open("/source.lock"))["esp-rom-elfs"]; print(*(r[k] for k in ("url", "sha256", "member", "member_sha256", "license_url", "license_sha256")))' > /downloads/rom-lock; \
+    read -r url archive_hash member member_hash license_url license_hash < /downloads/rom-lock; \
+    mkdir /c6-rom; \
+    curl -fsSL --retry 3 "$url" -o /downloads/esp-rom-elfs.tar.gz; \
+    printf '%s  %s\n' "$archive_hash" /downloads/esp-rom-elfs.tar.gz | sha256sum -c -; \
+    tar -xOf /downloads/esp-rom-elfs.tar.gz "$member" > "/c6-rom/$member"; \
+    printf '%s  %s\n' "$member_hash" "/c6-rom/$member" | sha256sum -c -; \
+    curl -fsSL --retry 3 "$license_url" -o /c6-rom/esp-rom-elfs.LICENSE; \
+    printf '%s  %s\n' "$license_hash" /c6-rom/esp-rom-elfs.LICENSE | sha256sum -c -
+COPY tools/esp32/qemu/esp-rom-elfs.NOTICE /c6-rom/
 COPY tools/esp32/qemu/patches /patches
 COPY tools/esp32/qemu/apply-series.sh /apply-series.sh
 WORKDIR /qemu-source
 RUN --network=none sh /apply-series.sh /patches
 
+FROM emulator-source AS emulator-rom-notices
+# The ELF release links to ESP-IDF's third-party ROM notices. Ship them,
+# including the Newlib redistribution notices, alongside the ELF license.
+RUN set -eu; \
+    idf=https://raw.githubusercontent.com/espressif/esp-idf/fcae32885b0296b32044cb99ecbdc50d98dddb83; \
+    curl -fsSL --retry 3 "$idf/docs/en/COPYRIGHT.rst" -o /c6-rom/esp-rom-elfs.COPYRIGHT.rst; \
+    curl -fsSL --retry 3 "$idf/components/newlib/COPYING.NEWLIB" -o /c6-rom/esp-rom-elfs.COPYING.NEWLIB; \
+    printf '%s\n' \
+      '461b6a126c59fce1ea9182f35b0e4f33b42654acd337d5b83996340e1ad2b581  /c6-rom/esp-rom-elfs.COPYRIGHT.rst' \
+      '0681089a556e93791da82718d68011ba452de245f7f59c3846936304756ac0c0  /c6-rom/esp-rom-elfs.COPYING.NEWLIB' | sha256sum -c -
+
 FROM emulator-source AS emulator-build
 WORKDIR /qemu-build
-RUN --network=none /qemu-source/configure --target-list=xtensa-softmmu --enable-slirp --enable-gcrypt --disable-docs --disable-werror --disable-gtk --disable-sdl --disable-vnc \
-    && ninja -j 10 qemu-system-xtensa
+RUN --network=none /qemu-source/configure --target-list=xtensa-softmmu,riscv32-softmmu --enable-slirp --enable-gcrypt --disable-docs --disable-werror --disable-gtk --disable-sdl --disable-vnc \
+    && ninja -j 6 qemu-system-xtensa qemu-system-riscv32 \
+    && sha256sum qemu-system-riscv32 | cut -d ' ' -f 1 > qemu-system-riscv32.sha256
 
 FROM emulator-build AS emulator-test
 # unittests.txt is optional: a missing or empty file runs no unit tests
@@ -54,7 +77,11 @@ COPY tools/esp32/qemu/qtests.txt tools/esp32/qemu/unittests.txt* /
 RUN --network=none set -e; limit=600; while read -r test; do \
       [ -z "$test" ] && continue; \
       ninja "tests/qtest/$test"; \
-      QTEST_QEMU_BINARY=/qemu-build/qemu-system-xtensa \
+      case "$test" in \
+        trace-esp32c6-test) binary=qemu-system-riscv32 ;; \
+        *) binary=qemu-system-xtensa ;; \
+      esac; \
+      QTEST_QEMU_BINARY="/qemu-build/$binary" \
         timeout -k 10 "$limit" "tests/qtest/$test" || { \
           status=$?; \
           if [ "$status" -eq 124 ]; then \
@@ -82,9 +109,11 @@ COPY tools/esp32/qemu/reset-loop.py /
 RUN --network=none python3 /reset-loop.py /qemu-build/qemu-system-xtensa /qemu-source/pc-bios
 
 FROM emulator-base AS emulator
-COPY --from=emulator-build /qemu-build/qemu-system-xtensa /usr/local/bin/
+COPY --from=emulator-build /qemu-build/qemu-system-xtensa /qemu-build/qemu-system-riscv32 /qemu-build/qemu-system-riscv32.sha256 /usr/local/bin/
 COPY --from=emulator-build /qemu-source/pc-bios/esp32-v3-rom*.bin /usr/local/share/qemu/
-COPY --from=emulator-build /qemu-source/COPYING* /usr/local/share/licenses/qemu/
+COPY --from=emulator-build /c6-rom/esp32c6_rev0_rom.elf /usr/local/share/qemu/
+COPY --from=emulator-build /qemu-source/COPYING* /source.lock /usr/local/share/licenses/qemu/
+COPY --from=emulator-rom-notices /c6-rom/esp-rom-elfs.* /usr/local/share/licenses/qemu/
 USER 65534:65534
 ENV HOME=/tmp
 CMD ["qemu-system-xtensa"]
@@ -257,9 +286,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=uv /uv /usr/local/bin/uv
 COPY --from=web /usr/local/bin/node /usr/local/bin/node
 COPY --from=emulators /opt/renode/ /opt/renode/
-COPY --from=emulator-build /qemu-build/qemu-system-xtensa /opt/qemu/bin/qemu-system-xtensa
+COPY --from=emulator-build /qemu-build/qemu-system-xtensa /qemu-build/qemu-system-riscv32 /qemu-build/qemu-system-riscv32.sha256 /opt/qemu/bin/
 COPY --from=emulator-build /qemu-source/pc-bios/esp32-v3-rom*.bin /opt/qemu/share/qemu/
+COPY --from=emulator-build /c6-rom/esp32c6_rev0_rom.elf /opt/qemu/share/qemu/
 COPY --from=emulator-build /qemu-source/COPYING* /opt/qemu-licenses/
+COPY --from=emulator-rom-notices /c6-rom/esp-rom-elfs.* /opt/qemu-licenses/
 COPY --from=emulator-build /source.lock /opt/qemu-licenses/source.lock
 COPY --from=emulator-build /patches /opt/qemu-licenses/patches
 COPY --chown=0:0 --from=solver /opt/ngspice/ /opt/ngspice/

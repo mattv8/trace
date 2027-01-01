@@ -79,6 +79,7 @@ class Job:
     turn: Turn | None = None
     interlock: int | None = None  # What a qualification holds until it ends. The owner of the job closes it.
     is_told_to_pause: bool = False
+    eligible: tuple["Place", ...] | None = None  # Profile-compatible places, in preference order.
 
 
 class Scheduler:
@@ -195,26 +196,38 @@ class Scheduler:
 
     def _free_place(self, job: Job, ready: Collection["Place"]) -> "Place | None":
         taken = {other.place for other in self._placed}
-        free = [place for place in self.places if job.kind in place.serves and place in ready and place not in taken]
+        candidates = self.places if job.eligible is None else job.eligible
+        free = [place for place in candidates if job.kind in place.serves and place in ready and place not in taken]
         if not free:
             return None
         if job.kind is Kind.SHORT and len(self.places) > 2:
             own = [place for place in free if place not in self._long_places]
-            return next(iter(own or (free if self._may_borrow(job) else [])), None)
+            if own:
+                return own[0]
+            return next((place for place in free if self._may_borrow(job, place)), None)
         return next(iter(free), None)
 
-    def _may_borrow(self, job: Job) -> bool:
-        """Whether a short run may use a place for long runs and live views: none of these waits for it, and its member
-        could still have a live view beside it."""
-        return (len(self._own_on_long_places(job)) + 1 < self._most_of_member
-                and not any(other.kind in (Kind.LIVE, Kind.LONG) for other in self._queue))
+    def _may_borrow(self, job: Job, place: "Place") -> bool:
+        """Keep room for the member's live view if a dedicated short place serves this profile.
+
+        In small mixed pools this may be the profile's only place. Its usual member ceiling still applies,
+        and any live or long run waiting for this place goes first.
+        """
+        dedicated = job.eligible is None or any(
+            Kind.SHORT in candidate.serves and candidate not in self._long_places for candidate in job.eligible)
+        limit = self._most_of_member - int(dedicated)
+        return (len(self._own_on_long_places(job)) < limit
+                and not any(other.kind in (Kind.LIVE, Kind.LONG)
+                            and (other.eligible is None or place in other.eligible) for other in self._queue))
 
     def _count_ahead(self) -> None:
-        before: Counter = Counter()
+        before = {kind: Counter() for kind in Kind}
         for job in self._in_order():
             row = Kind.LONG if job.kind is Kind.LIVE or len(self.places) == 1 else job.kind
-            job.ahead = before[row]
-            before[row] += 1
+            candidates = self.places if job.eligible is None else job.eligible
+            places = frozenset(place for place in candidates if job.kind in place.serves)
+            job.ahead = sum(count for others, count in before[row].items() if not places.isdisjoint(others))
+            before[row][places] += 1
 
     # Processors
 

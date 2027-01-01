@@ -1,5 +1,7 @@
 import errno
+import hashlib
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -37,6 +39,75 @@ def workdir(tmp_path):
 
 def backend():
     return DockerBackend("trusted:qemu", STORE)
+
+
+@pytest.mark.parametrize("user", [False, True])
+def test_c6_local_launch_keeps_sandbox_clock_and_machine(tmp_path, user):
+    build = execution._user_command if user else execution._command
+    end = 90_000_000_000 if user else 100
+    command = build(tmp_path, IMAGE_ID, end, RUN, STORE, tmp_path / "cid", profile="qemu-esp32c6")
+    assert command[command.index("-machine") + 1] == f"esp32c6,trace-end-ns={end}"
+    assert command[command.index("-smp") + 1] == "1"
+    assert command[command.index("--network") + 1] == "none"
+    assert "--read-only" in command and "--memory" in command and "--pids-limit" in command
+    assert "qemu-system-xtensa" not in command and "efuse.bin" not in " ".join(command)
+    assert "qemu-system-riscv32" in " ".join(command)
+    assert "esp32c6_rev0_rom.elf" in " ".join(command)
+    assert "driver=esp32c6.gpio,property=lab-clock,value=" + ("/tmp" if user else "/work") + "/lab.clock" in command
+    assert ("--ulimit" in command) != user
+
+
+def test_c6_refuses_unreviewed_options_and_controls():
+    for profile in ("qemu-esp32c6,extra=1", "/bin/sh", None):
+        with pytest.raises(ValueError):
+            execution.qemu_arguments("/work", 100, profile=profile)
+    with pytest.raises(ValueError):
+        execution.qemu_arguments("/work", 100, profile="qemu-esp32c6", faults="t=50:stall=pro")
+    assert execution.valid_command(b"I 2 1\n", profile="qemu-esp32")
+    assert not execution.valid_command(b"I 2 1\n", profile="qemu-esp32c6")
+    assert not execution.valid_command(b"A 32 100\n", profile="qemu-esp32c6")
+    assert not execution.valid_command(b"I 39 1\n", profile="qemu-esp32c6")
+    assert not execution.valid_command(b"I 10 1\n", profile="qemu-esp32c6")
+    assert not execution.valid_command(b"I 24 1\n", profile="qemu-esp32c6")
+    with pytest.raises(ValueError):
+        execution.qemu_arguments("/work", 100, profile="qemu-esp32c6", clock="/tmp/other,driver=x")
+
+
+def test_c6_verifier_checks_both_installed_files_before_launch(tmp_path):
+    program = tmp_path / "bin/qemu-system-riscv32"
+    program.parent.mkdir()
+    program.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    program.chmod(0o755)
+    program.with_suffix(".sha256").write_text(hashlib.sha256(program.read_bytes()).hexdigest() + "\n")
+    rom = tmp_path / "share/qemu/esp32c6_rev0_rom.elf"
+    rom.parent.mkdir(parents=True)
+    rom.write_bytes(b"fixture")
+    command = execution._command(tmp_path, IMAGE_ID, 100, RUN, STORE, tmp_path / "cid", profile="qemu-esp32c6")
+    shell = command[command.index("sh"):]
+    shell[2] = shell[2].replace("/opt/qemu", shlex.quote(str(tmp_path))).replace(
+        execution.emulator_service.C6_ROM_SHA256, hashlib.sha256(rom.read_bytes()).hexdigest())
+    result = subprocess.run(shell, capture_output=True, text=True, check=True)
+    assert result.stdout.splitlines()[:4] == ["-bios", str(rom), "-machine", "esp32c6,trace-end-ns=100"]
+    for path in (program, rom):
+        original = path.read_bytes()
+        path.write_bytes(original + b"\n")
+        result = subprocess.run(shell, capture_output=True, check=False)
+        assert result.returncode and not result.stdout
+        path.write_bytes(original)
+
+
+def test_c6_realtime_is_unsupported():
+    with pytest.raises(ValueError):
+        execution.user_arguments("/work", 100, profile="qemu-esp32c6", realtime=True)
+
+
+def test_c6_readiness_fails_closed_on_classic_only_image(monkeypatch):
+    def run(command, **kwargs):
+        return subprocess.CompletedProcess(command, int(command[1] != "image"), stdout=_resolved(command))
+
+    monkeypatch.setattr(execution.subprocess, "run", run)
+    assert backend().ready()
+    assert not backend().ready(profile="qemu-esp32c6")
 
 
 class Process:
@@ -92,7 +163,8 @@ def test_evidence_shows_its_chip_time_unless_the_chip_sleeps_or_has_faults(tmp_p
     assert clocks(realtime=True) == clocks(faults="t=50:stall=pro") == []
 
 
-def test_launch_uses_immutable_image_and_sandbox(tmp_path, monkeypatch):
+@pytest.mark.parametrize("options", [{}, {"profile": "qemu-esp32c6"}, {"profile": "qemu-esp32c6", "user": True}])
+def test_launch_uses_immutable_image_and_sandbox(tmp_path, monkeypatch, options):
     commands = []
 
     def run(command, **kwargs):
@@ -105,13 +177,18 @@ def test_launch_uses_immutable_image_and_sandbox(tmp_path, monkeypatch):
 
     monkeypatch.setattr(execution.subprocess, "run", run)
     monkeypatch.setattr(execution.subprocess, "Popen", launch)
-    assert backend().execute(RUN, workdir(tmp_path), 100, list) == IMAGE_ID
+    launch_options = dict(options)
+    if launch_options.pop("user", False):
+        launch_options["allowance"] = Goes()
+    assert backend().execute(RUN, workdir(tmp_path), 100, list, **launch_options) == IMAGE_ID
     command = commands[1]
     assert command[command.index("--network") + 1] == "none"
     assert command[command.index("--cap-drop") + 1] == "ALL"
     assert "--memory" in command and "--pids-limit" in command
     assert IMAGE_ID in command and "trusted:qemu" not in command
     assert "-i" in command and "-monitor" in command
+    if "profile" in options:
+        assert command[command.index("-machine") + 1] == "esp32c6,trace-end-ns=100"
     assert [c for c in commands if c[1] == "rm"][-1] == ["docker", "rm", "-f", CONTAINER]
 
 

@@ -31,12 +31,24 @@ export type HumanIoPart = { ref: string; kind: 'led' | 'relay' | 'button' | 'res
 export type LiveSessionState = { began: string | null; elapsed_ms: number | null; limit_ms: number; reached_ns?: number | null; stopping: boolean; ended: string | null; reason: string | null }
 export type SessionPhase = 'off' | 'waiting' | 'starting' | 'on' | 'stopping'
 export type FirmwareLiveAnswer = { run: Pick<FirmwareRun, 'id' | 'revision' | 'ref' | 'kind' | 'status' | 'checks'>; phase: SessionPhase; session: LiveSessionState | null; events: FirmwareEvent[]; next: number; more: boolean; serial: { data: string; next: number; bytes: number; truncated: boolean } | null; serial_allowed: boolean; injectable: number[]; injectable_analog?: number[] }
-export type FirmwareCapabilities = { revision: string; origin: 'hosted' | 'local'; available?: boolean; mcus: { ref: string; target: string; mpn?: string; pins: Record<string, string>; issues: string[] }[]; runs: FirmwareRun[]; targets?: string[]; flash?: Record<string, number>; assignments?: Record<string, { target: string; image: string }>; scenarios?: Record<string, Record<string, { digest: string; scenario: FirmwareScenario }>>; scenario_notes?: Record<string, Record<string, { title?: string | null; summary?: string | null }>>; devices?: string[]; uploads?: Record<string, FirmwareUpload>; times?: Record<string, FirmwareTimes>; endings?: FirmwareEndings; limits?: { start_ns: number; live_seconds: number; serial_bytes: number; longest_ns?: number; qualification_ns?: number }; human_io?: HumanIoPart[] }
+type FirmwareProfile = { available: boolean; live: boolean; interactive?: boolean }
+export type FirmwareCapabilities = { revision: string; origin: 'hosted' | 'local'; available?: boolean; profiles?: Record<string, FirmwareProfile>; mcus: { ref: string; target: string; mpn?: string; pins: Record<string, string>; issues: string[] }[]; runs: FirmwareRun[]; targets?: string[]; flash?: Record<string, number>; assignments?: Record<string, { target: string; image: string }>; scenarios?: Record<string, Record<string, { digest: string; scenario: FirmwareScenario }>>; scenario_notes?: Record<string, Record<string, { title?: string | null; summary?: string | null }>>; devices?: string[]; uploads?: Record<string, FirmwareUpload>; times?: Record<string, FirmwareTimes>; endings?: FirmwareEndings; limits?: { start_ns: number; live_seconds: number; serial_bytes: number; longest_ns?: number; qualification_ns?: number }; human_io?: HumanIoPart[] }
 
 export const FIRMWARE_UNAVAILABLE = 'Firmware runs are not available on this server.'
+const C6_TARGET = 'esp32-c6-mini-1-n4'
 
-export function firmwareUnavailableReason(capabilities: Pick<FirmwareCapabilities, 'available'> | null): string {
-  return capabilities?.available === false ? FIRMWARE_UNAVAILABLE : ''
+export function firmwareUnavailableReason(capabilities: Partial<Pick<FirmwareCapabilities, 'origin' | 'available' | 'profiles'>> | null, target = ''): string {
+  if (!capabilities || capabilities.origin === 'local') return ''
+  const available = capabilities.profiles?.[target]?.available ?? (target === C6_TARGET ? false : capabilities.available)
+  return available === false ? FIRMWARE_UNAVAILABLE : ''
+}
+
+export function firmwareSupportsLive({ profiles }: Pick<FirmwareCapabilities, 'profiles'>, target: string): boolean {
+  return profiles?.[target]?.live ?? target !== C6_TARGET
+}
+
+export function firmwareSupportsInteractive({ profiles }: Pick<FirmwareCapabilities, 'profiles'>, target: string): boolean {
+  return profiles?.[target]?.interactive ?? target !== C6_TARGET
 }
 export type FirmwareTrace = {
   events: FirmwareEvent[]; next: number; more: boolean

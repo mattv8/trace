@@ -7,12 +7,15 @@ import pytest
 from esp32_fixtures import initial_pads
 from firmware_fakes import FakeBackend, run_one
 from mcp.server.fastmcp.exceptions import ToolError
+from test_firmware_uploads import assembled, esp_build
 
-from tracecad.firmware import coupled, presence
+from tracecad.firmware import coupled, experiments, presence
+from tracecad.firmware.service import ledger_for
 from tracecad.mcp_server import create_server
 from tracecad.store import Store
 
 ROOT = Path(__file__).resolve().parents[1]
+C6_TARGET = "esp32-c6-mini-1-n4"
 
 
 def call(server, tool, **args):
@@ -49,6 +52,56 @@ def guest(tmp_path, monkeypatch):
     image = call(server, "firmware_register", **args, flash_b64=base64.b64encode(bytes(4 * 1024**2)).decode())
     monkeypatch.setattr(presence, "available", lambda *_: True)
     return store, server, args, image["image"]
+
+
+@pytest.mark.parametrize(("tool", "options", "feature"), [
+    ("firmware_couple", {"coupling": "oscillator"}, "coupling"),
+    ("firmware_network", {"hostname": "device.test", "path": "/client", "message": "on",
+                          "gpio": 3, "level": 1, "end_ns": 1_000_000}, "Network"),
+])
+def test_classic_experiments_cannot_be_queued_for_c6(tmp_path, monkeypatch, tool, options, feature):
+    store = Store(tmp_path)
+    design = {"name": "c6", "width": 45, "height": 35, "layers": 2, "components": [{
+        "ref": "U1", "mpn": "ESP32-C6-MINI-1-N4", "value": "ESP32-C6-MINI-1-N4",
+        "footprint": "RF_Module:ESP32-C6-MINI-1", "x": 18, "y": 14, "pins": {"6": "OUT"},
+    }]}
+    revision = store.save(design, None)["revision"]
+    monkeypatch.setattr(presence, "available", lambda *_: True)
+    monkeypatch.setattr(experiments.shutil, "which", lambda _: "/usr/bin/ngspice")
+    server = create_server(store, hosted=True)
+    target = {"name": "c6", "expected": revision, "ref": "U1"}
+    flash = assembled(esp_build(13), bootloader_offset=0)
+    call(server, "firmware_register", **target, flash_b64=base64.b64encode(flash).decode())
+
+    with pytest.raises(ToolError, match=rf"{feature}.*classic ESP32.*{C6_TARGET}"):
+        call(server, tool, **target, **options)
+    assert ledger_for(store, "c6").queued("hosted") == []
+
+
+def test_c6_network_worker_refuses_before_opening_a_peer():
+    class Backend:
+        def execute(self, *_args, **_options):
+            pytest.fail("C6 reached the classic network emulator")
+
+    run = {"id": "c6-test", "target": C6_TARGET, "scenario": {
+        "id": "websocket-v1", "end_ns": 1_000_000,
+        "network": {"hostname": "device.test", "path": "/client", "message": "on", "gpio": 3, "level": 1},
+    }}
+    with pytest.raises(ValueError, match=rf"Network.*{C6_TARGET}"):
+        experiments.network(run, Backend(), None, {3}, lambda: None)
+
+
+def test_c6_coupling_worker_refuses_before_preparing_a_classic_scenario(monkeypatch):
+    design = json.loads((ROOT / "examples/coupling/oscillator.json").read_text())
+
+    def solver_build():
+        pytest.fail("C6 reached the classic coupling solver")
+
+    monkeypatch.setattr(coupled.matrix, "solver_build", solver_build)
+    run = {"target": C6_TARGET, "ref": "U1", "image": "a" * 64,
+           "scenario": {"coupled": {"coupling": "oscillator", "corner": "nominal"}}}
+    with pytest.raises(ValueError, match=rf"coupling.*{C6_TARGET}"):
+        coupled.execute(design, run, bytes(4 * 1024**2), FakeBackend(), None, lambda: None)
 
 
 def test_coupling_preserves_inconclusive_verdict_and_image(guest, monkeypatch):

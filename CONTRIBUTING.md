@@ -132,9 +132,11 @@ Chromium and WebKit installations.
 To run the firmware stack test locally, install `jq`, build a local image and run
 `STACK_IMAGE=local-image uv run --frozen bash tests/stack/run.sh FIRMWARE_DIRECTORY`
 so that the HTTP client uses the project's Python. The
-directory must contain `lab-diagnostic`, `lab-analog` and `lab-analog-16mb`
+directory must contain `lab-diagnostic`, `lab-analog`, `lab-analog-16mb` and `lab-c6`
 subdirectories with the built `bootloader.bin`, `partitions.bin` and
-`firmware.bin` files.
+`firmware.bin` files. See [the ESP32-C6 fixture build](firmware/esp32_guest/lab_c6/README.md)
+for the C6 binaries. The stack test assembles its own raw flash image for the
+raw upload case.
 
 Before you change a part model, the compiler, the closed loop of firmware and
 circuit, or a test that runs ngspice, read

@@ -15,6 +15,12 @@ Level = Annotated[int, Field(strict=True, ge=0, le=1)]
 Time = Annotated[int, Field(strict=True, ge=0, le=LONGEST_NS)]
 SerialText = Annotated[str, Field(min_length=1, max_length=256, pattern=r"^[\x20-\x7e]+$")]
 UART_BYTE_NS = 86_806
+C6_TARGET = "esp32-c6-mini-1-n4"
+C6_LIMITATIONS = (
+    "ESP32-C6 instruction emulation covers direct GPIO and UART0 TX. "
+    "RF (Wi-Fi, Bluetooth, 802.15.4), USB protocol, advanced peripherals, "
+    "LP CPU and circuit coupling are unsupported."
+)
 
 
 class StrictModel(BaseModel):
@@ -64,7 +70,7 @@ class Check(StrictModel):
 
 
 class SerialCheck(StrictModel):
-    """Check all UART bytes since power-on, regardless of observe_from_ns."""
+    """Check UART regardless of observe_from_ns, from application entry on C6 and power-on on classic ESP32."""
 
     kind: Literal["serial"]
     contains: SerialText | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -129,6 +135,10 @@ class SerialMatches:
             self._found[text] = is_found or text in window
         self._tail = window[-self._kept:] if self._kept else b""
 
+    def restart(self) -> None:
+        """A serial phrase cannot span two application boots."""
+        self._tail = b""
+
     def __contains__(self, text: bytes) -> bool:
         return self._found[text]
 
@@ -154,6 +164,10 @@ class Scenario(StrictModel):
     uart: Annotated[list[UartWrite], Field(min_length=1, max_length=64)] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+
+    @property
+    def input_pins(self) -> set[int]:
+        return {item.gpio for item in self.inputs} | {int(pin) for pin in self.pulls}
 
     @model_validator(mode="after")
     def validate_times(self):
@@ -207,6 +221,8 @@ def check_evidence(scenario: "Scenario | dict") -> None:
 
 def validate_scenario(scenario: Scenario, mcu: dict) -> None:
     pins = mcu.get("pins", {})
+    if mcu.get("target") == C6_TARGET and (scenario.feedback or scenario.analog or scenario.uart):
+        raise ValueError("ESP32-C6 does not support feedback, analog input or UART RX")
     digital_pins = {item.gpio for item in scenario.inputs} | {
         item.gpio for item in scenario.checks if isinstance(item, Check)
     }
@@ -263,7 +279,7 @@ def _is_runtime_reset(event: dict) -> bool:
     return event.get("kind") == "reset" and event != {"kind": "reset", "at_ns": 0}
 
 
-def _check_result(check: Check, events: list[dict], start_ns: int, end_ns: int) -> dict:
+def _check_result(check: Check, events: list[dict], start_ns: int, end_ns: int | None, *, inputs_known: bool) -> dict:
     observations = []
     for event in events:
         kind = event.get("kind")
@@ -274,7 +290,7 @@ def _check_result(check: Check, events: list[dict], start_ns: int, end_ns: int) 
         ):
             observations.append({"at_ns": event["at_ns"], "level": "X"})
     status, detail = "unknown", "insufficient observations"
-    if check.kind == "level" and observations:
+    if check.kind == "level" and observations and end_ns is not None:
         last = observations[-1]
         if type(last.get("level")) is int and last["level"] in (0, 1):
             status = "pass" if last["level"] == check.level else "fail"
@@ -283,7 +299,7 @@ def _check_result(check: Check, events: list[dict], start_ns: int, end_ns: int) 
         known = [item["level"] for item in observations if type(item.get("level")) is int and item["level"] in (0, 1)]
         if len(set(known)) > 1:
             status, detail = "fail", "observed transition"
-        elif observations[0]["at_ns"] == start_ns and len(known) == len(observations):
+        elif end_ns is not None and observations[0]["at_ns"] == start_ns and len(known) == len(observations):
             status, detail = "pass", "no observed transition"
     elif check.kind == "pulse":
         start = None
@@ -319,19 +335,21 @@ def _check_result(check: Check, events: list[dict], start_ns: int, end_ns: int) 
                 if start_known:
                     status, detail = "pass", "observed pulse within bounds"
                 start = None
-        if start is not None:
+        if end_ns is None:
+            status, detail = "unknown", "incomplete pulse observation"
+        elif start is not None:
             if check.max_ns is not None and end_ns - start > check.max_ns:
                 status, detail = "fail", "pulse exceeds maximum width"
             else:
                 status, detail = "unknown", "pulse has not completed"
         elif uncertain:
             status, detail = "unknown", "pulse observation contains unknown state"
-        elif status != "pass" and inactive:
+        elif status != "pass" and inactive and inputs_known:
             status, detail = "fail", "no pulse observed"
     return {"kind": check.kind, "gpio": check.gpio, "status": status, "detail": detail}
 
 
-def _serial_result(check: SerialCheck, serial: bytes) -> dict:
+def _serial_result(check: SerialCheck, serial: bytes, *, complete: bool = True) -> dict:
     key = "contains" if check.contains is not None else "excludes"
     text = check.contains if check.contains is not None else check.excludes
     if check.after_ns is not None:
@@ -343,7 +361,7 @@ def _serial_result(check: SerialCheck, serial: bytes) -> dict:
     if encoded in serial:
         status = "pass" if key == "contains" else "fail"
         detail = f'"{text}" found in serial output'
-    elif check.after_ns is None and (
+    elif not complete or check.after_ns is None and (
         not serial or any(serial.endswith(encoded[:length]) for length in range(1, len(encoded)))
     ):
         status, detail = "unknown", f'"{text}" may be incomplete in serial output'
@@ -371,13 +389,39 @@ def _pull_intervals(events: list[dict], pins: set[int], start_ns: int) -> dict[i
     return intervals
 
 
+def complete_c6_evidence(evidence: object, end_ns: int) -> bool:
+    return (isinstance(evidence, dict) and type(evidence.get("app_ns")) is int
+            and type(evidence.get("terminal_ns")) is int
+            and 0 <= evidence["app_ns"] < evidence["terminal_ns"] == end_ns)
+
+
+def _unmodeled_c6_inputs(scenario: Scenario, events: list[dict]) -> set[int]:
+    """A command echo confirms the external drive, not the route the chip reads."""
+    pins = scenario.input_pins
+    unknown = set()
+    for event in events:
+        gpio = event.get("gpio")
+        if gpio not in pins:
+            continue
+        if event["kind"] == "unknown" or event.get("level") == "X":
+            unknown.add(gpio)
+        elif event["kind"] == "gpio" and event["at_ns"] < scenario.observe_from_ns:
+            unknown.discard(gpio)
+    return unknown
+
+
 def evaluate(scenario: Scenario, events: list[dict], *, serial: bytes = b"",
-             inconclusive_feedback: bool = False, restarted: bool = False) -> dict:
+             inconclusive_feedback: bool = False, restarted: bool = False, c6_evidence: dict | None = None) -> dict:
     valid_events = [
         event for event in events
         if type(event.get("at_ns")) is int and 0 <= event["at_ns"] < scenario.end_ns
     ]
+    invalid = len(valid_events) != len(events)
     valid_events.sort(key=lambda event: event["at_ns"])
+    unknown_inputs = set()
+    if c6_evidence is not None:
+        unknown_inputs = _unmodeled_c6_inputs(scenario, valid_events)
+        valid_events = [event for event in valid_events if not event.get("boot")]
     start_ns = scenario.observe_from_ns
     pins = {check.gpio for check in scenario.checks if isinstance(check, Check)}
     pull_intervals = _pull_intervals(valid_events, pins, start_ns)
@@ -421,7 +465,7 @@ def evaluate(scenario: Scenario, events: list[dict], *, serial: bytes = b"",
     ), None)
     uncertain = (
         inconclusive_feedback or missing_feedback or undriven_source is not None
-        or len(valid_events) != len(events)
+        or invalid
         or any(
             (event.get("kind") == "unknown" and event.get("gpio") is None)
             or event.get("kind") not in ("gpio", "input", "feedback", "reset", "uart", "unknown", "analog")
@@ -434,11 +478,32 @@ def evaluate(scenario: Scenario, events: list[dict], *, serial: bytes = b"",
             for event in window
         )
     )
-    checks = [
-        _check_result(check, window, start_ns, scenario.end_ns) if isinstance(check, Check)
-        else _serial_result(check, serial)
-        for check in scenario.checks
-    ]
+    # Input uncertainty prevents judging a missing response, but a modeled output
+    # can still prove a wrong final level or an overlong pulse at the terminal time.
+    terminal_known = c6_evidence is None or (not uncertain and not restarted
+                                            and complete_c6_evidence(c6_evidence, scenario.end_ns))
+    complete = terminal_known and not unknown_inputs
+    checks = []
+    for item in scenario.checks:
+        if isinstance(item, Check):
+            modeled = c6_evidence is None or not any(
+                event.get("gpio") == item.gpio and (event["kind"] == "unknown" or event.get("level") == "X")
+                for event in window
+            )
+            end_ns = scenario.end_ns if terminal_known and modeled else None
+            result = _check_result(item, window, start_ns, end_ns, inputs_known=not unknown_inputs)
+        else:
+            result = _serial_result(item, serial, complete=complete)
+        if c6_evidence is not None:
+            result.update(c6_evidence=c6_evidence, limitations=C6_LIMITATIONS)
+            if c6_evidence.get("app_ns") is None:
+                result.update(status="unknown", detail="ESP32-C6 application execution was not observed")
+            elif unknown_inputs and result["status"] != "fail":
+                pins_text = ", ".join(f"GPIO{gpio}" for gpio in sorted(unknown_inputs))
+                result.update(status="unknown", detail=f"Unmodeled ESP32-C6 input route: {pins_text}")
+            elif not complete and result["status"] != "fail":
+                result.update(status="unknown", detail="Incomplete ESP32-C6 application or chip-time observations")
+        checks.append(result)
     for check in checks:
         if restarted and check["kind"] == "serial" and check["status"] == "pass":
             check.update(status="unknown", detail=f'{check["detail"]}; the firmware restarted during the run')

@@ -77,6 +77,13 @@ def test_capabilities_initial_and_existing_values(setup, store):
     assert response.json() == result
 
 
+def test_c6_gpio_zero_is_not_the_classic_boot_strap():
+    board = {"components": [{"ref": "SW1", "footprint": "Button_Switch_SMD:SW", "pins": {"1": "KEY", "2": "GND"}}]}
+    mcu = {"ref": "U1", "target": "esp32-c6-mini-1-n4", "pins": {"0": "KEY"}}
+    button, = human_io.parts(board, [mcu])
+    assert button["traced"] and not button["strap"]
+
+
 def test_unclassified_chip_is_not_a_device(store, monkeypatch):
     project = store.inspect(NAME)
     project["design"]["components"].append({"ref": "U9", "value": "MYSTERY",

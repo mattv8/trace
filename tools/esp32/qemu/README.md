@@ -8,10 +8,11 @@ its unmerged commit could still disappear. `source.lock` records the source and
 Meson subproject URLs, commits and SHA-256 hashes; for the QEMU archive, the
 release copy `emulator-source-1` of this repository is tried first and the fork
 second. The Debian base image is digest-pinned and packages come from the
-2026-12-01 Debian snapshot. The product image copies the patched binary, its ROM
-files and its licence and source notice from this recipe.
-Runs use the `esp32` machine; the `esp32s3` machine is built in too, but no test
-of this project covers it.
+2026-12-01 Debian snapshot. The runtime images copy the patched binaries, their
+ROM files and licence notices from this recipe. Classic runs use Xtensa's
+`esp32` machine. Firmware Lab also runs the single-core RISC-V `esp32c6` machine
+for [ESP32-C6-MINI-1-N4](../../../docs/firmware-lab.md#esp32-c6). The `esp32s3`
+machine is built in too, but no test of this project covers it.
 
 For the revision-bound Firmware Lab worker, digital feedback and its limits,
 see [Firmware Lab](../../../docs/firmware-lab.md). Its direct GPIO input model
@@ -36,6 +37,35 @@ docker run --rm --network none trace-emulator:local timeout 2 qemu-system-xtensa
 
 The startup smoke check exits with status 124 when the machine remains running
 until the timeout.
+
+## Patches 0033–0035: ESP32-C6 ROM and Lab execution
+
+The worker launches `qemu-system-riscv32` with `-machine esp32c6` and passes the
+licensed `esp32c6_rev0_rom.elf` to `-bios`. The ELF comes from Espressif's
+`esp-rom-elfs` release `20260528`; [source.lock](source.lock) pins its digest
+and the [notice](esp-rom-elfs.NOTICE) identifies the license. The standalone
+image installs it under `/usr/local/share/qemu`, and the full Trace image
+under `/opt/qemu/share/qemu`. The runtime images don't contain a raw C6 ROM.
+
+Patch 0033 loads file-backed segments within internal ROM from the unmodified
+ELF. Because that file lacks some initializers referenced by its data-copy
+table, patch 0035 supplies modeled startup data for this exact ELF digest.
+The model uses pointers to symbols in the ELF and a flash descriptor for the
+emulated GD25Q32. These additions let the tested 4 MiB ESP-IDF build boot; they
+don't make the sparse ELF equivalent to a raw ROM.
+
+Patch 0034 records direct GPIO levels, output release, software reset and
+UART0 TX. Its lab script takes `P` input bias and `I` timed input changes.
+The `B <ns>` record marks actual execution at the application's declared
+entry point with matching loaded instruction bytes. It does not establish
+successful startup. The final `E <end_ns> <tap_bytes> <uart_bytes>` record
+must agree with the captured files and the final virtual clock. A boot
+banner or a successful process exit alone doesn't establish a passing run.
+See the [ESP-IDF fixture scenario](../../../docs/esp32-lab.md#run-the-esp32-c6-fixture)
+for actual C6 emulation observations and the
+[Firmware Lab reference](../../../docs/firmware-lab.md#esp32-c6) for limits.
+
+## Build stages
 
 The emulator-base stage installs packages from the snapshot, and the source stage
 downloads and verifies inputs. All subsequent build and test commands use

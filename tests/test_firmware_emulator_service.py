@@ -172,6 +172,79 @@ def test_unknown_pair_is_unsupported_and_not_guessed(service, volume):
     assert ask(volume, run_request(chip="rp2040")) == {"refused": "unsupported"}
 
 
+def test_c6_refuses_wrong_chip_untrusted_options_and_missing_installation(service, volume):
+    service()
+    request = run_request(emulator="qemu-esp32c6", chip="esp32c6", params={"end_ns": 100, "sha256": "a" * 64})
+    assert ask(volume, request) == {"refused": "unavailable"}
+    assert ask(volume, {**request, "chip": "esp32"}) == {"refused": "unsupported"}
+    for extra in ({"peer": {}}, {"binary": "/bin/sh"}, {"rom": "/work/rom"}, {"sha256": True}, {"realtime": True}):
+        assert ask(volume, {**request, "params": {**request["params"], **extra}}) == {"refused": "invalid"}
+    assert protocol.check(volume) == 0
+
+
+def test_c6_controls_allow_lifecycle_but_refuse_unscheduled_gpio(volume, stub):
+    request = protocol._request(run_request(emulator="qemu-esp32c6", chip="esp32c6",
+                                            params={"end_ns": 100, "sha256": "a" * 64}))
+    server = protocol.Service(volume, stub("complete"))
+    user = protocol._UserRun(None, volume, request.part.profile)
+    for control in (protocol.ALIVE, protocol.PAUSE, protocol.CONTINUE):
+        assert user._obey(control)
+    assert not user._obey(b"I 2 1\n")
+    assert not user.outgoing
+    caller, listener = socket.socketpair()
+    with caller, listener:
+        caller.sendall(b"I 2 1\n")
+        assert server._commands(listener, bytearray(), bytearray(), request) == "invalid"
+
+
+def test_c6_integrity_and_mismatch_are_checked_before_staging(volume, stub, monkeypatch):
+    source = stub("complete")
+    binary = source.parent / "bin" / "qemu-system-xtensa"
+    binary.parent.mkdir()
+    shutil.copy(source, binary)
+    c6 = binary.with_name("qemu-system-riscv32")
+    shutil.copy(binary, c6)
+    rom = binary.parent.parent / "share/qemu/esp32c6_rev0_rom.elf"
+    rom.parent.mkdir(parents=True, exist_ok=True)
+    rom.write_bytes(b"test ROM")
+    monkeypatch.setattr(protocol, "C6_ROM_SHA256", protocol.digest_file(rom))
+    c6.with_suffix(".sha256").write_text(protocol.digest_file(c6) + "\n")
+    server = protocol.Service(volume, binary)
+    classic, c6_support = server.ready_answer()["supports"]
+    assert c6_support["chip"] == "esp32c6" and c6_support["sha256"] != classic["sha256"]
+    binary.unlink()
+    assert protocol.Service(volume, binary).ready_answer()["supports"] == [c6_support]
+    shutil.copy(source, binary)
+    request = run_request(emulator="qemu-esp32c6", chip="esp32c6", params={"end_ns": 100, "sha256": "a" * 64})
+    caller, listener = socket.socketpair()
+    with caller, listener:
+        caller.sendall(protocol.encode(request))
+        assert not server._handle(listener)
+        assert protocol.decode(protocol.read_line(caller, 1)) == {"refused": "version"}
+    for path in (rom, c6):
+        original = path.read_bytes()
+        path.write_bytes(original + b"modified")
+        assert server.ready_answer()["supports"] == [classic]
+        path.write_bytes(original)
+
+    def replace_after_handover(*args):
+        staged = open_run(*args)
+        rom.write_bytes(b"modified during staging")
+        return staged
+
+    open_run = server._run_folder
+    monkeypatch.setattr(server, "_run_folder", replace_after_handover)
+    monkeypatch.setattr(server, "_start", lambda request: pytest.fail("launch after changed ROM"))
+    stage_inputs(volume)
+    request["params"]["sha256"] = c6_support["sha256"]
+    caller, listener = socket.socketpair()
+    with caller, listener:
+        caller.sendall(protocol.encode(request))
+        assert not server._handle(listener)
+        assert protocol.decode(protocol.read_line(caller, 1)) == {"refused": "unavailable"}
+    assert not stub.pidfile.exists()
+
+
 def test_run_without_staged_inputs_is_invalid(service, volume):
     service()
     assert ask(volume, run_request()) == {"refused": "invalid"}

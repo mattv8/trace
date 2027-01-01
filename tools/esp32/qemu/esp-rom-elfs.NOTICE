@@ -1,0 +1,10 @@
+esp32c6_rev0_rom.elf, from Espressif's esp-rom-elfs release 20260528.
+
+Copyright (c) 2015-2022 Espressif Systems (Shanghai) Co. Ltd.
+The ELF is distributed unmodified under the Apache License, Version 2.0.
+See esp-rom-elfs.LICENSE for the terms and source.lock for provenance.
+
+Third-party library notices accompany the license in
+esp-rom-elfs.COPYRIGHT.rst and esp-rom-elfs.COPYING.NEWLIB.
+Espressif's current list is maintained at:
+https://docs.espressif.com/projects/esp-idf/en/latest/esp32/COPYRIGHT.html#rom-source-code-copyrights

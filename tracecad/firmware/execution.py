@@ -24,6 +24,7 @@ from typing import BinaryIO, Protocol
 
 from tracecad.esp32.emulator import Launch, arguments
 from tracecad.firmware import emulator_service, kisi, seats
+from tracecad.firmware.emulator_service import C6, EMULATOR
 from tracecad.firmware.models import QUALIFICATION_SECONDS
 from tracecad.sim.allowance import TICK_S, Allowance, Course, Ended, Reached
 from tracecad.sim.host import machine_cores, memory_bytes
@@ -156,37 +157,43 @@ def local_places() -> tuple[Place, ...]:
     return places([Path()] * max(1, min(_MOST_LOCAL_PLACES, memory_bytes() >> 30)))
 
 
-def valid_command(command: object) -> bool:
+def valid_command(command: object, *, profile: str = EMULATOR) -> bool:
     """A GPIO control line the emulator may receive; the service applies the same rule."""
-    if not isinstance(command, bytes) or _COMMAND.fullmatch(command) is None:
+    if profile != EMULATOR or not isinstance(command, bytes) or _COMMAND.fullmatch(command) is None:
         return False
     kind, gpio, value = command.split()
     return int(gpio) <= 39 and (kind != b"A" or int(value) <= 3300)
 
 
 def qemu_arguments(root: str, end_ns: int, *, realtime: bool = False, faults: str | None = None,
-                   clock: str | None = None) -> list[str]:
+                   clock: str | None = None, profile: str = EMULATOR) -> list[str]:
     """QEMU arguments for a run whose files are under `root`, as the process sees them. It shows its chip time in `clock`."""
-    qemu = arguments(Launch(workdir=Path(root), end_ns=end_ns, faults=faults), root)
+    machine = emulator_service.machine(profile)
+    if profile == C6 and realtime:
+        raise ValueError("unsupported ESP32-C6 realtime run")
+    if clock not in (None, f"{root}/{CLOCK}", f"/tmp/{CLOCK}"):
+        raise ValueError("invalid clock path")
+    qemu = arguments(Launch(workdir=Path(root), end_ns=end_ns, faults=faults), root, machine_name=machine)
     if realtime:
         qemu[qemu.index("-icount") + 1] = "shift=3,align=off,sleep=on"
     return qemu + [
-        "-global", "driver=esp32.gpio,property=lab-script,value=" + f"{root}/lab.script",
+        "-global", f"driver={machine}.gpio,property=lab-script,value={root}/lab.script",
         "-chardev", f"file,id=lab-events,path={root}/lab.events",
-        "-global", "driver=esp32.gpio,property=lab-events,value=lab-events",
+        "-global", f"driver={machine}.gpio,property=lab-events,value=lab-events",
         "-chardev", "stdio,id=lab-control,signal=off",
-        "-global", "driver=esp32.gpio,property=lab-control,value=lab-control",
-        *(["-global", f"driver=esp32.gpio,property=lab-clock,value={clock}"] if clock else []),
+        "-global", f"driver={machine}.gpio,property=lab-control,value=lab-control",
+        *(["-global", f"driver={machine}.gpio,property=lab-clock,value={clock}"] if clock else []),
         *(["-global", "driver=esp32.gpio,property=lab-live-analog,value=on"] if realtime else []),
     ]
 
 
-def user_arguments(root: str, end_ns: int, *, realtime: bool = False, clock: str | None = None) -> list[str]:
+def user_arguments(root: str, end_ns: int, *, realtime: bool = False, clock: str | None = None,
+                   profile: str = EMULATOR) -> list[str]:
     """QEMU arguments for a run of a user, which may last longer and shows its chip time in the file `clock`."""
     if type(end_ns) is not int or not 1 <= end_ns <= emulator_service.LONGEST_NS:
         raise ValueError("end_ns out of range")
-    qemu = qemu_arguments(root, 1, realtime=realtime, clock=clock)
-    qemu[qemu.index("-machine") + 1] = f"esp32,trace-end-ns={end_ns}"
+    qemu = qemu_arguments(root, 1, realtime=realtime, clock=clock, profile=profile)
+    qemu[qemu.index("-machine") + 1] = f"{emulator_service.machine(profile)},trace-end-ns={end_ns}"
     return qemu
 
 
@@ -414,9 +421,9 @@ class _Commands:
         self.stopped.set()
 
 
-def _checked(commands: list[bytes], pending: bytearray) -> None:
+def _checked(commands: list[bytes], pending: bytearray, profile: str = EMULATOR) -> None:
     for command in commands:
-        if not valid_command(command):
+        if not valid_command(command, profile=profile):
             raise ValueError("invalid control command")
         pending.extend(command)
         if len(pending) > _COMMAND_LIMIT:
@@ -465,7 +472,9 @@ class _Control:
 class _Attendance:
     """Stays with a user's run from its acceptance to its end: hands on its turns and commands, and says how far it is."""
 
-    def __init__(self, stage: RunFiles, end_ns: int, allowance: EmulatorAllowance, engine: str, *, realtime: bool):
+    def __init__(self, stage: RunFiles, end_ns: int, allowance: EmulatorAllowance, engine: str, *, realtime: bool,
+                 profile: str = EMULATOR):
+        self._profile = profile
         self.course = Course(allowance)
         self._engine = engine
         self._allowance = allowance
@@ -522,28 +531,27 @@ class _Attendance:
             self._works, self._awaits_standstill = works, not works
             self._pauses += not works
 
-    @staticmethod
-    def _hand_on(commands, control: _Control) -> None:
+    def _hand_on(self, commands, control: _Control) -> None:
         if commands is STOP:
             raise ValueError("invalid control commands")
         lines = bytearray()
-        _checked(commands, lines)
+        _checked(commands, lines, self._profile)
         if lines:
             control.send(bytes(lines))
 
 
-def _supervise(process, stage: RunFolder, diagnostics, pump: Callable[[], list[bytes]]) -> int:
+def _supervise(process, stage: RunFolder, diagnostics, pump: Callable[[], list[bytes]], profile: str) -> int:
     deadline = time.monotonic() + _WALL_SECONDS
     pending = bytearray()
     commands = _Commands(pump)
     try:
         os.set_blocking(process.stdin.fileno(), False)
-        return _supervise_loop(process, stage, diagnostics, deadline, pending, commands)
+        return _supervise_loop(process, stage, diagnostics, deadline, pending, commands, profile)
     finally:
         commands.close()
 
 
-def _supervise_loop(process, stage, diagnostics, deadline, pending, commands):
+def _supervise_loop(process, stage, diagnostics, deadline, pending, commands, profile):
     while True:
         if time.monotonic() >= deadline:
             raise ValueError("QEMU wall timeout")
@@ -557,7 +565,7 @@ def _supervise_loop(process, stage, diagnostics, deadline, pending, commands):
         ready = commands.take()
         if ready is STOP:
             return STOP
-        _checked(ready, pending)
+        _checked(ready, pending, profile)
         if pending:
             try:
                 count = os.write(process.stdin.fileno(), pending)
@@ -590,25 +598,47 @@ def _container(root: Path, run_id: str, store_label: str, cidfile: Path, limits:
     ]
 
 
+# Both trusted images carry the same files under different prefixes. Only these
+# constants enter the script; QEMU options stay in positional arguments.
+_VERIFY_C6 = f"""
+prefix=/opt/qemu
+if [ ! -d "$prefix" ]; then prefix=/usr/local; fi
+binary=$prefix/bin/{emulator_service.C6_BINARY}
+rom=$prefix/share/qemu/{emulator_service.C6_ROM}
+for file in "$binary" "$binary.sha256" "$rom"; do
+    [ -f "$file" ] && [ ! -L "$file" ] || exit 1
+done
+[ -x "$binary" ] || exit 1
+actual=$(sha256sum "$binary") || exit 1
+[ "$actual" = "$(cat "$binary.sha256")  $binary" ] || exit 1
+actual=$(sha256sum "$rom") || exit 1
+[ "$actual" = "{emulator_service.C6_ROM_SHA256}  $rom" ] || exit 1
+set -- "$binary" -bios "$rom" "$@"
+"""
+
+
 def _command(root: Path, image: str, end_ns: int, run_id: str, store_label: str, cidfile: Path,
-             *, realtime: bool = False, faults: str | None = None) -> list[str]:
+             *, realtime: bool = False, faults: str | None = None, profile: str = EMULATOR) -> list[str]:
     """It shows its chip time, but not to a sleeping chip, which would then wait in short steps, and not beside faults."""
     limits = ["--ulimit", f"fsize={OUTPUT_LIMIT}:{OUTPUT_LIMIT}"]
     clock = f"/work/{CLOCK}" if faults is None and not realtime else None
+    program = ["sh", "-c", _VERIFY_C6 + 'exec "$@"', "verify"] if profile == C6 else ["qemu-system-xtensa"]
     return [
         *_container(root, run_id, store_label, cidfile, limits), "timeout",
-        image, "--foreground", "-k", "5", str(_WALL_SECONDS + 10), "qemu-system-xtensa",
-        *qemu_arguments("/work", end_ns, realtime=realtime, faults=faults, clock=clock),
+        image, "--foreground", "-k", "5", str(_WALL_SECONDS + 10), *program,
+        *qemu_arguments("/work", end_ns, realtime=realtime, faults=faults, clock=clock, profile=profile),
     ]
 
 
 def _user_command(root: Path, image: str, end_ns: int, run_id: str, store_label: str, cidfile: Path,
-                  *, realtime: bool = False) -> list[str]:
+                  *, realtime: bool = False, profile: str = EMULATOR) -> list[str]:
     """The guard is handed over as text, because the image may be the emulator alone."""
+    guard = _GUARD.read_text(encoding="ascii")
+    launch = [_VERIFY_C6 + guard, "guard"] if profile == C6 else [guard, "guard", "qemu-system-xtensa"]
     return [
         *_container(root, run_id, store_label, cidfile), "sh",
-        image, "-c", _GUARD.read_text(encoding="ascii"), "guard", "qemu-system-xtensa",
-        *user_arguments("/work", end_ns, realtime=realtime, clock=f"/tmp/{CLOCK}"),
+        image, "-c", *launch,
+        *user_arguments("/work", end_ns, realtime=realtime, clock=f"/tmp/{CLOCK}", profile=profile),
     ]
 
 
@@ -616,8 +646,8 @@ def _longest(allowance: EmulatorAllowance | None) -> int:
     return emulator_service.END_NS_LIMIT if allowance is None else emulator_service.LONGEST_NS
 
 
-def _evidence_status(process, stage: RunFolder, diagnostics, pump, end_ns: int):
-    status = _supervise(process, stage, diagnostics, pump)
+def _evidence_status(process, stage: RunFolder, diagnostics, pump, end_ns: int, profile: str):
+    status = _supervise(process, stage, diagnostics, pump, profile)
     if status is not STOP:
         if status and _has_hit_output_limit(status, stage):
             raise ValueError(_OUTPUT_LIMIT_EXCEEDED)
@@ -711,10 +741,22 @@ class DockerBackend:
         """Containers are told apart by their store, so nobody has to keep a place."""
         return True
 
-    def ready(self) -> bool:
+    def ready(self, *, profile: str = EMULATOR) -> bool:
         try:
-            _resolve(self.image, _environment())
-        except ValueError:
+            emulator_service.machine(profile)
+            env = _environment()
+            identity = _resolve(self.image, env)
+            if profile == C6:
+                result = subprocess.run(
+                    ["docker", "run", "--rm", "--pull", "never", "--network", "none", "--read-only",
+                     "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "512m",
+                     "--pids-limit", "128", "--cpus", "2", "--user", f"{os.getuid()}:{os.getgid()}",
+                     "--entrypoint", "timeout", identity, "5", "sh", "-c", _VERIFY_C6],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=_DOCKER_SECONDS, env=env, check=False,
+                )
+                return result.returncode == 0
+        except (ValueError, OSError, subprocess.SubprocessError):
             return False
         return True
 
@@ -724,8 +766,10 @@ class DockerBackend:
         yield marker
 
     def execute(self, run_id: str, stage: RunFolder, end_ns: int, pump: Callable[[], list[bytes]],
-                *, realtime: bool = False, faults: str | None = None, allowance: EmulatorAllowance | None = None) -> str:
+                *, realtime: bool = False, faults: str | None = None, allowance: EmulatorAllowance | None = None,
+                profile: str = EMULATOR) -> str:
         """Run one QEMU process, with at most one scheduled fault, and return its immutable Docker image ID."""
+        emulator_service.machine(profile)
         if allowance is not None and faults is not None:
             raise ValueError("scheduled faults are for evidence")
         _check_parameters(run_id, end_ns, pump, _longest(allowance))
@@ -738,18 +782,19 @@ class DockerBackend:
             cidfile = Path(temporary) / "cid"
             if allowance is None:
                 command = _command(stage.path, identity, end_ns, run_id, self.store_label, cidfile, realtime=realtime,
-                                   faults=faults)
+                                   faults=faults, profile=profile)
             else:
-                command = _user_command(stage.path, identity, end_ns, run_id, self.store_label, cidfile, realtime=realtime)
+                command = _user_command(stage.path, identity, end_ns, run_id, self.store_label, cidfile,
+                                        realtime=realtime, profile=profile)
             try:
                 try:
                     process = subprocess.Popen(
                         command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=diagnostics, env=env,
                     )
                     if allowance is None:
-                        status = _evidence_status(process, stage, diagnostics, pump, end_ns)
+                        status = _evidence_status(process, stage, diagnostics, pump, end_ns, profile)
                     else:
-                        attendance = _Attendance(stage, end_ns, allowance, identity, realtime=realtime)
+                        attendance = _Attendance(stage, end_ns, allowance, identity, realtime=realtime, profile=profile)
                         try:
                             status = _user_status(process, stage, diagnostics, pump, end_ns, attendance)
                         except Ended as ended:
@@ -878,8 +923,9 @@ _ENDED_BY = {"memory": "MEMORY", "output-limit": "OUTPUT"}
 class _Exchange:
     """How far one run got with the service: whether anything was sent, and its connection."""
 
-    def __init__(self, stage: RunFiles):
+    def __init__(self, stage: RunFiles, profile: str = EMULATOR):
         self.stage = stage
+        self.profile = profile
         self.sent = False
         self.connection = None
 
@@ -1077,7 +1123,7 @@ def _reason(answer: dict) -> str | None:
 
 
 def _service_run(connection: socket.socket, stage: RunFiles, pump: Callable[[], list[bytes]],
-                 buffer: bytearray) -> dict:
+                 buffer: bytearray, profile: str = EMULATOR) -> dict:
     """Send control lines and wait for the service's one answer, within the wall limit."""
     commands = _Commands(pump)
     pending = bytearray()
@@ -1091,7 +1137,7 @@ def _service_run(connection: socket.socket, stage: RunFiles, pump: Callable[[], 
             ready = commands.take()
             if ready is STOP:
                 return STOP
-            _checked(ready, pending)
+            _checked(ready, pending, profile)
             if pending:
                 try:
                     del pending[:connection.send(pending)]
@@ -1334,27 +1380,33 @@ class ServiceBackend:
             state.connection.close()
         self._unmark()
 
-    def ready(self) -> bool:
+    def ready(self, *, profile: str = EMULATOR) -> bool:
         try:
             if not self.hold() or self._blocked():
                 return False
             # A run may be taken while kisi works: it then waits in `stage` and is the next to start.
             self._ready_while_lent = self._lent()
-            return self._ready_while_lent or self.idle()
+            if self._ready_while_lent:
+                return profile == EMULATOR
+            return self.idle(profile=profile)
         except (OSError, ValueError):
             return False
 
-    def idle(self) -> bool:
+    def _identity(self, profile: str) -> str:
+        emulator_service.machine(profile)
+        return emulator_service.c6_digest(self.binary) if profile == C6 else self.own_digest()
+
+    def idle(self, *, profile: str = EMULATOR) -> bool:
         """Whether the service answers, runs this image's emulator, and has nothing to do."""
         try:
-            digest = self.own_digest()
+            digest = self._identity(profile)
             with self._connect(_PING_SECONDS) as connection:
                 connection.sendall(emulator_service.encode({"schema": emulator_service.SCHEMA, "ping": True}))
                 answer = emulator_service.decode(emulator_service.read_line(connection, _PING_SECONDS))
         except (OSError, ValueError):
             return False
         supports = answer.get("supports")
-        expected = {"emulator": emulator_service.EMULATOR, "chip": emulator_service.CHIP, "sha256": digest}
+        expected = {"emulator": profile, "chip": emulator_service.machine(profile), "sha256": digest}
         return (set(answer) == {"ready", "supports"} and answer["ready"] is True
                 and type(supports) is list and expected in supports)
 
@@ -1391,8 +1443,10 @@ class ServiceBackend:
 
     def _accepted(self, run_id: str, params: dict, digest: str, state: _Exchange,
                   before_retry: Callable[[], object] = lambda: None) -> bytearray:
-        request = {"schema": emulator_service.SCHEMA, "run": run_id, "emulator": emulator_service.EMULATOR,
-                   "chip": emulator_service.CHIP, "params": params}
+        if state.profile == C6:
+            params = {**params, "sha256": digest}
+        request = {"schema": emulator_service.SCHEMA, "run": run_id, "emulator": state.profile,
+                   "chip": emulator_service.machine(state.profile), "params": params}
         deadline = time.monotonic() + _BUSY_SECONDS
         while True:
             self._mark()
@@ -1417,10 +1471,15 @@ class ServiceBackend:
         """Between the request and its answer. Nothing to do here: the files lie on the volume that both share."""
 
     def execute(self, run_id: str, stage: RunFiles, end_ns: int, pump: Callable[[], list[bytes]],
-                *, realtime: bool = False, allowance: EmulatorAllowance | None = None, peer: dict | None = None) -> str:
+                *, realtime: bool = False, allowance: EmulatorAllowance | None = None, peer: dict | None = None,
+                profile: str = EMULATOR) -> str:
         """Run one QEMU process in the service; return its binary's identity when the run is complete."""
         _check_parameters(run_id, end_ns, pump, _longest(allowance))
+        if profile == C6 and realtime:
+            raise ValueError("unsupported ESP32-C6 realtime run")
         if peer is not None:
+            if profile != EMULATOR:
+                raise ValueError("invalid peer mode")
             from tracecad.firmware.network_link import make_peer
 
             make_peer(peer)
@@ -1429,21 +1488,21 @@ class ServiceBackend:
         if not isinstance(stage, self._stage_type):
             raise ValueError("invalid stage")  # noqa: TRY004 - public error contract
         try:
-            digest = self.own_digest()
+            digest = self._identity(profile)
             self._mark()
         except OSError as error:
             raise ValueError("QEMU execution failed") from error
         params = {"end_ns": end_ns, **({"realtime": True} if realtime else {})}
         if peer is not None:
             params["peer"] = dict(peer)
-        state = _Exchange(stage)
+        state = _Exchange(stage, profile)
         try:
             stage.publish()
             if allowance is None:
                 buffer = self._accepted(run_id, params, digest, state)
-                answer = _service_run(state.connection, stage, pump, buffer)
+                answer = _service_run(state.connection, stage, pump, buffer, profile)
             else:
-                attendance = _Attendance(stage, end_ns, allowance, "emulator:" + digest, realtime=realtime)
+                attendance = _Attendance(stage, end_ns, allowance, "emulator:" + digest, realtime=realtime, profile=profile)
                 attendance.course.tick()
                 buffer = self._accepted(run_id, {**params, "allowance": True}, digest, state, attendance.course.tick)
                 answer = _attended_run(state.connection, pump, buffer, attendance)
@@ -1548,9 +1607,11 @@ class SeatBackend(ServiceBackend):
         return state.stage.hand_over(state.connection, emulator_service.run_files(INPUTS, OUTPUTS), look)
 
     def execute(self, run_id: str, stage: RunFiles, end_ns: int, pump: Callable[[], list[bytes]],
-                *, realtime: bool = False, allowance: EmulatorAllowance | None = None, peer: dict | None = None) -> str:
+                *, realtime: bool = False, allowance: EmulatorAllowance | None = None, peer: dict | None = None,
+                profile: str = EMULATOR) -> str:
         """As with a volume, but a run is complete only when its container has confirmed the end."""
-        engine = super().execute(run_id, stage, end_ns, pump, realtime=realtime, allowance=allowance, peer=peer)
+        engine = super().execute(run_id, stage, end_ns, pump, realtime=realtime, allowance=allowance, peer=peer,
+                                 profile=profile)
         self._check_clean()
         return engine
 

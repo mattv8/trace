@@ -8,6 +8,7 @@ from tracecad.engine import NonProgrammable, source_url
 from tracecad.parts.fixed_function import fixed_function, names_other_part
 from tracecad.parts.kicad import KICAD, Library
 from tracecad.parts.models import SourceError
+from tracecad.project_footprints import ProjectFootprint
 
 _WROOM_PADS = {
     "36": "4", "39": "5", "34": "6", "35": "7", "32": "8", "33": "9", "25": "10",
@@ -25,6 +26,9 @@ _NINA_W106_PADS = {
     "1": "22", "3": "23", "4": "24", "2": "25", "0": "27", "5": "28",
     "18": "29", "14": "31", "15": "32", "35": "34", "13": "35", "12": "36",
 }
+
+_C6_MPN = "ESP32-C6-MINI-1-N4"
+_C6_FOOTPRINT = "RF_Module:ESP32-C6-MINI-1"
 
 EMULATOR_PARTS = {
     "ESP32-MINI-1-N4": {
@@ -75,14 +79,40 @@ EMULATOR_PARTS = {
         for code, size, version in (("00B", 4, "-01"), ("10B", 8, "-00"))
         for revision in ("", version)
     },
+    _C6_MPN: {
+        "target": "esp32-c6-mini-1-n4",
+        "emulator": "qemu-esp32c6",
+        "chip": "esp32c6",
+        "flash_bytes": 4 * 1024 * 1024,
+        "package": "esp32c6fh4",
+        # Espressif ESP32-C6-MINI-1 & MINI-1U datasheet, Table 3-1.
+        "pads": {
+            "0": "12", "1": "13", "2": "5", "3": "6", "4": "9", "5": "10",
+            "6": "15", "7": "16", "8": "22", "9": "23", "12": "17", "13": "18",
+            "14": "19", "15": "20", "16": "31", "17": "30", "18": "24", "19": "25",
+            "20": "26", "21": "27", "22": "28", "23": "29",
+        },
+    },
 }
-SUPPORTED_TARGETS = tuple(dict.fromkeys(part["target"] for part in EMULATOR_PARTS.values()))
+_TARGET_MODULES = {part["target"]: part for part in EMULATOR_PARTS.values()}
+SUPPORTED_TARGETS = tuple(_TARGET_MODULES)
 
 
 def target_module(target: str) -> dict | None:
     """Return the flash size and eFuse package for a target."""
-    part = next((part for part in EMULATOR_PARTS.values() if part["target"] == target), None)
+    part = _TARGET_MODULES.get(target)
     return {key: part[key] for key in ("flash_bytes", "package")} if part else None
+
+
+def target_emulator(target: str) -> str | None:
+    """Return the reviewed emulator profile for a target, if there is one."""
+    part = _TARGET_MODULES.get(target)
+    return part["emulator"] if part else None
+
+
+def is_classic_esp32_target(target: str) -> bool:
+    """Whether the target has a reviewed classic ESP32 emulator profile."""
+    return target_emulator(target) == "qemu-esp32"
 
 
 def _wroom_family(identity: str) -> str | None:
@@ -103,10 +133,14 @@ def _is_nina_w106(identity: str) -> bool:
     return _nina_family(identity) is not None
 
 
+def _is_c6_mini(identity: str) -> bool:
+    return bool(re.match(r"ESP32-C6-MINI-1U?(?:-|$)", identity))
+
+
 def is_recognised_module(component: dict) -> bool:
     """Whether either identity names a recognised emulator part or module."""
     identities = ((component.get(key) or "").strip().upper() for key in ("mpn", "value"))
-    return any(identity in EMULATOR_PARTS or _is_wroom(identity) or _is_nina_w106(identity)
+    return any(identity in EMULATOR_PARTS or _is_wroom(identity) or _is_nina_w106(identity) or _is_c6_mini(identity)
                for identity in identities)
 
 
@@ -143,6 +177,27 @@ def non_programmable(design: dict) -> list[dict]:
     )
 
 
+def _c6_footprint_issue(design: dict, footprint: str, reviewed_pads: dict) -> str | None:
+    if footprint == _C6_FOOTPRINT:
+        return None
+    library, _, identifier = footprint.partition(":")
+    if library != "Project":
+        return f"Use the reviewed {_C6_FOOTPRINT} footprint or a sourced Project footprint"
+    definition = (design.get("project_footprints") or {}).get(identifier)
+    try:
+        project_footprint = ProjectFootprint.model_validate(definition)
+    except ValidationError:
+        return f"Project footprint {identifier} has no valid definition"
+    try:
+        source_url(project_footprint.source)
+    except ValueError:
+        return f"Project footprint {identifier} requires an HTTPS datasheet or catalog source"
+    missing = set(reviewed_pads.values()) - {pad.number for pad in project_footprint.pads}
+    if missing:
+        return f"Project footprint {identifier} is missing reviewed GPIO pads: {', '.join(sorted(missing, key=int))}"
+    return None
+
+
 def inventory(design: dict) -> list[dict]:
     """Return sorted programmable and unclassified ICs, with blocking issues."""
     rows = []
@@ -161,10 +216,13 @@ def inventory(design: dict) -> list[dict]:
         classification_issue = _classification_issue(component) if classification is not None else None
         if classification is not None and classification_issue is None:
             continue
-        library = component.get("footprint", "").partition(":")[0]
+        footprint = component.get("footprint", "")
+        library = footprint.partition(":")[0]
+        value = (component.get("value") or "").strip().upper()
+        c6_identity = _is_c6_mini(identity) or _is_c6_mini(value)
         chip_package = (library.lower().startswith("package_")
                         and not re.fullmatch(r"[QD][0-9]+", ref.upper()))
-        if (classification is None and metadata is None and known_target is None and not family
+        if (classification is None and metadata is None and known_target is None and not family and not c6_identity
                 and not ref.upper().startswith(("U", "IC"))
                 and "module" not in library.lower() and not chip_package):
             continue
@@ -173,11 +231,15 @@ def inventory(design: dict) -> list[dict]:
         issues = []
         if classification_issue:
             issues.append(classification_issue)
+        elif _is_c6_mini(value) and not _is_c6_mini(identity):
+            issues.append("MCU value conflicts with component MPN")
         elif metadata is None and psram:
             issues.append("This module has PSRAM, which the emulator does not model")
         elif metadata is None and family and known_part is None:
             example = f"{family}-00B" if _is_nina_w106(identity) else f"{family}-N8"
             issues.append(f"Use the full ordering code, such as {example}, so that flash and PSRAM are known")
+        elif metadata is None and c6_identity and known_part is None:
+            issues.append(f"Only the exact {_C6_MPN} ordering code has reviewed emulator support")
         elif metadata is None and known_target is None:
             issues.append("Look up the part in the manufacturer's datasheet or a supplier or KiCad catalog, "
                           "then declare mcu or non_programmable with mpn, reason and source")
@@ -197,6 +259,14 @@ def inventory(design: dict) -> list[dict]:
         if target in SUPPORTED_TARGETS and target != known_target:
             issues.append("Component identity and target lack a reviewed mapping")
         reviewed_pads = known_part["pads"] if known_part and target == known_target else {}
+        if identity == _C6_MPN and target == known_target:
+            if metadata is None and not (component.get("mpn") or "").strip():
+                issues.append(f"Exact MCU MPN {_C6_MPN} is required")
+            if value not in {_C6_MPN, "ESP32-C6-MINI-1"} and is_recognised_module({"value": value}):
+                issues.append("MCU value conflicts with the reviewed component identity")
+            footprint_issue = _c6_footprint_issue(design, footprint, reviewed_pads)
+            if footprint_issue:
+                issues.append(footprint_issue)
         pads = metadata.get("pads", {}) if metadata is not None else reviewed_pads
         if metadata is not None and not pads:
             issues.append("MCU pad mapping is empty")
@@ -215,7 +285,7 @@ def inventory(design: dict) -> list[dict]:
                 pins[gpio] = net
             elif metadata is not None:
                 issues.append(f"GPIO {gpio} pad {pad} is not connected")
-        if not pins and not (family and known_part is None and metadata is None):
+        if not pins and not ((family or c6_identity) and known_part is None and metadata is None):
             issues.append("No reviewed GPIO pads are connected")
         required = set(metadata.get("required", [])) if metadata is not None else set()
         if not required:

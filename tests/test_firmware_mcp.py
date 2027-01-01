@@ -75,6 +75,26 @@ def test_firmware_registry_and_local_calls(tmp_path):
     assert revision
 
 
+def test_c6_mcp_advertises_target_limits_and_builds_at_zero(tmp_path):
+    from test_firmware_uploads import C6_MPN, assembled, esp_build, esp_design, sha256
+
+    store = Store(tmp_path)
+    revision = store.save(esp_design("c6", C6_MPN), None)["revision"]
+    server = create_server(store)
+    build = esp_build(13)
+    result = call(server, "firmware_build", name="c6", expected=revision, ref="U1",
+                  **{f"{part}_b64": base64.b64encode(data).decode() for part, data in build.items()})
+    assert result["image"] == sha256(assembled(build, bootloader_offset=0))
+    caps = call(server, "firmware_capabilities", name="c6")
+    profile = caps["profiles"][result["target"]]
+    assert profile["emulator"] == "qemu-esp32c6"
+    assert profile["bootloader_offset"] == 0 and profile["bootloader_limit"] == 32768
+    assert not profile["live"] and not profile["uart_input"]
+    assert profile["interactive"] is False
+    assert caps["profiles"]["esp32-mini-1-n4"]["interactive"] is True
+    assert "coupling" in profile["limitations"] and "RF" in profile["limitations"]
+
+
 def test_non_programmable_schema_edit_restore_and_capabilities(tmp_path):
     store = Store(tmp_path)
     server = create_server(store)

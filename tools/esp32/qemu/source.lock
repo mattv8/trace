@@ -19,5 +19,14 @@
     "url": "https://gitlab.com/qemu-project/berkeley-testfloat-3/-/archive/e7af9751d9f9fd3b47911f51a5cfd08af256a9ab/berkeley-testfloat-3-e7af9751d9f9fd3b47911f51a5cfd08af256a9ab.tar.gz",
     "commit": "e7af9751d9f9fd3b47911f51a5cfd08af256a9ab",
     "sha256": "e7a09d51dc7e96cb8422c919c85fc3833d4f788567638c9162ef5cd7db59b1df"
+  },
+  "esp-rom-elfs": {
+    "url": "https://github.com/espressif/esp-rom-elfs/releases/download/20260528/esp-rom-elfs-20260528.tar.gz",
+    "commit": "37b4a88f50e151f1b9e0d6c5409471035ea0ea37",
+    "sha256": "caa463d3cbef2430a5a35847c1d9f2f152403b17a802050927ff60c8da54fe46",
+    "member": "esp32c6_rev0_rom.elf",
+    "member_sha256": "788e1d38724aeb8fd974fa10c4a7b089c02627d35342ce84b9e0b12b239f3551",
+    "license_url": "https://raw.githubusercontent.com/espressif/esp-rom-elfs/37b4a88f50e151f1b9e0d6c5409471035ea0ea37/LICENSE",
+    "license_sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
   }
 }

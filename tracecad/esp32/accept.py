@@ -21,7 +21,7 @@ from tracecad import evidence, pintrace
 from tracecad.engine import Record
 from tracecad.esp32 import emulator, flash, runs, scenarios, tap
 from tracecad.esp32 import record as records
-from tracecad.firmware.inventory import esp32_with_pins
+from tracecad.firmware.inventory import esp32_with_pins, is_classic_esp32_target
 from tracecad.store import Store
 
 CONTROLLER_SOURCES = records.CONTROLLER_SOURCES
@@ -180,10 +180,10 @@ def require_esp32(store: Store, project: str, *, profile=None) -> None:
         supported = esp32_with_pins(design, relay_pins)
     except (KeyError, TypeError, ValueError):
         raise ValueError("project cannot be read") from None
-    if supported is None:
+    if supported is None or not is_classic_esp32_target(supported["target"]):
         pins = (str(relay_pins[0]) if len(relay_pins) == 1
                 else f"{', '.join(str(gpio) for gpio in relay_pins[:-1])} and {relay_pins[-1]}")
-        raise ValueError(f"the project needs one supported ESP32 with GPIO {pins} connected")
+        raise ValueError(f"the project needs one supported classic ESP32 with GPIO {pins} connected")
 
 
 def runtime_for(image: str, docker: str) -> emulator.Runtime:

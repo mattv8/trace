@@ -22,10 +22,13 @@ from urllib.parse import quote
 
 from tracecad import lab_runs
 from tracecad.esp32.flash import (
-    BOOTLOADER_OFFSET,
+    ESP32C6_PROFILE,
     PARTITION_TABLE_LIMIT,
     PARTITIONS_OFFSET,
     assemble,
+    bootloader_limit,
+    bootloader_offset,
+    validate_image,
 )
 from tracecad.firmware import human_io, presence, runs
 from tracecad.firmware.chips import chip_overview, with_statements
@@ -34,8 +37,10 @@ from tracecad.firmware.inventory import (
     SUPPORTED_TARGETS,
     chips_to_qualify,
     inventory,
+    is_classic_esp32_target,
     is_microcontroller,
     non_programmable,
+    target_emulator,
     target_module,
 )
 from tracecad.firmware.ledger import (
@@ -47,12 +52,14 @@ from tracecad.firmware.ledger import (
     Ledger,
     Reader,
     _validate_scenario_notes,
+    accepts_commands,
     interactive,
     stage_image_transfer,
 )
 from tracecad.firmware.live import LiveStore
 from tracecad.firmware.live_view import LiveView
 from tracecad.firmware.models import (
+    C6_LIMITATIONS,
     LONGEST_NS,
     QUALIFICATION_NS,
     Scenario,
@@ -177,14 +184,18 @@ def _open_regular(path: Path):
     return os.fdopen(fd, "rb")
 
 
-def _verify_regular_image(path: Path, expected_size: int, expected_sha256: str) -> tuple[tuple[int, int], bool] | None:
+def _verify_regular_image(path: Path, expected_size: int, expected_sha256: str, *,
+                          profile: str | None = None) -> tuple[tuple[int, int], bool] | None:
     """The inode of a stored image and whether it is read-only, or None if it is not exactly this image."""
     try:
         with _open_regular(path) as source:
             info = os.fstat(source.fileno())
             if info.st_size != expected_size or hashlib.file_digest(source, "sha256").hexdigest() != expected_sha256:
                 return None
-    except OSError:
+            if profile:
+                source.seek(0)
+                validate_image(source.read(expected_size), profile=profile)
+    except (OSError, ValueError):
         return None
     return (info.st_dev, info.st_ino), not info.st_mode & 0o222
 
@@ -241,18 +252,26 @@ def _require_supported(mcu: dict) -> None:
         raise Refusal(code, "unsupported or invalid MCU")
 
 
+def _check_image(target: str, image: bytes) -> None:
+    if profile := target_emulator(target):
+        try:
+            validate_image(image, profile=profile)
+        except ValueError as error:
+            raise Refusal("image-invalid", f"Invalid flash image for {target}") from error
+
+
 def _assemble_build(destination: Path, paths: dict[str, Path], digests: dict[str, str],
-                    flash_bytes: int) -> tuple[str, list[tuple[str, str, int, int]]]:
+                    flash_bytes: int, profile: str) -> tuple[str, list[tuple[str, str, int, int]]]:
     """Write the flash image of a build. Returns its digest and the (part, sha256, offset, size) of its parts."""
     try:
-        built = assemble(destination, *(paths[part] for part in BUILD_PARTS), size=flash_bytes,
+        built = assemble(destination, *(paths[part] for part in BUILD_PARTS), size=flash_bytes, profile=profile,
                          **{f"{part}_sha256": digests[part] for part in BUILD_PARTS})
     except ValueError as error:
         code, message = _BUILD_ERRORS.get(
             str(error), ("build-failed", "The files could not be assembled into a flash image."),
         )
         raise Refusal(code, message) from error
-    offsets = {"bootloader": BOOTLOADER_OFFSET, "partitions": PARTITIONS_OFFSET, "firmware": built.app_offset}
+    offsets = {"bootloader": bootloader_offset(profile), "partitions": PARTITIONS_OFFSET, "firmware": built.app_offset}
     return built.image_sha256, [(part, digests[part], offsets[part], paths[part].stat().st_size) for part in BUILD_PARTS]
 
 
@@ -298,10 +317,10 @@ def _announced_parts(flash, bootloader, partitions, firmware) -> 'tuple[Literal[
     raise Refusal("upload-invalid", "Pass either flash (raw image) or all three of bootloader, partitions, and firmware.")
 
 
-def _check_part_sizes(parts: "dict[str, UploadPartSpec]", flash_bytes: int) -> None:
+def _check_part_sizes(parts: "dict[str, UploadPartSpec]", flash_bytes: int, profile: str) -> None:
     """Refuse parts that no partition table could make room for."""
     table_bytes = parts["partitions"].size
-    if parts["bootloader"].size > PARTITIONS_OFFSET - BOOTLOADER_OFFSET - 1:
+    if parts["bootloader"].size > bootloader_limit(profile):
         raise Refusal("build-too-large", "Bootloader exceeds space before partition table.")
     if table_bytes > min(PARTITION_TABLE_LIMIT, max(0, flash_bytes - PARTITIONS_OFFSET)):
         raise Refusal("build-partition-table", "The partition table is too large for this module's flash size.")
@@ -321,7 +340,8 @@ class _StoredParts:
 class _StoredPartSearch:
     """Looks for the parts of an upload in stored images, for a bounded time. It may miss some, but never fails."""
 
-    def __init__(self, store, projects: list[str]):
+    def __init__(self, store, projects: list[str], profile: str | None):
+        self._profile = profile
         self._store = store
         self._projects = projects[:MAX_DEDUP_PROJECTS]
         self._deadline = time.monotonic() + DEDUP_SCAN_BUDGET_SECONDS
@@ -330,7 +350,8 @@ class _StoredPartSearch:
         from tracecad.firmware.uploads import CachedPartSource
 
         def probe(project: str, root: Path) -> _StoredParts | None:
-            verified = _verify_regular_image(root / "images" / flash.sha256, flash.size, flash.sha256)
+            verified = _verify_regular_image(root / "images" / flash.sha256, flash.size, flash.sha256,
+                                             profile=self._profile)
             if verified is None:
                 return None
             source = CachedPartSource(project, flash.sha256, 0, flash.size, flash.sha256)
@@ -341,8 +362,8 @@ class _StoredPartSearch:
     def build(self, parts: "dict[str, UploadPartSpec]", flash_bytes: int) -> _StoredParts:
         def probe_image(project: str, root: Path) -> _StoredParts | None:
             digests = [parts[part].sha256 for part in BUILD_PARTS]
-            for image in Reader(root).find_assembled_image(*digests, timeout=self._timeout()):
-                verified = _verify_regular_image(root / "images" / image, flash_bytes, image)
+            for image in Reader(root).find_assembled_image(*digests, timeout=self._timeout(), profile=self._profile):
+                verified = _verify_regular_image(root / "images" / image, flash_bytes, image, profile=self._profile)
                 if verified is None:
                     continue
                 sources = {part: self._part(project, root, part, spec, image) for part, spec in parts.items()}
@@ -365,7 +386,7 @@ class _StoredPartSearch:
               image: str | None = None) -> "CachedPartSource | None":
         from tracecad.firmware.uploads import CachedPartSource
 
-        for row in Reader(root).find_build_part(part, spec.sha256, spec.size, timeout=self._timeout()):
+        for row in Reader(root).find_build_part(part, spec.sha256, spec.size, timeout=self._timeout(), profile=self._profile):
             if image is not None and row["image"] != image:
                 continue
             if _extract_and_verify_slice(root, row["image"], row["offset"], spec.size, spec.sha256) is not None:
@@ -461,7 +482,8 @@ def _part_of_image(store, ticket: "UploadTicket", part: str) -> "CachedPartSourc
 
     project, image = ticket.dedup_image_source
     spec = ticket.parts[part]
-    for row in Reader(_ledger_root(store, project)).find_build_part(part, spec.sha256, spec.size):
+    for row in Reader(_ledger_root(store, project)).find_build_part(
+            part, spec.sha256, spec.size, profile=target_emulator(ticket.target)):
         if row["image"] == image:
             return CachedPartSource(project, image, row["offset"], spec.size, spec.sha256)
     raise _source_gone()
@@ -529,9 +551,25 @@ def _iso(value: float | None) -> str | None:
     return None if value is None else datetime.fromtimestamp(value, UTC).isoformat().replace("+00:00", "Z")
 
 
+def c6_presence_root(root: Path) -> Path:
+    """Keep C6 readiness separate, including when a classic-only worker owns this store."""
+    return root / "firmware-workers" / ESP32C6_PROFILE
+
+
+def _profile(target: str, available: bool, c6_available: bool) -> dict:
+    emulator = target_emulator(target)
+    c6 = emulator == ESP32C6_PROFILE
+    return {"emulator": emulator, "available": c6_available if c6 else available,
+            "bootloader_offset": bootloader_offset(emulator), "bootloader_limit": bootloader_limit(emulator),
+            "live": not c6, "interactive": is_classic_esp32_target(target),
+            "uart_input": not c6, "analog": not c6, "feedback": not c6,
+            "limitations": (C6_LIMITATIONS + " GPIO inputs must be scripted. No live mode, feedback, analog input,"
+                            " UART RX or networking.") if c6 else ""}
+
+
 def _injectable(root: Path, run: dict, pins: dict, state: dict | None = None) -> list[int]:
     scenario = run["scenario"]
-    if "network" in scenario or "coupled" in scenario:
+    if not accepts_commands(run) or "network" in scenario or "coupled" in scenario:
         return []
     owned = {pins[str(item["gpio"])] for item in scenario.get("inputs", [])}
     owned.update(pins[str(item["gpio"])] for item in scenario.get("analog") or [])
@@ -544,7 +582,7 @@ def _injectable(root: Path, run: dict, pins: dict, state: dict | None = None) ->
 
 
 def _injectable_analog(root: Path, run: dict, pins: dict, state: dict | None = None) -> list[int]:
-    if run["kind"] != "live":
+    if run["kind"] != "live" or not accepts_commands(run):
         return []
     scenario = run["scenario"]
     if "network" in scenario or "coupled" in scenario:
@@ -610,6 +648,16 @@ class Lab:
     def available(self) -> bool:
         return self.origin == "local" or presence.available(self.store.root, self.origin)
 
+    def _require_runtime(self, mcu: dict, kind: str) -> None:
+        _require_supported(mcu)
+        if target_emulator(mcu["target"]) == ESP32C6_PROFILE:
+            if kind == "live":
+                raise Refusal("unsupported-mode", "ESP32-C6 does not support live mode")
+            if self.origin != "local" and not presence.available(c6_presence_root(self.store.root), self.origin):
+                raise FirmwareUnavailable()
+        elif not self.available():
+            raise FirmwareUnavailable()
+
     def _open_ledger(self, root: Path) -> Ledger:
         try:
             return Ledger(root)
@@ -634,6 +682,16 @@ class Lab:
     def _write(self, name: str, expected: str, capability: str):
         with self._admit(name, expected, capability) as project:
             yield project, self._open_ledger(_ledger_root(self.store, name))
+
+    @contextmanager
+    def _admit_run(self, name: str, expected: str, ref: str, kind: str):
+        """Refuse an offline server before project lookup, and an offline target before ledger creation."""
+        if not self.available() and not presence.available(c6_presence_root(self.store.root), self.origin):
+            raise FirmwareUnavailable()
+        with self._admit(name, expected, "run") as project:
+            mcu = _mcu(project["design"], ref)
+            self._require_runtime(mcu, kind)
+            yield project, mcu, self._open_ledger(_ledger_root(self.store, name))
 
     def capabilities(self, name: str, revision: str | None = None) -> dict:
         from tracecad.identity.scoped_store import ScopedStore
@@ -665,7 +723,10 @@ class Lab:
                 owner_active=row["owner_status"] == "active")}
         times = ledger.run_times([run["id"] for run in runs])
         io_parts = human_io.parts(project["design"], rows)
-        return {"revision": project["revision"], "origin": self.origin, "available": self.available(),
+        available = self.available()
+        c6_available = presence.available(c6_presence_root(self.store.root), self.origin)
+        return {"revision": project["revision"], "origin": self.origin, "available": available,
+                "profiles": {target: _profile(target, available, c6_available) for target in TARGETS},
                 "mcus": rows, "targets": list(TARGETS),
                 "flash": {target: target_module(target)["flash_bytes"] for target in TARGETS},
                 "non_programmable": non_programmable(project["design"]),
@@ -717,6 +778,8 @@ class Lab:
         `conceals_links` reports an image that another project of the owner already holds as if it were new.
         """
         _validate_mcu_and_image(project["design"], ref, mcu, staged.size)
+        with _open_regular(staged.path) as source:
+            _check_image(mcu["target"], source.read(staged.size))
         account = project["account"]
         destination = dest_root / "images" / staged.digest
         metadata_bytes = _assignment_bytes(dest_root)
@@ -793,7 +856,8 @@ class Lab:
 
         with firmware_prepare_context(self.store, name, expected) as (design, account, accessible_projects):
             mcu = _mcu(design, ref)
-            search = _StoredPartSearch(_unwrapped(self.store), accessible_projects)
+            profile = target_emulator(mcu["target"])
+            search = _StoredPartSearch(_unwrapped(self.store), accessible_projects, profile)
             if mode == "raw":
                 flash_bytes = parts["flash"].size
                 _validate_mcu_and_image(design, ref, mcu, flash_bytes)
@@ -801,7 +865,7 @@ class Lab:
             else:
                 _require_supported(mcu)
                 flash_bytes = target_module(mcu["target"])["flash_bytes"]
-                _check_part_sizes(parts, flash_bytes)
+                _check_part_sizes(parts, flash_bytes, profile)
                 stored = search.build(parts, flash_bytes)
             storage = self._check_upload_room(account, name, expected, flash_bytes, stored, parts)
         principal = current()
@@ -908,7 +972,8 @@ class Lab:
             paths[part].write_bytes(data)
         staged = scratch_dir / "flash.assembled"
         digest, build_parts = _assemble_build(
-            staged, paths, {part: ticket.parts[part].sha256 for part in BUILD_PARTS}, ticket.flash_bytes)
+            staged, paths, {part: ticket.parts[part].sha256 for part in BUILD_PARTS}, ticket.flash_bytes,
+            target_emulator(ticket.target))
         return _StagedImage(staged, digest, ticket.flash_bytes, build_parts)
 
     def register(self, name: str, expected: str, ref: str, flash_b64: str) -> dict:
@@ -921,12 +986,13 @@ class Lab:
             mcu = _mcu(project["design"], ref)
             _require_supported(mcu)
             flash_bytes = target_module(mcu["target"])["flash_bytes"]
+            profile = target_emulator(mcu["target"])
             with tempfile.TemporaryDirectory(dir=ledger.root) as directory:
                 root = Path(directory)
                 paths, digests = {}, {}
                 for part, value, limit in zip(
                     BUILD_PARTS, (bootloader_b64, partitions_b64, firmware_b64),
-                    (PARTITIONS_OFFSET - BOOTLOADER_OFFSET, PARTITION_TABLE_LIMIT, MAX_FLASH_BYTES), strict=True,
+                    (bootloader_limit(profile), PARTITION_TABLE_LIMIT, MAX_FLASH_BYTES), strict=True,
                 ):
                     data = _decode(value, limit)
                     paths[part] = root / part
@@ -934,7 +1000,7 @@ class Lab:
                     digests[part] = hashlib.sha256(data).hexdigest()
                     del data
                 image = root / "flash"
-                digest, build_parts = _assemble_build(image, paths, digests, flash_bytes)
+                digest, build_parts = _assemble_build(image, paths, digests, flash_bytes, profile)
                 return _legacy_assignment(self._commit_staged_image(
                     project, ledger.root, ref, mcu, _StagedImage(image, digest, flash_bytes, build_parts), ledger=ledger))
 
@@ -1104,8 +1170,12 @@ class Lab:
         source_path = source_root / "images" / digest
         try:
             source_stat = source_path.lstat()
-            if not stat.S_ISREG(source_stat.st_mode) or len(read_image(source_root, digest)) != flash_bytes:
+            if not stat.S_ISREG(source_stat.st_mode):
                 raise ValueError("invalid source image")
+            source_image = read_image(source_root, digest)
+            if len(source_image) != flash_bytes:
+                raise ValueError("invalid source image")
+            validate_image(source_image, profile=target_emulator(mcu["target"]))
         except (OSError, ValueError) as error:
             raise Refusal("image-gone", "firmware image is no longer stored or invalid") from error
         images = destination_root / "images"
@@ -1215,19 +1285,15 @@ class Lab:
 
     def _session(self, name: str, expected: str, ref: str, kind: str,
                  scenario_for: Callable[[dict, dict, str], dict]) -> dict:
-        if not self.available():
-            raise FirmwareUnavailable()
-        with self._write(name, expected, "run") as (project, ledger):
+        with self._admit_run(name, expected, ref, kind) as (project, mcu, ledger):
             design = project["design"]
-            mcu = _mcu(design, ref)
-            if mcu["issues"] or mcu["target"] not in TARGETS:
-                code = "mcu-unsupported" if mcu["target"] not in TARGETS else "mcu-issues"
-                raise Refusal(code, "unsupported or invalid MCU")
             assignment = ledger.snapshot(expected)["assignments"].get(ref)
             if not assignment or assignment["target"] != mcu["target"]:
                 raise Refusal("no-firmware", "assignment missing")
-            if len(read_image(ledger.root, assignment["image"])) != target_module(mcu["target"])["flash_bytes"]:
+            flash = read_image(ledger.root, assignment["image"])
+            if len(flash) != target_module(mcu["target"])["flash_bytes"]:
                 raise Refusal("flash-size", "invalid ESP32 flash")
+            _check_image(mcu["target"], flash)
             if kind == "live" and ledger.active("live"):
                 raise Conflict("already-on", "a device is already on")
             scenario = scenario_for(design, mcu, assignment["image"])
@@ -1289,13 +1355,7 @@ class Lab:
 
     def run(self, name: str, expected: str, ref: str, scenario_id: str,
             kind: str = "qualification", source_run: str | None = None) -> dict:
-        if not self.available():
-            raise FirmwareUnavailable()
-        with self._write(name, expected, "run") as (project, ledger):
-            mcu = _mcu(project["design"], ref)
-            if mcu["issues"] or mcu["target"] not in TARGETS:
-                code = "mcu-unsupported" if mcu["target"] not in TARGETS else "mcu-issues"
-                raise Refusal(code, "unsupported or invalid MCU")
+        with self._admit_run(name, expected, ref, kind) as (project, mcu, ledger):
             if kind not in ("qualification", "experiment") or (source_run is not None and kind != "experiment"):
                 raise ValueError("a source run requires an experiment")
             design_hash = digest(project["design"])
@@ -1318,8 +1378,10 @@ class Lab:
             validate_scenario(model, mcu)
             if kind == "qualification":
                 check_evidence(model)
-            if len(read_image(ledger.root, image)) != target_module(mcu["target"])["flash_bytes"]:
+            flash = read_image(ledger.root, image)
+            if len(flash) != target_module(mcu["target"])["flash_bytes"]:
                 raise Refusal("flash-size", "invalid ESP32 flash")
+            _check_image(mcu["target"], flash)
             project["account"].admit_run(ledger, source_run)
             with project["account"].publishing(ledger):
                 run_id = project["account"].prepare_run(kind)

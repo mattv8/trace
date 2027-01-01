@@ -191,6 +191,94 @@ def test_assemble_rejects_unknown_flash_size(tmp_path):
         assemble(tmp_path / "out", *paths, size=5 * 1024 * 1024)
 
 
+def esp_image(chip_id, contents=b"\x01\x02\x03\x04"):
+    header = bytearray(24)
+    header[:2] = b"\xe9\x01"
+    struct.pack_into("<H", header, 12, chip_id)
+    segment = struct.pack("<II", 0x40800000, len(contents)) + contents
+    checksum = 0xEF
+    for byte in contents:
+        checksum ^= byte
+    return bytes(header + segment).ljust(47, b"\0") + bytes([checksum])
+
+
+@pytest.mark.parametrize(("profile", "chip_id", "boot_offset"), [
+    ("qemu-esp32c6", 13, 0),
+    ("qemu-esp32", 0, 0x1000),
+])
+def test_flash_assembly_and_raw_validation_for_each_profile(tmp_path, profile, chip_id, boot_offset):
+    paths, contents = inputs(tmp_path, esp_image(chip_id),
+                             table([("app", 0, 0, 0x30000, 0x10000)]),
+                             esp_image(chip_id, b"\x01\x02\x03\x05"))
+    output = tmp_path / "out"
+    assert assemble(output, *paths, profile=profile).app_offset == 0x30000
+    raw = output.read_bytes()
+    flash.validate_image(raw, profile=profile)
+    assert len(raw) == 4 * 1024 * 1024
+    assert raw[boot_offset:boot_offset + len(contents[0])] == contents[0]
+    assert raw[0x30000:0x30000 + len(contents[2])] == contents[2]
+
+
+def test_c6_split_places_app_in_factory_before_ota_with_fresh_otadata(tmp_path):
+    partitions = table([*LAYOUT[:3], ("factory", 0, 0, 0x200000, 0x10000)])
+    paths, _ = inputs(tmp_path, esp_image(13), partitions, esp_image(13))
+    assert assemble(tmp_path / "out", *paths, profile="qemu-esp32c6").app_offset == 0x200000
+
+
+def test_c6_bootloader_may_end_at_partition_table(tmp_path):
+    boot = esp_image(13).ljust(0x8000, b"\xff")
+    paths, _ = inputs(tmp_path, boot=boot, firmware=esp_image(13))
+    output = tmp_path / "out"
+    assemble(output, *paths, profile="qemu-esp32c6")
+    assert output.read_bytes()[:0x8000] == boot
+
+
+@pytest.mark.parametrize(("profile", "boot_chip", "app_chip"), [
+    ("qemu-esp32c6", 0, 13),
+    ("qemu-esp32c6", 13, 0),
+    ("qemu-esp32", 13, 0),
+    ("qemu-esp32", 0, 13),
+])
+def test_split_and_raw_reject_mixed_chips(tmp_path, profile, boot_chip, app_chip):
+    paths, contents = inputs(tmp_path, boot=esp_image(boot_chip), firmware=esp_image(app_chip))
+    output = tmp_path / "out"
+    with pytest.raises(ValueError, match="chip"):
+        assemble(output, *paths, profile=profile)
+    assert not output.exists()
+    raw = bytearray(b"\xff" * (4 * 1024 * 1024))
+    boot_offset = 0 if profile == "qemu-esp32c6" else 0x1000
+    for offset, content in zip((boot_offset, 0x8000, 0x10000), contents, strict=True):
+        raw[offset:offset + len(content)] = content
+    with pytest.raises(ValueError, match="chip"):
+        flash.validate_image(bytes(raw), profile=profile)
+
+
+def test_raw_c6_is_not_classic_at_equal_flash_size():
+    raw = bytearray(b"\xff" * (4 * 1024 * 1024))
+    for offset, content in ((0, esp_image(13)), (0x8000, table()), (0x10000, esp_image(13))):
+        raw[offset:offset + len(content)] = content
+    with pytest.raises(ValueError, match="chip"):
+        flash.validate_image(bytes(raw))
+
+
+@pytest.mark.parametrize("app", [b"\xe9", bytes(24), esp_image(13)[:-1], esp_image(13)[:-1] + b"\xff"])
+def test_c6_requires_an_intact_application_image(tmp_path, app):
+    paths, _ = inputs(tmp_path, boot=esp_image(13), firmware=app)
+    with pytest.raises(ValueError, match="firmware"):
+        assemble(tmp_path / "out", *paths, profile="qemu-esp32c6")
+
+
+def test_raw_requires_c6_app_segments_to_fit_the_partition():
+    raw = bytearray(b"\xff" * (4 * 1024 * 1024))
+    partitions = table([("factory", 0, 0, 0x10000, 0x10000)])
+    app = bytearray(esp_image(13))
+    struct.pack_into("<I", app, 28, 0x10000)
+    for offset, content in ((0, esp_image(13)), (0x8000, partitions), (0x10000, app)):
+        raw[offset:offset + len(content)] = content
+    with pytest.raises(ValueError, match="firmware"):
+        flash.validate_image(bytes(raw), profile="qemu-esp32c6")
+
+
 def test_crc_reference():
     assert flash._crc8(bytes.fromhex("100100c40a24")) == 0xFE
 

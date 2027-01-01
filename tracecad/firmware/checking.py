@@ -35,6 +35,7 @@ def check(root: Path, run_id: str, scenario: Scenario, recorder: Recorder, tick:
     request = json.dumps({
         "root": str(Path(root).resolve()), "run_id": run_id, "scenario": scenario.model_dump(mode="json"),
         "serial": recorder.serial_matches.stored(), "restarted": recorder.restarted,
+        "c6_evidence": recorder.c6_evidence,
         "inconclusive_feedback": recorder.inconclusive_feedback, "memory_bytes": MEMORY_BYTES})
     while not _one_at_a_time.acquire(timeout=TICK_S):
         tick()
@@ -82,10 +83,12 @@ def _events(root: str, run_id: str) -> Iterator[dict]:
         after, has_more = page["next"], page["more"]
 
 
-def relevant(scenario: Scenario, events: Iterator[dict]) -> list[dict]:
+def relevant(scenario: Scenario, events: Iterator[dict], *, c6: bool = False) -> list[dict]:
     """The events that models.evaluate needs for its answer. Of feedback it only asks whether each input was known at
     the start of the observation and whether any level was unknown since."""
     pins = {check.gpio for check in scenario.checks if isinstance(check, Check)}
+    if c6:
+        pins |= scenario.input_pins
     before: dict[int, dict] = {}
     at_start: dict[int, dict] = {}
     unknown: dict | None = None
@@ -120,8 +123,10 @@ def main() -> None:
         resource.setrlimit(resource.RLIMIT_DATA, (most, most))
     scenario = Scenario.model_validate(request["scenario"])
     try:
-        answer = evaluate(scenario, relevant(scenario, _events(request["root"], request["run_id"])),
+        events = _events(request["root"], request["run_id"])
+        answer = evaluate(scenario, relevant(scenario, events, c6=request["c6_evidence"] is not None),
                           serial=SerialMatches.restored(request["serial"]), restarted=request["restarted"],
+                          c6_evidence=request["c6_evidence"],
                           inconclusive_feedback=request["inconclusive_feedback"])
     except MemoryError:
         sys.exit(_NO_MEMORY)

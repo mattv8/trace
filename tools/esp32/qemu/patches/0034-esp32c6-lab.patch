@@ -1,0 +1,842 @@
+diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
+index fa9dc6a2..9d52d3b0 100644
+--- a/hw/gpio/esp32_gpio.c
++++ b/hw/gpio/esp32_gpio.c
+@@ -2036,13 +2036,38 @@ void esp32_gpio_lab_uart_tx(void *opaque, uint8_t byte)
+     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     char line[80];
+ 
+-    if (!s->lab || !s->lab->uart_enabled || !esp32_trace_in_window(now)) {
++    if (!s->lab || (!s->lab->uart_enabled && !s->lab_c6) ||
++        !esp32_trace_in_window(now)) {
+         return;
+     }
++    s->uart_bytes++;
+     snprintf(line, sizeof(line), "T %" PRId64 " %u\n", now, byte);
+     lab_emit(s, line, now);
+ }
+ 
++void esp32_gpio_lab_entry(Esp32GpioState *s)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    char line[64];
++
++    if (s->lab && !s->app_seen && esp32_trace_in_window(now)) {
++        s->app_seen = true;
++        snprintf(line, sizeof(line), "B %" PRId64 "\n", now);
++        lab_emit(s, line, now);
++    }
++}
++
++void esp32_gpio_lab_end(Esp32GpioState *s, int64_t ns)
++{
++    char line[96];
++
++    if (s->lab) {
++        snprintf(line, sizeof(line), "E %" PRId64 " %" PRIu64 " %" PRIu64 "\n",
++                 ns, esp32_trace_bytes(), s->uart_bytes);
++        lab_emit(s, line, ns);
++    }
++}
++
+ static void lab_apply_voltage(Esp32GpioState *s, LabEdge edge, int64_t now)
+ {
+     LabInput *input = &s->lab->inputs[edge.pin];
+@@ -2247,11 +2272,11 @@ static int64_t lab_time(Esp32GpioState *s, const char *field)
+     return lab_number(field, s->lab_clock ? ESP32_LAB_CLOCK_NS_MAX : LAB_MAX_NS);
+ }
+ 
+-static unsigned lab_pin(const char *field)
++static unsigned lab_pin(Esp32GpioState *s, const char *field)
+ {
+     unsigned pin = lab_number(field, ESP_GPIO_MAX_PINS - 1);
+ 
+-    if (!(ESP32_GPIO_PIN_PADS & BIT_ULL(pin))) {
++    if (s->lab_c6 ? pin >= s->num_gpios : !(ESP32_GPIO_PIN_PADS & BIT_ULL(pin))) {
+         lab_invalid();
+     }
+     return pin;
+@@ -2264,8 +2289,11 @@ static void lab_line(Esp32GpioState *s, const char *line, bool live)
+     unsigned pin;
+     LabInput *input;
+ 
++    if (s->lab_c6 && strcmp(fields[0], "P") && strcmp(fields[0], "I")) {
++        lab_invalid();
++    }
+     if (!live && count == 3 && !strcmp(fields[0], "P")) {
+-        pin = lab_pin(fields[1]);
++        pin = lab_pin(s, fields[1]);
+         input = &s->lab->inputs[pin];
+         if (input->pull || input->analog) {
+             lab_invalid();
+@@ -2273,9 +2301,9 @@ static void lab_line(Esp32GpioState *s, const char *line, bool live)
+         input->pull = '0' + lab_number(fields[2], 1);
+         lab_apply(s, (LabEdge){ 0, -1, pin, input->pull }, 0);
+     } else if (!live && count == 5 && !strcmp(fields[0], "F")) {
+-        unsigned source = lab_pin(fields[1]);
++        unsigned source = lab_pin(s, fields[1]);
+ 
+-        pin = lab_pin(fields[2]);
++        pin = lab_pin(s, fields[2]);
+         input = &s->lab->inputs[pin];
+         if (source >= 34 || source == pin || input->source >= 0 ||
+             input->scripted || input->analog) {
+@@ -2289,7 +2317,7 @@ static void lab_line(Esp32GpioState *s, const char *line, bool live)
+                             : lab_time(s, fields[1]);
+         char level = '0' + lab_number(fields[count - 1], 1);
+ 
+-        pin = lab_pin(fields[count - 2]);
++        pin = lab_pin(s, fields[count - 2]);
+         input = &s->lab->inputs[pin];
+         if (input->source >= 0 || input->analog ||
+             (live && input->scripted)) {
+@@ -2314,7 +2342,7 @@ static void lab_line(Esp32GpioState *s, const char *line, bool live)
+     } else if (!live && count == 4 && !strcmp(fields[0], "A")) {
+         int64_t when = lab_time(s, fields[1]);
+ 
+-        pin = lab_pin(fields[2]);
++        pin = lab_pin(s, fields[2]);
+         input = &s->lab->inputs[pin];
+         if (pin < LAB_FIRST_ANALOG_PIN || input->source >= 0 ||
+             input->pull || input->scripted) {
+@@ -2327,7 +2355,7 @@ static void lab_line(Esp32GpioState *s, const char *line, bool live)
+         if (!s->lab_live_analog) {
+             lab_invalid();
+         }
+-        pin = lab_pin(fields[1]);
++        pin = lab_pin(s, fields[1]);
+         input = &s->lab->inputs[pin];
+         if (pin < LAB_FIRST_ANALOG_PIN || input->source >= 0 ||
+             input->pull || input->scripted) {
+@@ -2375,7 +2403,7 @@ static void lab_init(Esp32GpioState *s)
+         !qemu_chr_fe_backend_connected(&s->lab_control)) {
+         return;
+     }
+-    if (!s->lab_script || !esp32_gpio_is_classic(s) ||
++    if (!s->lab_script || (!esp32_gpio_is_classic(s) && !s->lab_c6) ||
+         !qemu_chr_fe_backend_connected(&s->lab_events) ||
+         !qemu_chr_fe_backend_connected(&s->lab_control)) {
+         lab_invalid();
+@@ -2405,7 +2433,9 @@ static void lab_init(Esp32GpioState *s)
+     }
+     /* The edges at time zero come first: the enable decides what the pads show */
+     lab_run(s, true);
+-    esp32_gpio_resolve_all(s, false);
++    if (!s->lab_c6) {
++        esp32_gpio_resolve_all(s, false);
++    }
+     qemu_chr_fe_set_handlers(&s->lab_control, lab_can_read, lab_read, NULL,
+                              NULL, s, NULL, true);
+ }
+@@ -2415,9 +2445,10 @@ static void esp32_gpio_realize(DeviceState *dev, Error **errp)
+     Esp32GpioState *s = ESP32_GPIO(dev);
+ 
+     lab_init(s);
+-    if (esp32_gpio_is_classic(s) && qemu_chr_fe_backend_connected(&s->tap)) {
++    if ((esp32_gpio_is_classic(s) || s->lab_c6) &&
++        qemu_chr_fe_backend_connected(&s->tap)) {
+         esp32_trace_attach(&s->tap, s, esp32_gpio_pad_selects_matrix_signal);
+-        esp32_trace_initial(s->pad_state, ESP_GPIO_MAX_PINS);
++        esp32_trace_initial(s->pad_state, s->lab_c6 ? s->num_gpios : ESP_GPIO_MAX_PINS);
+         if (esp32_trace_failure()) {
+             error_setg(errp, "esp32 pin tap: %s", esp32_trace_failure());
+         }
+diff --git a/hw/gpio/esp32c6_gpio.c b/hw/gpio/esp32c6_gpio.c
+index 52056cee..810959ca 100644
+--- a/hw/gpio/esp32c6_gpio.c
++++ b/hw/gpio/esp32c6_gpio.c
+@@ -11,14 +11,164 @@
+ #include "qemu/log.h"
+ #include "qapi/error.h"
+ #include "hw/gpio/esp32c6_gpio.h"
++#include "hw/misc/esp32_trace_internal.h"
++
++/* ESP-IDF components/soc/esp32c6/register/soc/{gpio,io_mux}_reg.h */
++#define C6_PADS 31
++#define C6_PIN0 0x74
++#define C6_SEL0 0x554
++#define C6_GPIO 128
++
++static void c6_resolve(Esp32GpioState *s, unsigned pin)
++{
++    uint32_t mux = s->iomux_regs[pin];
++    uint32_t sel = s->func_out_sel[pin];
++    char *state = s->pad_state[pin];
++    bool enabled = !!(s->gpio_enable & BIT(pin)) ^ !!(sel & BIT(10));
++    bool high = !!(s->gpio_out & BIT(pin)) ^ !!(sel & BIT(8));
++    bool drain = s->pin_reg[pin] & BIT(2);
++    bool up = mux & BIT(8), down = mux & BIT(7);
++
++    /* Do not report peripheral routes as ordinary GPIO. The reset state
++     * describes a released GPIO driver, not the peripheral's pad level. */
++    if (!(ESP32C6_GPIO(s)->mux_written & BIT(pin)) && !enabled &&
++        (sel & 255) == C6_GPIO) {
++        strcpy(state, "Z N reset");
++    } else if (((mux >> 12) & 7) != 1 || (sel & 255) != C6_GPIO ||
++               (up && down)) {
++        strcpy(state, "X N unknown");
++    } else {
++        char drive = !enabled || (drain && high) ? 'Z' : high ? 'H' : 'L';
++        snprintf(state, ESP32_GPIO_STATE_LEN, "%c %c gpio", drive,
++                 up ? 'U' : down ? 'D' : 'N');
++    }
++    esp32_trace_pad_state(pin, state);
++}
++
++static uint32_t c6_input(Esp32GpioState *s)
++{
++    uint32_t result = 0;
++
++    for (unsigned i = 0; i < C6_PADS; i++) {
++        char *state = s->pad_state[i];
++        bool high = (s->lab_input_mask & BIT(i)) ?
++                    (s->lab_input_value & BIT(i)) != 0 : state[2] == 'U';
++        if ((s->iomux_regs[i] & BIT(9)) &&
++            (state[0] == 'H' || (state[0] == 'Z' && high))) {
++            result |= BIT(i);
++        }
++    }
++    return result;
++}
++
++static uint64_t c6_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Esp32GpioState *s = opaque;
++    switch (addr) {
++    case 0x04: return s->gpio_out;
++    case 0x20: return s->gpio_enable;
++    case 0x38: return s->strap_mode;
++    case 0x3c: return c6_input(s);
++    case C6_PIN0 ... C6_PIN0 + 4 * C6_PADS - 1:
++        return s->pin_reg[(addr - C6_PIN0) / 4];
++    case C6_SEL0 ... C6_SEL0 + 4 * C6_PADS - 1:
++        return s->func_out_sel[(addr - C6_SEL0) / 4];
++    default: return 0;
++    }
++}
++
++static void c6_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    Esp32GpioState *s = opaque;
++    uint32_t bits = value & 0x7fffffff;
++    unsigned pin;
++
++    switch (addr) {
++    case 0x04: s->gpio_out = bits; break;
++    case 0x08: s->gpio_out |= bits; break;
++    case 0x0c: s->gpio_out &= ~bits; break;
++    case 0x20: s->gpio_enable = bits; break;
++    case 0x24: s->gpio_enable |= bits; break;
++    case 0x28: s->gpio_enable &= ~bits; break;
++    case C6_PIN0 ... C6_PIN0 + 4 * C6_PADS - 1:
++        pin = (addr - C6_PIN0) / 4;
++        s->pin_reg[pin] = value;
++        c6_resolve(s, pin);
++        return;
++    case C6_SEL0 ... C6_SEL0 + 4 * C6_PADS - 1:
++        pin = (addr - C6_SEL0) / 4;
++        s->func_out_sel[pin] = value & 0x7ff;
++        c6_resolve(s, pin);
++        return;
++    default: return;
++    }
++    for (pin = 0; pin < C6_PADS; pin++) {
++        c6_resolve(s, pin);
++    }
++}
++
++static uint64_t c6_mux_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Esp32GpioState *s = opaque;
++    return addr >= 4 && addr <= 4 * C6_PADS ? s->iomux_regs[addr / 4 - 1] : 0;
++}
++
++static void c6_mux_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    Esp32GpioState *s = opaque;
++    if (addr >= 4 && addr <= 4 * C6_PADS) {
++        unsigned pin = addr / 4 - 1;
++        s->iomux_regs[pin] = value;
++        ESP32C6_GPIO(s)->mux_written |= BIT(pin);
++        c6_resolve(s, pin);
++    }
++}
++
++static const MemoryRegionOps c6_regs = {
++    .read = c6_read, .write = c6_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static const MemoryRegionOps c6_mux = {
++    .read = c6_mux_read, .write = c6_mux_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void c6_reset(Object *obj, ResetType type)
++{
++    ESP32C6GPIOState *c6 = ESP32C6_GPIO(obj);
++    Esp32GpioState *s = ESP32_GPIO(obj);
++
++    esp32_trace_reset(0xf, c6->reset_cause, c6->reset_cause);
++    c6->reset_cause = 1;
++    c6->mux_written = 0;
++    s->app_seen = false;
++    s->gpio_out = s->gpio_enable = 0;
++    for (unsigned i = 0; i < C6_PADS; i++) {
++        s->func_out_sel[i] = C6_GPIO;
++        s->pin_reg[i] = s->iomux_regs[i] = 0;
++        c6_resolve(s, i);
++    }
++}
+ 
+ static void esp32c6_gpio_init(Object *obj)
+ {
++    ESP32C6GPIOState *c6 = ESP32C6_GPIO(obj);
++    Esp32GpioState *s = ESP32_GPIO(obj);
++
++    s->lab_c6 = true;
++    s->num_gpios = C6_PADS;
++    memory_region_init_io(&c6->regs, obj, &c6_regs, s, "c6-gpio", 0x1000);
++    memory_region_init_io(&c6->mux, obj, &c6_mux, s, "c6-mux", 0x200);
++    memory_region_add_subregion(&s->iomem, 0, &c6->regs);
++    memory_region_add_subregion(&s->iomux, 0, &c6->mux);
++    c6_reset(obj, RESET_TYPE_COLD);
+     object_property_set_int(obj, "strap_mode", ESP32C6_STRAP_MODE_FLASH_BOOT, &error_fatal);
+ }
+ 
+ static void esp32c6_gpio_class_init(ObjectClass *klass, void *data)
+ {
++    RESETTABLE_CLASS(klass)->phases.hold = c6_reset;
+ }
+ 
+ static const TypeInfo esp32c6_gpio_info = {
+diff --git a/hw/misc/esp32_trace.c b/hw/misc/esp32_trace.c
+index 80723c76..b82b0a8c 100644
+--- a/hw/misc/esp32_trace.c
++++ b/hw/misc/esp32_trace.c
+@@ -62,6 +62,7 @@ typedef struct Esp32Trace {
+     bool in_section;
+     bool sealed;
+     int64_t end_ns;
++    uint64_t bytes;
+     bool failed;
+     bool reported;
+     const char *failure;
+@@ -124,9 +125,16 @@ static void trace_write_text(const char *text)
+     if (qemu_chr_fe_write_all(trace.be, (const uint8_t *)text, len) !=
+         (int)len) {
+         trace_fail("short write");
++    } else {
++        trace.bytes += len;
+     }
+ }
+ 
++uint64_t esp32_trace_bytes(void)
++{
++    return trace.bytes;
++}
++
+ /* One record: kind letter, the clock value read by the entry point, body */
+ static void trace_record(char kind, uint64_t now, const char *body)
+ {
+@@ -176,6 +184,7 @@ const char *esp32_trace_failure(void)
+ void esp32_trace_attach(CharBackend *be, void *owner, Esp32TraceRouteFn route)
+ {
+     trace.be = be;
++    trace.bytes = 0;
+     trace.owner = owner;
+     trace.route = route;
+     trace.initial_done = false;
+diff --git a/hw/riscv/esp32c6.c b/hw/riscv/esp32c6.c
+index 53961613..80452b32 100644
+--- a/hw/riscv/esp32c6.c
++++ b/hw/riscv/esp32c6.c
+@@ -52,6 +52,10 @@
+ #include "hw/timer/esp32c6_systimer.h"
+ #include "hw/ssi/esp32c6_spi.h"
+ #include "hw/dma/esp32c6_gdma.h"
++#include "hw/misc/esp32_trace_internal.h"
++#include "sysemu/block-backend-io.h"
++#include "sysemu/clock-file.h"
++#include "qemu/cutils.h"
+ 
+ #define ESP32C6_RESET_ADDRESS       0x40000000
+ #define ESP32C6_RESET_GPIO_NAME     "esp32c6.machine.reset_gpio"
+@@ -61,6 +65,11 @@
+ #define ESP32C6_RTC_SIZE            (16 * 1024)
+ #define ESP32C6_IROM_SIZE           (320 * 1024)
+ 
++typedef struct C6Entry {
++    uint32_t pc;
++    uint8_t prefix[16];
++} C6Entry;
++
+ struct Esp32C6MachineState {
+     MachineState parent;
+ 
+@@ -91,6 +100,11 @@ struct Esp32C6MachineState {
+     ESP32C6SpiMemState spi_mem;
+     ESP32C6I2cAnaMstState i2c_ana_mst;
+     ESP32C6ModemState modem;
++    int64_t end_ns;
++    QEMUTimer end_timer;
++    uint8_t *iram;
++    C6Entry entries[96]; /* one per 32-byte record in the 0xc00-byte table */
++    unsigned entry_count;
+ };
+ 
+ #define TYPE_ESP32C6_MACHINE MACHINE_TYPE_NAME("esp32c6")
+@@ -116,10 +130,127 @@ static const struct MemmapEntry {
+ static void esp32c6_reset_request(void *opaque, int n, int level)
+ {
+     if (level) {
++        Esp32C6MachineState *ms = ESP32C6_MACHINE(qdev_get_machine());
++        ms->gpio.reset_cause = ms->lp.reset_reason;
+         qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+     }
+ }
+ 
++static bool c6_probe_pc(RISCVCPU *cpu, target_ulong pc)
++{
++    Esp32C6MachineState *ms = container_of(cpu, Esp32C6MachineState, soc.parent_obj);
++    for (unsigned i = 0; i < ms->entry_count; i++) {
++        if (ms->entries[i].pc == pc) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void c6_observe_pc(RISCVCPU *cpu, target_ulong pc)
++{
++    Esp32C6MachineState *ms = container_of(cpu, Esp32C6MachineState, soc.parent_obj);
++    for (unsigned i = 0; i < ms->entry_count; i++) {
++        C6Entry *entry = &ms->entries[i];
++        if (entry->pc == pc &&
++            !memcmp(ms->iram + (pc - 0x40800000), entry->prefix,
++                    sizeof(entry->prefix))) {
++            esp32_gpio_lab_entry(ESP32_GPIO(&ms->gpio));
++            return;
++        }
++    }
++}
++
++/* ESP-IDF image header and segment table. Only recognize an entry within
++ * loaded IRAM, never the ROM, a partition label, or a boot log string. */
++static bool c6_find_entry(BlockBackend *blk, uint32_t pos, uint32_t size,
++                          C6Entry *entry)
++{
++    uint8_t header[24], segment[8];
++    uint32_t pc, end;
++
++    if (pos < 0x10000 || pos % 0x10000 || pos >= 4 * MiB ||
++        size > 4 * MiB - pos || size < sizeof(header) ||
++        blk_pread(blk, pos, sizeof(header), header, 0) < 0 ||
++        header[0] != 0xe9 || header[1] > 16 || lduw_le_p(header + 12) != 13) {
++        return false;
++    }
++    pc = ldl_le_p(header + 4);
++    if (pc < 0x40800000 || pc > 0x40800000 + ESP32C6_IRAM_SIZE - sizeof(entry->prefix)) {
++        return false;
++    }
++    end = pos + size;
++    pos += sizeof(header);
++    for (unsigned i = 0; i < header[1]; i++) {
++        uint32_t addr, len;
++        if (end - pos < sizeof(segment) ||
++            blk_pread(blk, pos, sizeof(segment), segment, 0) < 0) {
++            return false;
++        }
++        pos += sizeof(segment);
++        addr = ldl_le_p(segment);
++        len = ldl_le_p(segment + 4);
++        if (len > end - pos) {
++            return false;
++        }
++        if (pc >= addr && len >= sizeof(entry->prefix) &&
++            pc - addr <= len - sizeof(entry->prefix)) {
++            entry->pc = pc;
++            return blk_pread(blk, pos + (pc - addr), sizeof(entry->prefix),
++                             entry->prefix, 0) == 0;
++        }
++        pos += len;
++    }
++    return false;
++}
++
++static void c6_watch_entries(Esp32C6MachineState *ms, BlockBackend *blk)
++{
++    uint8_t part[32];
++    RISCVCPU *cpu = RISCV_CPU(&ms->soc);
++
++    for (unsigned i = 0; i < ARRAY_SIZE(ms->entries); i++) {
++        if (blk_pread(blk, 0x8000 + i * sizeof(part), sizeof(part), part, 0) < 0 ||
++            lduw_le_p(part) != 0x50aa) {
++            break;
++        }
++        if (part[2] == 0 &&
++            c6_find_entry(blk, ldl_le_p(part + 4), ldl_le_p(part + 8),
++                          &ms->entries[ms->entry_count])) {
++            ms->entry_count++;
++        }
++    }
++    cpu->probe_pc = c6_probe_pc;
++    cpu->observe_pc = c6_observe_pc;
++}
++
++static void c6_end(void *opaque)
++{
++    Esp32C6MachineState *ms = opaque;
++    if (!esp32_trace_seal_at_bound()) {
++        return;
++    }
++    esp32_gpio_lab_end(ESP32_GPIO(&ms->gpio), ms->end_ns);
++    clock_file_show(ms->end_ns);
++    if (fprintf(stderr, "trace-end-ns reached %" PRId64 "\n", ms->end_ns) < 0 ||
++        fflush(stderr) != 0) {
++        qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR, 1);
++        return;
++    }
++    qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_GUEST_SHUTDOWN, 0);
++}
++
++static void c6_set_end(Object *obj, const char *value, Error **errp)
++{
++    uint64_t ns;
++    if (!*value || *value == '0' || strspn(value, "0123456789") != strlen(value) ||
++        qemu_strtou64(value, NULL, 10, &ns) || ns > ESP32_LAB_CLOCK_NS_MAX) {
++        error_setg(errp, "invalid ESP32-C6 trace-end-ns");
++        return;
++    }
++    ESP32C6_MACHINE(obj)->end_ns = ns;
++}
++
+ static void esp32c6_init_spi_flash(Esp32C6MachineState *ms, BlockBackend *blk)
+ {
+     DeviceState *spi_master = DEVICE(&ms->spi1);
+@@ -458,9 +589,26 @@ static void esp32c6_machine_init(MachineState *machine)
+ 
+     /* GPIO */
+     {
++        Esp32GpioState *gpio = ESP32_GPIO(&ms->gpio);
++        ESP32UARTState *uart = ESP32_UART(&ms->uart[0]);
++        uart->lab_tx = esp32_gpio_lab_uart_tx;
++        uart->lab_tx_opaque = gpio;
++        esp32_trace_set_end_ns(ms->end_ns);
++        if (gpio->lab_clock) {
++            clock_file_open(gpio->lab_clock, ms->end_ns, &error_fatal);
++        }
+         sysbus_realize(SYS_BUS_DEVICE(&ms->gpio), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->gpio), 0);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_GPIO_BASE, mr, 0);
++        memory_region_add_subregion_overlap(sys_mem, 0x60090000, &gpio->iomux, 0);
++        if (blk && gpio->lab) {
++            ms->iram = memory_region_get_ram_ptr(iram);
++            c6_watch_entries(ms, blk);
++        }
++        if (ms->end_ns) {
++            timer_init_ns(&ms->end_timer, QEMU_CLOCK_VIRTUAL, c6_end, ms);
++            timer_mod_ns(&ms->end_timer, ms->end_ns);
++        }
+     }
+ 
+     /* Cache (EXTMEM) */
+@@ -638,6 +786,7 @@ static void esp32c6_machine_class_init(ObjectClass *oc, void *data)
+ {
+     MachineClass *mc = MACHINE_CLASS(oc);
+     mc->desc = "Espressif ESP32-C6 machine";
++    object_class_property_add_str(oc, "trace-end-ns", NULL, c6_set_end);
+     mc->default_cpu_type = TYPE_ESP_RISCV_CPU;
+     mc->init = esp32c6_machine_init;
+     mc->max_cpus = 1;
+diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
+index 2c5386c2..dd5d16ba 100644
+--- a/include/hw/gpio/esp32_gpio.h
++++ b/include/hw/gpio/esp32_gpio.h
+@@ -114,6 +114,9 @@ typedef struct Esp32GpioState {
+     CharBackend lab_events;
+     CharBackend lab_control;
+     bool lab_live_analog;
++    bool lab_c6;
++    bool app_seen;
++    uint64_t uart_bytes;
+     struct Esp32Lab *lab;
+     ESP32UARTState *lab_uart;
+     const Esp32LabPowerOps *lab_power;
+@@ -190,6 +193,8 @@ void esp32_gpio_set_pad_high_notify(Esp32GpioState *s, Esp32GpioPadHighFn fn,
+ bool esp32_gpio_lab_voltage(void *opaque, unsigned gpio, unsigned *mv);
+ void esp32_gpio_lab_uart_tx(void *opaque, uint8_t byte);
+ void esp32_gpio_lab_uart_ready(Esp32GpioState *s);
++void esp32_gpio_lab_entry(Esp32GpioState *s);
++void esp32_gpio_lab_end(Esp32GpioState *s, int64_t ns);
+ 
+ /* Sets the receiver of the script's E and V lines, before the device is realized */
+ void esp32_gpio_set_lab_power(Esp32GpioState *s, const Esp32LabPowerOps *ops,
+diff --git a/include/hw/gpio/esp32c6_gpio.h b/include/hw/gpio/esp32c6_gpio.h
+index 51d38a82..755b6a38 100644
+--- a/include/hw/gpio/esp32c6_gpio.h
++++ b/include/hw/gpio/esp32c6_gpio.h
+@@ -20,6 +20,9 @@
+ 
+ typedef struct ESP32C6GPIOState {
+     ESP32C3GPIOState parent;
++    MemoryRegion regs, mux;
++    uint32_t mux_written;
++    unsigned reset_cause;
+ } ESP32C6GPIOState;
+ 
+ typedef struct ESP32C6GPIOClass {
+diff --git a/include/hw/misc/esp32_trace_internal.h b/include/hw/misc/esp32_trace_internal.h
+index a16aa8c7..148e5824 100644
+--- a/include/hw/misc/esp32_trace_internal.h
++++ b/include/hw/misc/esp32_trace_internal.h
+@@ -27,6 +27,7 @@ void esp32_trace_attach(CharBackend *be, void *owner, Esp32TraceRouteFn route);
+  * after the bound has no effect.
+  */
+ void esp32_trace_set_end_ns(int64_t end_ns);
++uint64_t esp32_trace_bytes(void);
+ bool esp32_trace_in_window(uint64_t now);
+ 
+ /*
+diff --git a/target/riscv/cpu.h b/target/riscv/cpu.h
+index 392018b5..0c952018 100644
+--- a/target/riscv/cpu.h
++++ b/target/riscv/cpu.h
+@@ -521,6 +521,9 @@ struct ArchCPU {
+     /* Mapping of events to counters */
+     GHashTable *pmu_event_ctr_map;
+     const GPtrArray *decoders;
++    /* Optional machine probe, configured before the first translation. */
++    bool (*probe_pc)(RISCVCPU *cpu, target_ulong pc);
++    void (*observe_pc)(RISCVCPU *cpu, target_ulong pc);
+ };
+ 
+ /**
+diff --git a/target/riscv/helper.h b/target/riscv/helper.h
+index 451261ce..f3633bc8 100644
+--- a/target/riscv/helper.h
++++ b/target/riscv/helper.h
+@@ -1,4 +1,5 @@
+ /* Exceptions */
++DEF_HELPER_2(observe_pc, void, env, tl)
+ DEF_HELPER_2(raise_exception, noreturn, env, i32)
+ 
+ /* Floating Point - rounding mode */
+diff --git a/target/riscv/op_helper.c b/target/riscv/op_helper.c
+index 57b5c54d..09ca2dc5 100644
+--- a/target/riscv/op_helper.c
++++ b/target/riscv/op_helper.c
+@@ -25,6 +25,12 @@
+ #include "exec/cpu_ldst.h"
+ #include "exec/helper-proto.h"
+ 
++void helper_observe_pc(CPURISCVState *env, target_ulong pc)
++{
++    RISCVCPU *cpu = env_archcpu(env);
++    cpu->observe_pc(cpu, pc);
++}
++
+ /* Exceptions processing helpers */
+ G_NORETURN void riscv_raise_exception(CPURISCVState *env,
+                                       uint32_t exception, uintptr_t pc)
+diff --git a/target/riscv/translate.c b/target/riscv/translate.c
+index bccaf8e8..300fc927 100644
+--- a/target/riscv/translate.c
++++ b/target/riscv/translate.c
+@@ -1279,7 +1279,14 @@ static void riscv_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+     DisasContext *ctx = container_of(dcbase, DisasContext, base);
+     CPURISCVState *env = cpu_env(cpu);
+     uint16_t opcode16 = translator_lduw(env, &ctx->base, ctx->base.pc_next);
++    RISCVCPU *riscv = RISCV_CPU(cpu);
+ 
++    /* Translation may be speculative. Only the executed helper is evidence.
++     * End the block here for the icount I/O boundary. */
++    if (riscv->probe_pc && riscv->probe_pc(riscv, ctx->base.pc_next)) {
++        dcbase->max_insns = dcbase->num_insns;
++        gen_helper_observe_pc(tcg_env, tcg_constant_tl(ctx->base.pc_next));
++    }
+     ctx->ol = ctx->xl;
+     decode_opc(env, ctx, opcode16);
+     ctx->base.pc_next += ctx->cur_insn_len;
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index cf4cb615..959c6ff2 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -270,6 +270,7 @@ qtests_s390x = \
+    'migration-test']
+ 
+ qtests_riscv32 = \
++  (config_all_devices.has_key('CONFIG_RISCV_ESP32C6') ? ['trace-esp32c6-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_SIFIVE_E_AON') ? ['sifive-e-aon-watchdog-test'] : []) + \
+   ['esp-machine-test']
+ 
+diff --git a/tests/qtest/trace-esp32c6-test.c b/tests/qtest/trace-esp32c6-test.c
+new file mode 100644
+index 00000000..a2f4ee3a
+--- /dev/null
++++ b/tests/qtest/trace-esp32c6-test.c
+@@ -0,0 +1,164 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "qemu/osdep.h"
++#include "libqtest.h"
++#include "qemu/bswap.h"
++#include "qemu/units.h"
++
++#define GPIO 0x60091000
++#define MUX  0x60090000
++#define SEL3 (GPIO + 0x560)
++#define UART0 0x60000000
++
++static char *dir;
++
++static char *read_file(const char *name)
++{
++    char *data;
++
++    g_assert_true(g_file_get_contents(name, &data, NULL, NULL));
++    return data;
++}
++
++static const char options[] =
++    " -bios rom -nic none -serial file:uart"
++    " -chardev file,id=tap,path=tap -global driver=esp32c6.gpio,property=tap,value=tap"
++    " -chardev file,id=events,path=events -global driver=esp32c6.gpio,property=lab-events,value=events"
++    " -chardev null,id=control -global driver=esp32c6.gpio,property=lab-control,value=control"
++    " -global driver=esp32c6.gpio,property=lab-script,value=script";
++
++static void test_pads(void)
++{
++    QTestState *s;
++    g_autofree char *tap = NULL;
++    g_autofree char *events = NULL;
++
++    g_assert_true(g_file_set_contents("rom", "abcd", 4, NULL));
++    g_assert_true(g_file_set_contents("script", "P 2 0\nI 1000 2 1\n", -1, NULL));
++    s = qtest_initf("-machine esp32c6 %s", options);
++    qtest_writel(s, MUX + 12, 0x1200);
++    g_assert_cmphex(qtest_readl(s, GPIO + 0x3c), ==, 0);
++    qtest_clock_step(s, 1000);
++    g_assert_cmphex(qtest_readl(s, GPIO + 0x3c), ==, 4);
++    qtest_writel(s, MUX + 12, 0x1000);
++    g_assert_cmphex(qtest_readl(s, GPIO + 0x3c), ==, 0);
++    qtest_writel(s, MUX + 16, 0x1000);
++    g_assert_cmphex(qtest_readl(s, SEL3), ==, 128);
++    qtest_writel(s, GPIO + 0x24, 8);
++    qtest_writel(s, GPIO + 8, 8);
++    qtest_writel(s, GPIO + 0x28, 8);
++    qtest_writel(s, SEL3, 5);
++    qtest_writel(s, SEL3, 128 | (1 << 10));
++    qtest_writel(s, MUX + 16, 0x2000);
++    /* Unsupported output selection cannot establish a released GPIO23. */
++    qtest_writel(s, GPIO + 0x554 + 4 * 23, 7);
++    tap = read_file("tap");
++    g_assert_true(g_str_has_suffix(tap, "P 1000 23 X N unknown c\n"));
++    g_clear_pointer(&tap, g_free);
++    qtest_writel(s, MUX + 4 * 24, 0x1300);
++    qtest_writel(s, GPIO + 0x554 + 4 * 23, 128 | (1 << 8) | (1 << 9));
++    qtest_writel(s, GPIO + 0x20, 1 << 23);
++    qtest_writel(s, GPIO + 0x74 + 4 * 23, 4);
++    g_assert_cmphex(qtest_readl(s, GPIO + 0x3c), ==, 1 << 23);
++    qtest_writel(s, GPIO + 4, 1 << 23);
++    g_assert_cmphex(qtest_readl(s, GPIO + 0x3c), ==, 0);
++    qtest_writel(s, UART0, 65);
++    qtest_writel(s, 0x600b1038, 1 << 28);
++    qtest_qmp_eventwait(s, "RESET");
++    g_assert_cmphex(qtest_readl(s, GPIO + 4), ==, 0);
++    g_assert_cmphex(qtest_readl(s, MUX + 16), ==, 0);
++    qtest_quit(s);
++    tap = read_file("tap");
++    events = read_file("events");
++    g_assert_nonnull(strstr(tap, "R 0 f 1 1\n"));
++    g_assert_nonnull(strstr(tap, "P 1000 3 L N gpio c\nP 1000 3 H N gpio c\n"
++                           "P 1000 3 Z N gpio c\nP 1000 3 X N unknown c\n"
++                           "P 1000 3 H N gpio c\nP 1000 3 X N unknown c\n"));
++    g_assert_nonnull(strstr(tap, "R 1000 f 3 3\n"));
++    g_assert_nonnull(strstr(tap, "P 1000 3 X N unknown c\nP 1000 23 X N unknown c\n"
++                           "P 1000 23 Z U gpio c\nP 1000 23 H U gpio c\n"
++                           "P 1000 23 Z U gpio c\nP 1000 23 L U gpio c\n"));
++    g_assert_nonnull(strstr(tap, "P 1000 3 Z N reset c\n"));
++    g_assert_cmpstr(events, ==, "trace-lab 1\nI 0 2 0\nI 1000 2 1\nT 1000 65\n");
++}
++
++/* Execute RV32 instructions under TCG. The ROM copies four words to RAM
++ * and jumps there. A different flash segment at the same PC must not count. */
++static void test_entry(gconstpointer match)
++{
++    uint32_t rom[] = {
++        0x408000b7, /* lui ra,0x40800 */
++        0x40000137, /* lui sp,0x40000 */
++        0x02c12183, 0x0030a023, /* lw gp,44(sp); sw gp,0(ra) */
++        0x03012183, 0x0030a223,
++        0x03412183, 0x0030a423,
++        0x03812183, 0x0030a623,
++        0x00008067, /* jr ra */
++        0x60000237, 0x04100293, 0x00522023, 0x0000006f, /* UART0 TX A; loop */
++    };
++    g_autofree uint8_t *flash = g_malloc0(4 * MiB);
++    uint8_t *app = flash + 0x10000;
++    g_autofree char *cmd = g_strdup_printf(
++        "%s -machine esp32c6,trace-end-ns=10000 -display none -monitor none"
++        " -drive file=flash,format=raw,if=mtd -icount shift=3,align=off,sleep=off"
++        " -global driver=esp32c6.gpio,property=lab-clock,value=clock %s",
++        g_getenv("QTEST_QEMU_BINARY"), options);
++    g_autofree char *err = NULL, *events = NULL, *clock_data = NULL, *tap = NULL;
++    g_autofree char *terminal = NULL;
++    int status;
++
++    for (unsigned i = 0; i < ARRAY_SIZE(rom); i++) {
++        rom[i] = cpu_to_le32(rom[i]);
++    }
++    stw_le_p(flash + 0x8000, 0x50aa);
++    stl_le_p(flash + 0x8004, 0x10000);
++    stl_le_p(flash + 0x8008, 0x10000);
++    app[0] = 0xe9;
++    app[1] = 1;
++    app[12] = 13;
++    stl_le_p(app + 4, 0x40800000);
++    stl_le_p(app + 24, 0x40800000);
++    stl_le_p(app + 28, 16);
++    memcpy(app + 32, rom + 11, 16);
++    if (!match) {
++        app[33] ^= 1;
++    }
++    g_assert_true(g_file_set_contents("flash", (char *)flash, 4 * MiB, NULL));
++    g_assert_true(g_file_set_contents("rom", (char *)rom, sizeof(rom), NULL));
++    g_assert_true(g_file_set_contents("script", "", 0, NULL));
++    g_assert_true(g_spawn_command_line_sync(cmd, NULL, &err, &status, NULL));
++    g_test_message("%s", err);
++    g_assert_cmpint(status, ==, 0);
++    g_assert_nonnull(strstr(err, "trace-end-ns reached 10000\n"));
++    events = read_file("events");
++    clock_data = read_file("clock");
++    tap = read_file("tap");
++    terminal = g_strdup_printf("E 10000 %zu 1\n", strlen(tap));
++    g_assert_true(g_str_has_suffix(events, terminal));
++    g_assert_cmpuint(ldq_le_p(clock_data), ==, 10000);
++    g_assert_nonnull(strstr(events, " 65\n"));
++    g_assert_true((strstr(events, "\nB ") != NULL) == (match != NULL));
++}
++
++int main(int argc, char **argv)
++{
++    g_autofree char *binary = g_canonicalize_filename(g_getenv("QTEST_QEMU_BINARY"), NULL);
++    g_autofree char *cwd = g_get_current_dir();
++    const char *files[] = { "tap", "events", "clock", "rom", "flash", "uart", "script" };
++    int result;
++
++    g_test_init(&argc, &argv, NULL);
++    g_setenv("QTEST_QEMU_BINARY", binary, true);
++    dir = g_dir_make_tmp("c6-test-XXXXXX", NULL);
++    g_assert_cmpint(chdir(dir), ==, 0);
++    qtest_add_func("/esp32c6/gpio-uart-reset", test_pads);
++    g_test_add_data_func("/esp32c6/entry-time", "match", test_entry);
++    g_test_add_data_func("/esp32c6/wrong-image", NULL, test_entry);
++    result = g_test_run();
++    for (unsigned i = 0; i < ARRAY_SIZE(files); i++) {
++        unlink(files[i]);
++    }
++    g_assert_cmpint(chdir(cwd), ==, 0);
++    rmdir(dir);
++    g_free(dir);
++    return result;
++}

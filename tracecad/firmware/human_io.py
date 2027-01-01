@@ -2,7 +2,7 @@
 
 import re
 
-from tracecad.firmware.inventory import SUPPORTED_TARGETS
+from tracecad.firmware.inventory import target_emulator
 from tracecad.sim import models
 
 _NO_PIN = "Its pin is not connected to a microcontroller pin."
@@ -132,7 +132,7 @@ def _analog_rows(components, mcus, resistors, rails, rows):
     used_refs = {row["ref"] for row in rows}
     result = []
     for mcu in mcus:
-        if mcu.get("target") not in SUPPORTED_TARGETS:
+        if target_emulator(mcu.get("target")) != "qemu-esp32":
             continue
         for gpio_text, net in sorted(mcu["pins"].items(), key=lambda item: int(item[0])):
             gpio = int(gpio_text)
@@ -304,7 +304,7 @@ def parts(design: dict, mcus: list[dict]) -> list[dict]:
                             and any(_level(n, rails) == released for n in r["pins"].values())
                             for r in resistors) if kind == "button" else None)
                 row.update(mcu=mcu["ref"], gpio=gpio, net=pin_net, active=active, released=released,
-                           pull=pull, via=via or rail_via, strap=gpio == 0 and mcu["target"] in SUPPORTED_TARGETS,
+                           pull=pull, via=via or rail_via, strap=gpio == 0 and target_emulator(mcu["target"]) == "qemu-esp32",
                            traced=True, reason=None)
         elif not candidates:
             row["reason"] = _DRIVEN if any(

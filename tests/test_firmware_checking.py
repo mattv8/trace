@@ -12,7 +12,7 @@ import pytest
 
 from tracecad.firmware import checking
 from tracecad.firmware.ledger import QUALIFICATION_MAX_EVENTS, Ledger
-from tracecad.firmware.models import Scenario, evaluate
+from tracecad.firmware.models import Scenario, evaluate, validate_scenario
 from tracecad.firmware.recorder import SerialMatches
 
 REVISION = "a" * 32
@@ -21,6 +21,7 @@ REVISION = "a" * 32
 class Recorded:
     restarted = False
     inconclusive_feedback = False
+    c6_evidence = None
 
     def __init__(self, scenario, serial=b""):
         self.serial_matches = SerialMatches(scenario.checks)
@@ -141,6 +142,92 @@ def test_the_process_does_not_load_the_large_libraries():
               "print([name for name in ('numpy', 'shapely', 'tracecad.engine', 'tracecad.esp32.tap') if name in sys.modules])")
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
     assert result.stdout.strip() == "[]"
+
+
+@pytest.mark.parametrize("terminal, expected", [(99, "unknown"), (100, "pass")])
+def test_checker_transfers_c6_application_and_terminal_evidence(tmp_path, stored, terminal, expected):
+    scenario = Scenario(id="s", end_ns=100, checks=[{"kind": "level", "gpio": 3},
+                                                   {"kind": "serial", "contains": "OK"}])
+    recorded = Recorded(scenario, b"OK")
+    recorded.c6_evidence = {"app_ns": 10, "terminal_ns": terminal}
+    run_id = stored([{"at_ns": 20, "kind": "gpio", "gpio": 3, "level": 1}])
+    result = checking.check(tmp_path, run_id, scenario, recorded, lambda: None)
+    assert result["status"] == expected
+    for check in result["checks"]:
+        assert check["c6_evidence"] == recorded.c6_evidence
+        assert "Wi-Fi" in check["limitations"]
+
+
+@pytest.mark.parametrize("gpio, start, release, pull, expected", [
+    (2, 120, None, False, "unknown"),
+    (2, 120, 150, False, "unknown"),
+    (2, 50, 150, False, "unknown"),
+    (2, 5, None, True, "unknown"),
+    (2, 100, None, True, "unknown"),
+    (2, 50, 99, True, "pass"),
+    (4, 120, None, False, "pass"),
+])
+def test_c6_input_route_must_be_modeled_through_observation(tmp_path, stored, gpio, start, release, pull, expected):
+    scenario = Scenario(
+        id="s", end_ns=1000, observe_from_ns=100,
+        pulls={"2": 1} if pull else {}, inputs=[] if pull else [{"at_ns": 200, "gpio": 2, "level": 1}],
+        checks=[{"kind": "level", "gpio": 3, "level": 0}, {"kind": "quiet", "gpio": 3},
+                {"kind": "serial", "excludes": "ERROR"}],
+    )
+    events = [
+        {"at_ns": 30, "kind": "gpio", "gpio": 3, "level": 0},
+        {"at_ns": start, "kind": "gpio", "gpio": gpio, "level": "X", "boot": start < 10},
+        {"at_ns": 0 if pull else 200, "kind": "input", "gpio": 2, "level": 1},
+    ]
+    if release is not None:
+        events.append({"at_ns": release, "kind": "gpio", "gpio": gpio, "level": "Z"})
+    recorded = Recorded(scenario, b"READY")
+    recorded.c6_evidence = {"app_ns": 10, "terminal_ns": 1000}
+    run_id = stored(sorted(events, key=lambda event: event["at_ns"]))
+    result = checking.check(tmp_path, run_id, scenario, recorded, lambda: None)
+    assert [check["status"] for check in result["checks"]] == [expected] * 3
+
+
+def test_c6_unmodeled_input_preserves_observed_failures():
+    scenario = Scenario(
+        id="s", end_ns=1000, observe_from_ns=100, pulls={"2": 1},
+        checks=[{"kind": "quiet", "gpio": 3}, {"kind": "serial", "excludes": "ERROR"},
+                {"kind": "serial", "contains": "READY"}],
+    )
+    events = [
+        {"at_ns": 30, "kind": "gpio", "gpio": 3, "level": 0},
+        {"at_ns": 120, "kind": "gpio", "gpio": 2, "level": "X"},
+        {"at_ns": 200, "kind": "gpio", "gpio": 3, "level": 1},
+    ]
+    result = evaluate(scenario, events, serial=b"ERROR\n", c6_evidence={"app_ns": 10, "terminal_ns": 1000})
+    assert [check["status"] for check in result["checks"]] == ["fail", "fail", "unknown"]
+    assert evaluate(scenario, events, serial=b"ERROR\n")["checks"][2]["status"] == "fail"
+
+
+@pytest.mark.parametrize("unknown_at, rise, terminal, expected", [
+    (None, 200, 1000, ["fail", "fail"]),
+    (950, 200, 1000, ["fail", "fail"]),
+    (50, 200, 1000, ["fail", "fail"]),
+    (950, None, 1000, ["unknown", "unknown"]),
+    (50, None, 1000, ["unknown", "unknown"]),
+    (950, 200, None, ["unknown", "unknown"]),
+    (950, 200, 999, ["unknown", "unknown"]),
+])
+def test_c6_unknown_input_cannot_hide_terminal_output_errors(unknown_at, rise, terminal, expected):
+    scenario = Scenario(
+        id="s", end_ns=1000, observe_from_ns=100, pulls={"2": 1},
+        checks=[{"kind": "level", "gpio": 3, "level": 0},
+                {"kind": "pulse", "gpio": 3, "level": 1, "max_ns": 100}],
+    )
+    validate_scenario(scenario, {"target": "esp32-c6-mini-1-n4", "pins": {"2": "in", "3": "out"}})
+    events = [{"at_ns": 30, "kind": "gpio", "gpio": 3, "level": 0}]
+    if rise is not None:
+        events.append({"at_ns": rise, "kind": "gpio", "gpio": 3, "level": 1})
+    if unknown_at is not None:
+        events.append({"at_ns": unknown_at, "kind": "gpio", "gpio": 2, "level": "X"})
+    kept = checking.relevant(scenario, iter(sorted(events, key=lambda event: event["at_ns"])), c6=True)
+    result = evaluate(scenario, kept, c6_evidence={"app_ns": 10, "terminal_ns": terminal})
+    assert [check["status"] for check in result["checks"]] == expected
 
 
 def test_the_longest_qualification_fits_into_the_memory(tmp_path, stored):

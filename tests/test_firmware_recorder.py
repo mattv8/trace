@@ -138,6 +138,121 @@ def finish(recorder, partial=False):
     return events, serial
 
 
+def c6_run(stage, *, pins="", lab="B 10\nT 20 65\n", uart=b"A", terminal=True, clock=END_NS):
+    scenario = Scenario.model_validate({
+        "id": "c6", "end_ns": END_NS, "observe_from_ns": 100,
+        "checks": [{"kind": "level", "gpio": 3, "level": 0}, {"kind": "quiet", "gpio": 3},
+                   {"kind": "pulse", "gpio": 3, "min_ns": 50},
+                   {"kind": "serial", "contains": "A"}, {"kind": "serial", "excludes": "X"}],
+    })
+    tap = ("trace-tap 1\n" + "".join(f"P 0 {gpio} Z N gpio c\n" for gpio in range(31))
+           + "R 0 f 1 1\n" + pins).encode()
+    end = f"E {END_NS} {len(tap)} {len(uart)}\n" if terminal else ""
+    stage.write("tap.txt", tap)
+    stage.write("lab.events", ("trace-lab 1\n" + lab + end).encode())
+    stage.write("uart.log", uart)
+    stage.now = clock
+    recorder = Recorder(stage, scenario, {3}, profile="qemu-esp32c6", evidence=True)
+    events, serial = finish(recorder)
+    assert serial == uart
+    result = evaluate(scenario, events, serial=recorder.serial_matches, restarted=recorder.restarted,
+                      c6_evidence=recorder.c6_evidence)
+    return [check["status"] for check in result["checks"]], events
+
+
+def test_c6_rom_activity_cannot_answer_application_checks(stage):
+    statuses, _ = c6_run(stage, lab="T 5 65\nT 6 88\n", uart=b"AX", pins="P 5 3 L N gpio c\n")
+    assert statuses == ["unknown"] * 5
+
+
+def test_c6_rom_output_and_pre_entry_gpio_do_not_count(stage):
+    statuses, _ = c6_run(stage, lab="T 5 65\nB 10\n", pins="P 5 3 L N gpio c\n")
+    assert statuses == ["unknown"] * 5
+
+
+def test_c6_complete_valid_observations(stage):
+    statuses, _ = c6_run(stage, pins="P 30 3 L N gpio c\nP 200 3 H N gpio c\nP 300 3 L N gpio c\n")
+    assert statuses == ["pass", "fail", "pass", "pass", "pass"]
+
+
+def test_c6_complete_quiet_drive_can_answer_absence(stage):
+    statuses, _ = c6_run(stage, pins="P 30 3 L N gpio c\n", lab="B 10\nT 20 66\n", uart=b"B")
+    assert statuses == ["pass", "pass", "fail", "fail", "pass"]
+
+
+@pytest.mark.parametrize("kwargs", [{"terminal": False}, {"clock": None}, {"clock": 999}, {"clock": 1001}])
+def test_c6_absence_needs_exact_terminal_evidence(stage, kwargs):
+    statuses, _ = c6_run(stage, pins="P 30 3 L N gpio c\n", lab="B 10\nT 20 66\n", uart=b"B", **kwargs)
+    assert statuses == ["unknown"] * 5
+
+
+@pytest.mark.parametrize("kwargs", [{"terminal": False}, {"clock": None}, {}])
+def test_c6_uncertainty_preserves_observed_failures(stage, kwargs):
+    statuses, _ = c6_run(stage, pins="P 30 3 L N gpio c\nP 200 3 H N gpio c\nP 210 3 L N gpio c\nU 400 rmt 0 1\n",
+                         lab="B 10\nT 20 88\n", uart=b"X", **kwargs)
+    assert statuses == ["unknown", "fail", "fail", "unknown", "fail"]
+
+
+def test_c6_release_and_software_reset(stage):
+    statuses, events = c6_run(stage, pins="P 30 3 L N gpio c\nP 200 3 Z N gpio c\nR 300 f 3 3\n")
+    assert statuses == ["unknown"] * 5
+    assert {"at_ns": 200, "kind": "gpio", "gpio": 3, "level": "Z"} in events
+    assert any(event["kind"] == "reset" and event["scope"] == "digital" for event in events)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"pins": "P 10 31 L N gpio c\n"}, {"pins": "R 300 f 3 4\n"},
+    {"lab": "B 10\nB 20\nT 30 65\n"}, {"lab": "B 10\nT 20 66\n"},
+    {"lab": "B 10\nT 20 65\nE 1000 0 1\n"}, {"lab": "B 10\nT 20 65\nE 99", "terminal": False},
+    {"lab": "B 10\nT 20 65\nE 1000 0 1\n", "terminal": False},
+])
+def test_c6_corrupt_trace_is_an_error(stage, kwargs):
+    with pytest.raises(ValueError):
+        c6_run(stage, **kwargs)
+
+
+def test_c6_gpio20_is_scriptable_only_on_c6():
+    from tracecad.firmware.adapter import lab_script
+
+    scenario = Scenario(id="c6", end_ns=100, inputs=[{"at_ns": 0, "gpio": 20, "level": 1}])
+    mcu = {"pins": {"20": "signal"}, "target": "esp32-c6-mini-1-n4"}
+    assert lab_script(scenario, mcu) == "I 0 20 1\n"
+    with pytest.raises(ValueError):
+        lab_script(scenario, {**mcu, "target": "esp32-mini-1-n4"})
+
+
+def test_c6_does_not_invent_final_chip_time(stage):
+    stage.write("tap.txt", ("trace-tap 1\n" + "".join(f"P 0 {gpio} Z N gpio c\n" for gpio in range(31))
+                            + "R 0 f 1 1\n").encode())
+    stage.write("lab.events", b"trace-lab 1\nB 10\n")
+    stage.write("uart.log", b"")
+    stage.now = 450
+    recorder = Recorder(stage, Scenario(id="c6", end_ns=END_NS), {3}, profile="qemu-esp32c6")
+    finish(recorder)
+    assert recorder.reached_ns == 450
+    assert recorder.c6_evidence == {"app_ns": 10, "terminal_ns": None}
+
+
+def test_c6_validates_input_time_within_icount_rounding(stage):
+    scenario = Scenario(id="c6", end_ns=END_NS, inputs=[{"at_ns": 20, "gpio": 20, "level": 1}])
+    stage.write("tap.txt", ("trace-tap 1\n" + "".join(f"P 0 {gpio} Z N gpio c\n" for gpio in range(31))
+                            + "R 0 f 1 1\n").encode())
+    stage.write("lab.events", b"trace-lab 1\nB 10\nI 900 20 1\n")
+    stage.write("uart.log", b"")
+    stage.now = END_NS
+    recorder = Recorder(stage, scenario, {20}, profile="qemu-esp32c6")
+    with pytest.raises(ValueError, match="scripted input"):
+        finish(recorder)
+
+
+def test_c6_unsupported_feedback_cannot_be_scripted():
+    from tracecad.firmware.adapter import lab_script
+
+    scenario = Scenario(id="c6", end_ns=100, feedback=[{"input": 2, "output": 3, "delay_ns": 1, "inverted": False}])
+    with pytest.raises(ValueError, match="feedback"):
+        lab_script(scenario, {"pins": {"2": "in", "3": "out"}, "target": "esp32-c6-mini-1-n4"})
+
+
 def evidence(path, scenario, pins):
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:

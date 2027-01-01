@@ -12,6 +12,7 @@ from tracecad.firmware.inventory import (
     non_programmable,
 )
 from tracecad.firmware.ledger import Ledger
+from tracecad.firmware.models import C6_LIMITATIONS, C6_TARGET, complete_c6_evidence
 
 ROW_STATUSES = ("pass", "fail", "missing", "unknown", "unsupported", "exception", "error")
 
@@ -43,7 +44,12 @@ def _identity(run: dict) -> tuple:
 
 def _complete_pass(run: dict) -> bool:
     checks = run.get("checks", [])
-    expected = run.get("scenario", {}).get("checks", [])
+    scenario = run.get("scenario", {})
+    expected = scenario.get("checks", [])
+    if run.get("target") == C6_TARGET and not all(
+        complete_c6_evidence(check.get("c6_evidence"), scenario.get("end_ns")) for check in checks
+    ):
+        return False
     return (run.get("status") == "pass" and bool(expected)
             and len(checks) == len(expected)
             and all(check.get("status") == "pass" for check in checks))
@@ -150,6 +156,8 @@ def evaluate(design: dict, revision: str, snapshot: dict) -> dict:
                 exception = None
             if mcu["issues"] and status in ("fail", "unsupported"):
                 detail += "; " + "; ".join(mcu["issues"])
+            if mcu["target"] == C6_TARGET:
+                detail += ". " + C6_LIMITATIONS
             row = {"ref": ref, "scenario": scenario_id, "image": image, "status": status,
                    "detail": detail, "exception": exception, "can_except": can_except}
             if status == "pass" and latest:

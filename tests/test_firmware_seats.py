@@ -3,6 +3,7 @@
 import array
 import errno
 import heapq
+import json
 import os
 import random
 import select
@@ -87,9 +88,9 @@ def emulator(short, tmp_path):
     started = []
 
     def start(mode="complete", host="a", *arguments, **options):
-        binary = tmp_path / f"qemu-{mode}"
+        binary = options.pop("binary", tmp_path / f"qemu-{mode}")
         # Replaced in one step: an earlier emulator may be reading it, and keeps the digest of what it finds.
-        draft = tmp_path / f".{binary.name}"
+        draft = binary.with_name(f".{binary.name}")
         draft.write_text(STUB.format(python=sys.executable, mode=mode, pidfile=str(start.pidfile)))
         draft.chmod(0o755)
         os.replace(draft, binary)
@@ -793,6 +794,33 @@ def test_evidence_and_a_users_run_over_a_seat(shared, reception, emulator):
             outputs = execute(backend_for(shared, process), shared, **options)
         assert outputs == {"tap.txt": b"trace-tap 1\n", "lab.events": b"trace-lab 1\n", "uart.log": b"trace-lab 1\n"}
         assert process.wait(timeout=10) == 0
+
+
+@pytest.mark.parametrize("user", [True, False])
+def test_c6_seat_negotiates_and_runs_only_the_verified_binary(shared, reception, emulator, tmp_path, monkeypatch, user):
+    reception()
+    c6 = tmp_path / "bin/qemu-system-riscv32"
+    c6.parent.mkdir()
+    pid = tmp_path / "c6-pid"
+    c6.write_text(STUB.format(python=sys.executable, mode="complete", pidfile=str(pid)))
+    c6.chmod(0o755)
+    c6.with_suffix(".sha256").write_text(emulator_service.digest_file(c6) + "\n")
+    rom = tmp_path / "share/qemu/esp32c6_rev0_rom.elf"
+    rom.parent.mkdir(parents=True, exist_ok=True)
+    rom.write_bytes(b"test ROM")
+    digest = emulator_service.digest_file(rom)
+    monkeypatch.setattr(emulator_service, "C6_ROM_SHA256", digest)
+    process = emulator("fail", binary=c6.with_name("qemu-system-xtensa"), prepare=f"emulator_service.C6_ROM_SHA256 = {digest!r}")
+    backend = backend_for(shared, process)
+    assert backend.ready(profile="qemu-esp32c6")
+    with nothing_left_open():
+        outputs = execute(backend, shared, profile="qemu-esp32c6", allowance=Allows() if user else None)
+    assert outputs["tap.txt"] == b"trace-tap 1\n"
+    args = json.loads(pid.with_suffix(".args").read_text())
+    assert args[args.index("-bios") + 1] == str(rom)
+    assert args[args.index("-machine") + 1] == "esp32c6,trace-end-ns=100"
+    assert not emulator.pidfile.exists()
+    assert process.wait(timeout=10) == 0
 
 
 def test_the_inputs_arrive_and_the_outputs_and_the_clock_can_be_followed(shared, reception, emulator):

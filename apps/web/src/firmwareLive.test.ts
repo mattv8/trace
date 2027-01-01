@@ -41,6 +41,28 @@ describe('firmware live state', () => {
     expect(live.firmwareUnavailableReason(null)).toBe('')
   })
 
+  it.each([
+    { classic: false, c6: true },
+    { classic: true, c6: false },
+  ])('uses the selected hosted target when readiness differs', ({ classic, c6 }) => {
+    const capabilities = { origin: 'hosted' as const, available: classic, profiles: {
+      classic: { available: classic, live: true }, c6: { available: c6, live: false },
+    } }
+    expect(live.firmwareUnavailableReason(capabilities, 'classic')).toBe(classic ? '' : live.FIRMWARE_UNAVAILABLE)
+    expect(live.firmwareUnavailableReason(capabilities, 'c6')).toBe(c6 ? '' : live.FIRMWARE_UNAVAILABLE)
+  })
+
+  it('allows local queueing while the selected worker is offline', () => {
+    const capabilities = { origin: 'local' as const, available: false, profiles: { c6: { available: false, live: false } } }
+    expect(live.firmwareUnavailableReason(capabilities, 'c6')).toBe('')
+  })
+
+  it('does not use classic readiness for a C6 target absent from the profile list', () => {
+    const capabilities = { available: true }
+    expect(live.firmwareUnavailableReason(capabilities, 'esp32-pico-d4')).toBe('')
+    expect(live.firmwareUnavailableReason(capabilities, 'esp32-c6-mini-1-n4')).toBe(live.FIRMWARE_UNAVAILABLE)
+  })
+
   it('uses only the server-provided injectable pins', () => {
     expect(live.injectablePins({ kind: 'experiment', injectable: [4, 5] })).toEqual([4, 5])
     expect(live.injectablePins({ kind: 'experiment' })).toEqual([])
