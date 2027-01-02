@@ -51,6 +51,44 @@ def test_registration_and_scenario_enqueue(tmp_path):
     assert lab.status("test", run["id"])["id"] == run["id"]
 
 
+@pytest.mark.parametrize("image_kind", ["raw", "elf"])
+def test_stm32_register_and_scripted_runs(tmp_path, image_kind):
+    from test_firmware_arm_image import FLASH, elf, raw
+    from test_firmware_uploads import design
+
+    from tracecad.firmware.refusals import Refusal
+
+    store = Store(tmp_path)
+    store.design = design("test", "STM32F411CEU6",
+                          footprint="Package_QFP:UFQFPN-48-1EP_7x7mm_P0.5mm", pins={"15": "SIGNAL"})
+    image = raw() if image_kind == "raw" else elf([(1, FLASH, FLASH, raw(), 10)], extra=bytes(524_288))
+    lab = Lab(store, "local")
+    assigned = lab.register("test", store.revision, "U1", base64.b64encode(image).decode())
+    assert assigned["image"] == hashlib.sha256(image).hexdigest()
+    assert lab.start("test", store.revision, "U1")["image"] == assigned["image"]
+    lab.scenario("test", store.revision, "U1", {"id": "script", "end_ns": 100})
+    for kind in ("qualification", "experiment"):
+        assert lab.run("test", store.revision, "U1", "script", kind)["image"] == assigned["image"]
+    with pytest.raises(Refusal, match="STM32F4 does not support live mode"):
+        lab.live("test", store.revision, "U1")
+    with pytest.raises(Refusal, match="single .elf or raw .bin"):
+        lab.build("test", store.revision, "U1", "", "", "")
+
+
+@pytest.mark.parametrize("image", [b":00000001FF\n", b"\x00" * 524_289])
+def test_stm32_register_rejects_invalid_images(tmp_path, image):
+    from test_firmware_uploads import design
+
+    from tracecad.firmware.refusals import Refusal
+
+    store = Store(tmp_path)
+    store.design = design("test", "STM32F411CEU6",
+                          footprint="Package_QFP:UFQFPN-48-1EP_7x7mm_P0.5mm", pins={"15": "SIGNAL"})
+    with pytest.raises(Refusal) as error:
+        Lab(store, "local").register("test", store.revision, "U1", base64.b64encode(image).decode())
+    assert error.value.code == "image-invalid"
+
+
 def test_experiment_pins_source_after_assignment_changes(tmp_path):
     store = Store(tmp_path)
     lab = Lab(store, "local")

@@ -199,6 +199,25 @@ def test_firmware_visual_uses_circuit_equivalent_previous_revision(board):
     firmware = {"revision": "rev2", "evaluation": evaluate(design, "rev2", ledger)}
     visuals = release_decisions._firmware_visuals(design, firmware, [item], ledger)
     assert visuals["fw"]["checks"][0]["detail"] == "previous revision"
+    assert visuals["fw"]["target"] == "target"
+
+
+def test_firmware_visual_omits_target_when_run_has_none(board):
+    from tracecad import release_decisions
+    from tracecad.firmware.qualification import evaluate
+
+    design = board[1]["design"]
+    item = {"id": "fw", "kind": "firmware", "ref": "U9", "image": "abc", "scenario": "test"}
+    run = {"kind": "qualification", "design_sha256": digest(design), "circuit_sha256": circuit_digest(design),
+           "revision": "rev1", "ref": "U9", "image": "abc", "digest": "old",
+           "status": "fail", "finished_order": 1,
+           "scenario": {"id": "test", "end_ns": 100, "checks": [{"kind": "level", "gpio": 4}]},
+           "checks": [{"status": "fail", "detail": "classic run"}]}
+    ledger = {"assignments": {}, "history": [run]}
+    firmware = {"revision": "rev2", "evaluation": evaluate(design, "rev2", ledger)}
+    visuals = release_decisions._firmware_visuals(design, firmware, [item], ledger)
+    assert visuals["fw"]["checks"][0]["detail"] == "classic run"
+    assert "target" not in visuals["fw"]
 
 
 def test_bypass_only_belongs_to_next_build_and_remains_withdrawable(board, warning, monkeypatch):

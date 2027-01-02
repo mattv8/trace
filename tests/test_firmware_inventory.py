@@ -23,6 +23,46 @@ ROOT = Path(__file__).resolve().parents[1]
 
 STATEMENT = {"mpn": "LM358", "reason": "Analog amplifier", "source": "https://example.com/lm358.pdf"}
 
+
+@pytest.mark.parametrize("footprint", [
+    "Package_DFN_QFN:QFN-48-1EP_7x7mm_P0.5mm_EP5.6x5.6mm",
+    "Package_QFP:UFQFPN-48-1EP_7x7mm_P0.5mm",
+])
+def test_stm32_reviewed_footprints(footprint):
+    from tracecad.firmware.inventory import target_max_image_bytes
+
+    component = {"ref": "U1", "mpn": "STM32F411CEU6", "value": "STM32F411CEUX",
+                 "footprint": footprint, "pins": {"15": "LED"}}
+    row, = inventory({"components": [component]})
+    assert row["issues"] == []
+    assert row["pins"] == {"5": "LED"}
+    assert target_max_image_bytes(row["target"]) == 4_194_304
+    assert target_max_image_bytes("unknown") is None
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_stm32_project_footprint(missing):
+    footprint = {
+        "source": "https://example.com/part",
+        "courtyard": {"x": -1, "y": -1, "width": 55, "height": 2},
+        "outline": {"x": 0, "y": 0, "width": 53, "height": 1},
+        "pads": [{"number": str(pad), "x": pad, "y": 0, "width": 0.4, "height": 0.8, "shape": "rect"}
+                 for pad in range(1, 49) if not (missing and pad == 15)],
+    }
+    component = {"ref": "U1", "mpn": "STM32F411CEU6", "value": "STM32F411",
+                 "footprint": "Project:stm", "pins": {"15": "LED"}}
+    row, = inventory({"components": [component], "project_footprints": {"stm": footprint}})
+    assert bool(row["issues"]) == missing
+
+
+def test_stm32_partial_and_non_programmable():
+    part = {"ref": "U1", "mpn": "STM32F411", "value": "STM32F411", "pins": {}}
+    assert "Only the exact STM32F411CEU6 ordering code" in inventory({"components": [part]})[0]["issues"][0]
+    part.update(mpn="STM32F411CEU6", non_programmable={
+        "mpn": "STM32F411CEU6", "reason": "Fixed", "source": "https://example.com/part",
+    })
+    assert any("cannot be declared" in issue for issue in inventory({"components": [part]})[0]["issues"])
+
 C6_MPN = "ESP32-C6-MINI-1-N4"
 C6_TARGET = "esp32-c6-mini-1-n4"
 C6_DATASHEET = "https://documentation.espressif.com/esp32-c6-mini-1_mini-1u_datasheet_en.pdf"
@@ -386,7 +426,7 @@ def test_wroom_catalog(family, suffix, size):
 
 def test_supported_targets_and_original_parts():
     assert SUPPORTED_TARGETS[:2] == ("esp32-mini-1-n4", "tinypico")
-    assert len(SUPPORTED_TARGETS) == len(set(SUPPORTED_TARGETS)) == 11
+    assert len(SUPPORTED_TARGETS) == len(set(SUPPORTED_TARGETS)) == 12
     for mpn, package in [("ESP32-MINI-1-N4", "u4wdh"), ("TINYPICO", "pico-d4")]:
         assert EMULATOR_PARTS[mpn]["flash_bytes"] == 4 * 1024 * 1024
         assert EMULATOR_PARTS[mpn]["package"] == package

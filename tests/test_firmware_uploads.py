@@ -29,6 +29,7 @@ from mcp_sign_in import access_token
 from psycopg.types.json import Jsonb
 from starlette.requests import ClientDisconnect
 from test_esp32_flash import esp_image
+from test_firmware_arm_image import FLASH, elf, raw
 
 from tracecad import hosted_mcp
 from tracecad.api import create_app
@@ -448,6 +449,55 @@ def test_c6_upload_can_be_assigned_and_reused(site, mode):
     assert site.prepare(files, project="c6")["upload_parts"] == []
     result = site.call("firmware_reuse", name="c6", expected=second, ref="U1", from_revision=first)
     assert result["image"] == site.assigned("c6") == sha256(raw)
+
+
+@pytest.mark.parametrize("image", [
+    raw(),
+    elf([(1, FLASH, FLASH, raw(), 10)], extra=bytes(524_288)),
+])
+def test_stm32_upload_and_cached_reuse(site, image):
+    board = design("stm32", "STM32F411CEU6",
+                   footprint="Package_QFP:UFQFPN-48-1EP_7x7mm_P0.5mm", pins={"15": "SIGNAL"})
+    first = site.save(board)
+    files = {"flash": image}
+    assert site.upload(files, project="stm32")["image"] == sha256(image)
+    site.revise("stm32")
+    prepared = site.prepare(files, project="stm32")
+    assert prepared["upload_parts"] == []
+    response = site.send(prepared, files)
+    assert response.status_code == 200, response.text
+    assert response.json()["image"] == sha256(image)
+    third = site.revise("stm32")
+    result = site.call("firmware_reuse", name="stm32", expected=third, ref="U1", from_revision=first)
+    assert result["image"] == sha256(image)
+
+
+@pytest.mark.parametrize("image", [raw() + bytes(524_288), b":00000001FF\n"])
+def test_stm32_upload_rejects_invalid_images(site, image):
+    site.save(design("stm32", "STM32F411CEU6",
+                     footprint="Package_QFP:UFQFPN-48-1EP_7x7mm_P0.5mm", pins={"15": "SIGNAL"}))
+    response = site.send(site.prepare({"flash": image}, project="stm32"), {"flash": image})
+    assert response.status_code == 400
+
+
+def test_stm32_prepare_rejects_build_and_oversized_image(site):
+    site.save(design("stm32", "STM32F411CEU6",
+                     footprint="Package_QFP:UFQFPN-48-1EP_7x7mm_P0.5mm", pins={"15": "SIGNAL"}))
+    assert site.refusal(specs(BUILD), project="stm32").code == "upload-invalid"
+    oversized = {"flash": {"size": 4_194_305, "sha256": "a" * 64}}
+    assert site.refusal(oversized, project="stm32").code == "flash-size"
+
+
+def test_stm32_reuse_between_projects_uses_actual_image_length(site):
+    image = elf([(1, FLASH, FLASH, raw(), 10)], extra=bytes(524_288))
+    footprint = "Package_QFP:UFQFPN-48-1EP_7x7mm_P0.5mm"
+    source = site.save(design("source", "STM32F411CEU6", footprint=footprint, pins={"15": "SIGNAL"}))
+    site.upload({"flash": image}, project="source")
+    dest = site.save(design("destination", "STM32F411CEU6", footprint=footprint, pins={"15": "SIGNAL"}))
+    result = site.call("firmware_reuse", name="destination", expected=dest, ref="U1",
+                       from_project="source", from_revision=source)
+    assert result["image"] == sha256(image)
+    assert site.images("destination")[sha256(image)].read_bytes() == image
 
 
 @pytest.mark.parametrize(("source_mpn", "destination_mpn", "chip_id", "offset"), [

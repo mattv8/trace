@@ -120,7 +120,7 @@ def register_tools(expose, store, *, hosted: bool, upload_store: FirmwareUploadS
 
     @expose
     def firmware_register(name: str, expected: str, ref: str, flash_b64: str) -> dict:
-        """Assign a base64 raw flash image of exactly the module's flash size; capabilities lists it.
+        """Assign a base64 image: exact-size raw flash for ESP32, or one .elf or raw .bin for STM32F4.
 
         Hosted MCP refuses raw images of 8 or 16 MiB, so do not send one: use firmware_upload_prepare or firmware_build,
         or ask the user to upload the image on the Lab page. For firmware that an older revision has, use firmware_reuse.
@@ -147,10 +147,10 @@ def register_tools(expose, store, *, hosted: bool, upload_store: FirmwareUploadS
     def firmware_upload_prepare(name: str, expected: str, ref: str, flash: UploadPartSpec | None = None,
                                 bootloader: UploadPartSpec | None = None, partitions: UploadPartSpec | None = None,
                                 firmware: UploadPartSpec | None = None) -> dict:
-        """Prepare a direct upload of .bin files from disk, also for modules with 8 or 16 MiB of flash.
+        """Prepare a direct upload: one STM32F4 .elf or raw .bin, or ESP32 raw flash or three-part build.
 
-        Pass the size in bytes and the lowercase sha256 of each file: either flash, a raw image of exactly the module's
-        flash size, or all three of bootloader, partitions and firmware. Revision, module, sizes and storage are checked
+        Pass the size in bytes and the lowercase sha256 of each file: either flash, or all three ESP32 bootloader,
+        partitions and firmware files. ESP32 raw flash must match the module's flash size. Sizes and storage are checked
         first. Then run the returned curl command: its link takes one upload within ttl_seconds and assigns the image.
         reused_parts are already stored and need not be sent. The token is a secret for this one upload: do not write it
         to files or notes. As with firmware_build, check that the firmware fits the module and holds no credentials.

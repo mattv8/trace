@@ -101,6 +101,22 @@ def test_nina_targets_advertised_in_capabilities(setup):
     assert result["flash"]["nina-w106-10b"] == 8 * 1024 * 1024
 
 
+def test_stm32_profile_upload_metadata(setup):
+    lab, _, _, _ = setup
+    result = lab.capabilities(NAME)
+    profile = result["profiles"]["stm32f411ceu6"]
+    assert result["flash"]["stm32f411ceu6"] == 524_288
+    assert profile["emulator"] == "renode-stm32f4"
+    assert profile["bootloader_offset"] is profile["bootloader_limit"] is None
+    assert not any(profile[key] for key in ("live", "interactive", "uart_input", "analog", "feedback"))
+    assert profile["upload"] == {
+        "mode": "single", "family": "STM32F4", "roles": ["elf", "raw"],
+        "accept": ".elf,.bin,application/octet-stream", "max_flash_bytes": 524_288,
+        "max_transfer_bytes": 4_194_304, "flash_base": 0x0800_0000,
+        "sram_base": 0x2000_0000, "sram_bytes": 131_072,
+    }
+
+
 def test_upload_and_mismatched_assignment(setup):
     lab, ledger, revision, _ = setup
     image = register(lab, revision)["image"]

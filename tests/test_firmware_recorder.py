@@ -233,6 +233,34 @@ def test_c6_does_not_invent_final_chip_time(stage):
     assert recorder.c6_evidence == {"app_ns": 10, "terminal_ns": None}
 
 
+@pytest.mark.parametrize("boot,reset,expected", [(True, False, "pass"), (False, False, "unknown"),
+                                                (True, True, "unknown")])
+def test_stm32_scripted_record(stage, boot, reset, expected):
+    from tracecad.firmware.pins import STM32F411_TARGET, target_gpios
+
+    scenario = Scenario(id="stm32", end_ns=END_NS, observe_from_ns=100,
+                        inputs=[{"at_ns": 150, "gpio": 16, "level": 1}],
+                        checks=[{"kind": "pulse", "gpio": 5, "min_ns": 50},
+                                {"kind": "serial", "contains": "A"}])
+    pulls = {13: "U", 14: "D", 15: "U", 20: "U"}
+    tap = ("trace-tap 1\n" + "".join(
+        f"P 0 {gpio} Z {pulls.get(gpio, 'N')} reset c\n" for gpio in sorted(target_gpios(STM32F411_TARGET))
+    ) + "R 0 f 1 1\nP 20 5 L N gpio c\nP 200 5 H N gpio c\nP 300 5 L N gpio c\n"
+        + ("R 400 f 3 3\n" if reset else "")).encode()
+    lab = ("B 10\n" if boot else "") + "T 120 65\nI 150 16 1\n"
+    stage.write("tap.txt", tap)
+    stage.write("lab.events", f"trace-lab 1\n{lab}E {END_NS} {len(tap)} 1\n".encode())
+    stage.write("uart.log", b"A")
+    stage.now = END_NS
+    recorder = Recorder(stage, scenario, {5, 16, 45, 112}, profile="renode-stm32f4")
+    events, _ = finish(recorder)
+    result = evaluate(scenario, events, serial=recorder.serial_matches, restarted=recorder.restarted,
+                      c6_evidence=recorder.c6_evidence, target=recorder.target)
+    assert [check["status"] for check in result["checks"]] == [expected, expected]
+    if not boot:
+        assert result["checks"][0]["detail"] == "STM32F4 application execution was not observed"
+
+
 def test_c6_validates_input_time_within_icount_rounding(stage):
     scenario = Scenario(id="c6", end_ns=END_NS, inputs=[{"at_ns": 20, "gpio": 20, "level": 1}])
     stage.write("tap.txt", ("trace-tap 1\n" + "".join(f"P 0 {gpio} Z N gpio c\n" for gpio in range(31))

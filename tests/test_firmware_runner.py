@@ -5,10 +5,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from itertools import pairwise
 from threading import Event
+from unittest.mock import Mock
 
 import pytest
 from esp32_fixtures import initial_pads
 from firmware_fakes import FakeBackend, run_one
+from test_firmware_arm_image import FLASH, elf, raw
 
 from tracecad.firmware import (
     allowance,
@@ -95,6 +97,72 @@ def prepared_runner(tmp_path, kind, checks=None, **changes):
     ledger.save_scenario(store.revision, "U1", scenario)
     run = ledger.enqueue(store.revision, digest(store.design), "U1", "functional", kind, "local")
     return store, ledger, run
+
+
+@pytest.mark.parametrize("is_elf", [False, True])
+def test_stm32_image_is_flattened_before_staging(tmp_path, monkeypatch, is_elf):
+    store, ledger, run = prepared_runner(tmp_path, "qualification")
+    image = raw(suffix=b"\x00\xbf\x01")
+    uploaded = elf([(1, FLASH, FLASH, image, len(image))]) if is_elf else image
+    run["target"] = "stm32f411ceu6"
+    run["scenario"] = Scenario.model_validate({
+        "id": "functional", "end_ns": 100,
+        "inputs": [{"at_ns": 10, "gpio": 45, "level": 1}],
+        "checks": [{"kind": "level", "gpio": 5, "level": 1}],
+    }).model_dump(mode="json", exclude_none=True)
+    run["digest"] = digest(run["scenario"])
+    mcu = {"ref": "U1", "issues": [], "target": run["target"], "pins": {"5": "a", "45": "b"}}
+    monkeypatch.setattr(runner, "inventory", lambda design: [mcu])
+    monkeypatch.setattr(runner, "read_image", lambda root, image: uploaded)
+    item = runner._Run(store, "test", ledger, run)
+
+    class Backend(FakeBackend):
+        def ready(self, *, profile):
+            return profile == "renode-stm32f4"
+
+    item.prepare(Backend())
+
+    class Folder:
+        def __init__(self):
+            self.files = {}
+
+        def create(self, name, data):
+            self.files[name] = data
+
+    folder = Folder()
+    item.fill(folder)
+    assert folder.files["flash.bin"] == image + b"\xff"
+    assert folder.files["efuse.bin"] == b""
+    assert item.profile_options == {"profile": "renode-stm32f4"}
+    assert not hasattr(item, "flash")
+
+
+def test_network_experiment_stages_classic_flash_before_peer_execution(tmp_path, monkeypatch):
+    store, ledger, run = prepared_runner(tmp_path, "experiment")
+    run["origin"] = "hosted"
+    run["scenario"] = {"id": "network", "end_ns": 100, "network": {
+        "hostname": "device.test", "path": "/client", "message": "on", "gpio": 27, "level": 1,
+    }}
+    run["digest"] = digest(run["scenario"])
+    flash = b"network flash"
+    monkeypatch.setattr(runner, "read_image", lambda *_: flash)
+    monkeypatch.setattr(runner, "inventory", lambda _: [{"ref": "U1", "pins": {"27": "output"}}])
+    item = runner._UsersRun(store, "test", ledger, run)
+    item.upkeep = Mock()
+    marker = Mock()
+    marker.create = Mock()
+
+    class ReachedPeer(Exception):
+        pass
+
+    class Backend(FakeBackend):
+        def execute(self, run_id, stage, end_ns, pump, *, peer):
+            assert peer == {"hostname": "device.test", "path": "/client", "message": "on"}
+            marker.create.assert_any_call("flash.bin", flash)
+            raise ReachedPeer
+
+    with pytest.raises(ReachedPeer):
+        item._experiment(Backend(), marker, Mock())
 
 
 def test_claimed_run_is_locked_before_validation_even_after_lease(tmp_path, monkeypatch):

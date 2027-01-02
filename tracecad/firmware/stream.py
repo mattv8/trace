@@ -6,6 +6,7 @@ from tracecad.esp32.tap import TapCapacity, decode
 from tracecad.firmware.adapter import _lab_records
 from tracecad.firmware.execution import OUTPUTS, RunFolder
 from tracecad.firmware.models import Check, Scenario
+from tracecad.firmware.pins import format_pin, is_port_named_target
 
 _MAX_BYTES = 8 * 1024 * 1024
 _CHUNK = 64 * 1024
@@ -15,11 +16,13 @@ _PRO_CPU_BIT = 1
 _LEVEL = {"H": 1, "L": 0, "Z": "Z", "X": "X"}
 
 
-def _pin_events(at_ns: int, gpio: int, drive: str, pull: str, outputs: set[int] | frozenset[int]) -> list[dict]:
+def _pin_events(at_ns: int, gpio: int, drive: str, pull: str, outputs: set[int] | frozenset[int],
+                target: str | None = None) -> list[dict]:
     events = [{"at_ns": at_ns, "kind": "gpio", "gpio": gpio, "level": _LEVEL[drive]}]
     if gpio in outputs and drive == "Z" and pull in ("U", "D", "X"):
+        name = format_pin(target, gpio) if is_port_named_target(target or "") else f"GPIO{gpio}"
         events.append({"at_ns": at_ns, "kind": "unknown",
-                       "detail": f"unmodeled pull on undriven output GPIO{gpio}",
+                       "detail": f"unmodeled pull on undriven output {name}",
                        "gpio": gpio, "reason": "undriven_pull", "pull": pull})
     return events
 

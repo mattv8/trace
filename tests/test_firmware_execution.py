@@ -110,6 +110,12 @@ def test_c6_readiness_fails_closed_on_classic_only_image(monkeypatch):
     assert not backend().ready(profile="qemu-esp32c6")
 
 
+def test_renode_requires_service_backend():
+    assert not backend().ready(profile=execution.RENODE_STM32F4)
+    with pytest.raises(ValueError, match="STM32F4 requires the emulator service"):
+        backend().execute(RUN, None, 100, list, profile=execution.RENODE_STM32F4)
+
+
 class Process:
     def __init__(self, command, **kwargs):
         self.command = command

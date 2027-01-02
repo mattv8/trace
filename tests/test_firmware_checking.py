@@ -230,6 +230,32 @@ def test_c6_unknown_input_cannot_hide_terminal_output_errors(unknown_at, rise, t
     assert [check["status"] for check in result["checks"]] == expected
 
 
+def test_stm32_checker_formats_unknown_input_and_pull():
+    scenario = Scenario(id="s", end_ns=100, checks=[{"kind": "level", "gpio": 5}],
+                        pulls={"45": 1})
+    events = [{"at_ns": 10, "kind": "gpio", "gpio": 45, "level": "X"}]
+    result = evaluate(scenario, events, c6_evidence={"app_ns": 1, "terminal_ns": 100},
+                      target="stm32f411ceu6")
+    assert result["checks"][0]["detail"] == "Unmodeled STM32F4 input route: PC13"
+
+
+def test_stm32_checker_reports_named_output_pull():
+    scenario = Scenario(id="s", end_ns=100, checks=[{"kind": "level", "gpio": 5}])
+    events = [{"at_ns": 10, "kind": "unknown", "gpio": 5, "reason": "undriven_pull", "pull": "U"}]
+    result = evaluate(scenario, events, c6_evidence={"app_ns": 1, "terminal_ns": 100},
+                      target="stm32f411ceu6")
+    assert "PA5 uncertainty from undriven pull" in result["checks"][0]["detail"]
+
+
+def test_stm32_target_crosses_checker_process(tmp_path, stored):
+    scenario = Scenario(id="s", end_ns=100, checks=[{"kind": "level", "gpio": 45}])
+    recorded = Recorded(scenario)
+    recorded.target = "stm32f411ceu6"
+    recorded.c6_evidence = {"app_ns": None, "terminal_ns": 100}
+    result = checking.check(tmp_path, stored([]), scenario, recorded, lambda: None)
+    assert result["checks"][0]["detail"] == "STM32F4 application execution was not observed"
+
+
 def test_the_longest_qualification_fits_into_the_memory(tmp_path, stored):
     scenario = Scenario.model_validate({"id": "s", "end_ns": QUALIFICATION_MAX_EVENTS, "checks": [
         {"kind": "pulse", "gpio": 4, "min_ns": 1, "max_ns": 1}]})

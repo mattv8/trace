@@ -75,6 +75,14 @@ def test_saving_does_not_render_proposal_or_note(monkeypatch):
     assert result["components"][0]["non_programmable"]["mpn"] == "UNKNOWN123"
 
 
+def test_stm32_cannot_be_declared_non_programmable():
+    from tracecad.firmware.chips import with_statements
+
+    design = {"components": [{"ref": "U1", "mpn": "STM32F411CEU6", "value": "STM32F411CEU6"}]}
+    with pytest.raises(ValueError, match="U1"):
+        with_statements(design, {"U1": {"reason": "Fixed", "source": "https://example.com/part"}})
+
+
 def test_overview_and_save_each_load_library_once(clear_chip_library, monkeypatch):
     from tracecad.firmware import chips, inventory
 
