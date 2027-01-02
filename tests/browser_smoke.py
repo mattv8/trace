@@ -12,9 +12,11 @@ import base64
 import bisect
 import os
 import re
+import struct
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
+from copy import deepcopy
 from functools import partial
 from itertools import combinations
 from pathlib import Path
@@ -2884,6 +2886,91 @@ def exercise_firmware_layout(page: Page) -> None:
         open_inspector(page)
 
 
+def exercise_stm32_firmware(page: Page, fake: FirmwareFake) -> None:
+    saved_capabilities = deepcopy(fake.capabilities)
+    saved_open, saved_run, saved_events = fake.open, fake.run, fake.events
+    saved_lab = page.evaluate("localStorage.getItem('trace-lab:garage-controller')")
+    target = "stm32f411ceu6"
+    flash_base = 0x08000000
+    elf = (
+        struct.pack("<16sHHIIIIIHHHHHH", b"\x7fELF\x01\x01\x01", 2, 40, 1, 0, 52, 0, 0, 52, 32, 1, 0, 0, 0)
+        + struct.pack("<IIIIIIII", 1, 84, flash_base, flash_base, 10, 10, 5, 4)
+        + struct.pack("<IIH", 0x20020000, 0x08000009, 0xE7FE)
+    )
+    fake.capabilities.update(
+        mcus=[{"ref": "U1", "mpn": "STM32F411CEU6", "target": target, "pins": {"5": "15", "16": "18"}, "issues": []}],
+        assignments={}, runs=[], human_io=[], scenarios={}, times={}, endings={},
+    )
+    fake.capabilities.setdefault("flash", {})[target] = 524288
+    fake.capabilities.setdefault("profiles", {})[target] = {
+        "available": True, "live": False, "interactive": False,
+        "upload": {"mode": "single", "family": "STM32F4", "roles": ["elf", "raw"],
+                   "accept": ".elf,.bin,application/octet-stream", "max_flash_bytes": 524288,
+                   "max_transfer_bytes": 4194304, "flash_base": flash_base,
+                   "sram_base": 0x20000000, "sram_bytes": 131072},
+    }
+    fake.open = []
+
+    def register(route) -> None:
+        body = route.request.post_data_json
+        assert body["ref"] == "U1" and base64.b64decode(body["flash_b64"]) == elf
+        fake.requests.append("/register")
+        fake.capabilities["assignments"]["U1"] = {"target": target, "image": fake.image}
+        route.fulfill(json={"revision": fake.revision, "ref": "U1", "target": target, "image": fake.image})
+
+    page.route(f"{fake.base}/register", register)
+    page.evaluate("localStorage.removeItem('trace-lab:garage-controller')")
+    page.reload(wait_until="domcontentloaded")
+    open_view(page, "Lab")
+    device = page.locator('[data-mcu-ref="U1"]')
+    expect(device).to_contain_text("No live mode. Use a scripted scenario.")
+    expect(device.locator("[data-power-button]")).to_have_count(0)
+    expect(device).to_contain_text("No firmware for this revision. Upload one .elf file or raw .bin flash image.")
+    device.get_by_role("button", name="Upload firmware").click()
+    upload = device.locator('[data-upload-for="U1"]')
+    expect(upload.get_by_role("button", name="Choose file", exact=True)).to_be_visible()
+    picker = upload.locator('input[type="file"]')
+    assert not picker.evaluate("el => el.multiple")
+    picker.set_input_files({"name": "bad-" + "longfilename" * 15 + ".bin",
+                            "mimeType": "application/octet-stream", "buffer": b"bad"})
+    problem = upload.locator(".lab-upload-problem")
+    expect(problem).to_contain_text("does not look like")
+    assert problem.evaluate("el => el.scrollWidth <= el.clientWidth")
+    assert upload.evaluate("el => el.scrollWidth <= el.clientWidth")
+    assert page.locator("#lab-panel").evaluate("el => el.scrollWidth <= el.clientWidth")
+    picker.set_input_files({"name": "firmware.elf", "mimeType": "application/octet-stream", "buffer": elf})
+    row = upload.locator('[data-upload-role="elf"]')
+    expect(row.locator(".lab-upload-type")).to_have_text("ELF file")
+    expect(upload.locator("select")).to_have_count(0)
+    upload.get_by_role("button", name="Upload", exact=True).click()
+    expect(device.locator("[data-record-button]")).to_be_focused()
+    assert fake.requests.count("/register") == 1
+
+    fake.events = [{"at_ns": 0, "kind": "gpio", "gpio": gpio, "level": 1} for gpio in (5, 16)]
+    fake.run = {**fake.run, "id": "smoke-stm32", "target": target, "kind": "qualification",
+                "status": "pass", "scenario": {**fake.run["scenario"], "id": "stm32-scenario"}}
+    fake.capabilities["runs"] = [fake.run]
+    page.reload(wait_until="domcontentloaded")
+    open_view(page, "Lab")
+    entry = page.locator('[data-firmware-run="smoke-stm32"]')
+    toggle = page.locator("[data-run-list-toggle] button")
+    if toggle.is_visible():
+        toggle.click()
+    entry.click()
+    lanes = page.locator("#firmware-gpio-lanes")
+    expect(lanes.locator('[data-firmware-gpio="5-gpio"]')).to_contain_text("PA5")
+    expect(lanes.locator('[data-firmware-gpio="16-gpio"]')).to_contain_text("PB0")
+    page.unroute(f"{fake.base}/register", register)
+    fake.capabilities = saved_capabilities
+    fake.open, fake.run, fake.events = saved_open, saved_run, saved_events
+    page.evaluate("""value => {
+        if (value === null) localStorage.removeItem('trace-lab:garage-controller');
+        else localStorage.setItem('trace-lab:garage-controller', value);
+    }""", saved_lab)
+    page.reload(wait_until="domcontentloaded")
+    open_view(page, "Lab")
+
+
 def exercise_firmware(page: Page, label: str) -> None:
     fake = FirmwareFake(page)
     page.route(f"{fake.base}/**", fake.handle)
@@ -3038,6 +3125,7 @@ def exercise_firmware(page: Page, label: str) -> None:
     exercise_firmware_lost_start(page, fake)
     exercise_firmware_absent_device(page, fake)
     exercise_firmware_older_server(page, fake)
+    exercise_stm32_firmware(page, fake)
     page.unroute(f"{fake.base}/**", fake.handle)
     page.unroute(LAB_RUN_ROUTES, fake.runs_route)
     page.unroute(evidence_url, fake.evidence_route)

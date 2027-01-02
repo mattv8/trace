@@ -11,7 +11,12 @@ fi
 docker image inspect "$STACK_IMAGE" >/dev/null
 fixtures=$(jq -er '[.[] | .firmware_dir // "lab-diagnostic"] | unique[]' "$root/tests/stack/scenarios.json")
 while IFS= read -r fixture; do
-  for file in bootloader.bin partitions.bin firmware.bin; do
+  files=(bootloader.bin partitions.bin firmware.bin)
+  if jq -e --arg fixture "$fixture" 'any(.[]; (.firmware_dir // "lab-diagnostic") == $fixture and has("image_file"))' \
+      "$root/tests/stack/scenarios.json" >/dev/null; then
+    files=(firmware.elf firmware.bin)
+  fi
+  for file in "${files[@]}"; do
     test -s "$parts/$fixture/$file" || { echo "Missing $parts/$fixture/$file" >&2; exit 1; }
   done
 done <<< "$fixtures"

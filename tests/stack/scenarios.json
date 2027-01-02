@@ -188,5 +188,62 @@
         {"kind": "serial", "contains": "C6 SOFTWARE RESET"}
       ]
     }
+  },
+  {
+    "project": "stm32f4-mirror-elf", "firmware_dir": "lab-stm32f4", "image_file": "firmware.elf",
+    "target": "stm32f411ceu6", "status": "pass",
+    "component": {"mpn": "STM32F411CEU6", "footprint": "Project:stm32f411-ufqfpn48", "pins": {"18": "input", "15": "output"}, "mcu": null},
+    "expected_checks": [
+      {"kind": "pulse", "gpio": 5, "status": "pass"}, {"kind": "level", "gpio": 5, "status": "pass"},
+      {"kind": "serial", "contains": "STM32F4 APP READY", "status": "pass"},
+      {"kind": "serial", "contains": "STM32F4 PA5 HIGH", "status": "pass"},
+      {"kind": "serial", "contains": "STM32F4 PA5 LOW", "status": "pass"},
+      {"kind": "serial", "excludes": "STM32F4 SOFTWARE RESET", "status": "pass"}
+    ],
+    "scenario": {
+      "id": "functional", "observe_from_ns": 1000000000, "end_ns": 9000000000, "pulls": {"16": 0},
+      "inputs": [{"at_ns": 5000000000, "gpio": 16, "level": 1}, {"at_ns": 7000000000, "gpio": 16, "level": 0}],
+      "checks": [
+        {"kind": "pulse", "gpio": 5, "level": 1, "min_ns": 1800000000, "max_ns": 2200000000},
+        {"kind": "level", "gpio": 5, "level": 0},
+        {"kind": "serial", "contains": "STM32F4 APP READY"}, {"kind": "serial", "contains": "STM32F4 PA5 HIGH"},
+        {"kind": "serial", "contains": "STM32F4 PA5 LOW"}, {"kind": "serial", "excludes": "STM32F4 SOFTWARE RESET"}
+      ]
+    }
+  },
+  {
+    "project": "stm32f4-mirror-raw", "firmware_dir": "lab-stm32f4", "image_file": "firmware.bin",
+    "target": "stm32f411ceu6", "status": "pass",
+    "component": {"mpn": "STM32F411CEU6", "footprint": "Project:stm32f411-ufqfpn48", "pins": {"18": "input", "15": "output"}, "mcu": null},
+    "expected_checks": [{"kind": "pulse", "gpio": 5, "status": "pass"}],
+    "scenario": {
+      "id": "functional", "observe_from_ns": 1000000000, "end_ns": 9000000000, "pulls": {"16": 0},
+      "inputs": [{"at_ns": 4000000000, "gpio": 16, "level": 1}, {"at_ns": 5000000000, "gpio": 16, "level": 0}],
+      "checks": [{"kind": "pulse", "gpio": 5, "level": 1, "min_ns": 800000000, "max_ns": 1200000000}]
+    }
+  },
+  {
+    "project": "stm32f4-no-stimulus-fail", "firmware_dir": "lab-stm32f4", "image_file": "firmware.elf",
+    "target": "stm32f411ceu6", "status": "fail",
+    "component": {"mpn": "STM32F411CEU6", "footprint": "Project:stm32f411-ufqfpn48", "pins": {"18": "input", "15": "output"}, "mcu": null},
+    "expected_checks": [{"kind": "pulse", "gpio": 5, "status": "fail"}],
+    "scenario": {
+      "id": "functional", "observe_from_ns": 1000000000, "end_ns": 9000000000, "pulls": {"16": 0}, "inputs": [],
+      "checks": [{"kind": "pulse", "gpio": 5, "level": 1, "min_ns": 1800000000, "max_ns": 2200000000}]
+    }
+  },
+  {
+    "project": "stm32f4-release-reset", "firmware_dir": "lab-stm32f4", "image_file": "firmware.elf",
+    "target": "stm32f411ceu6", "status": "unknown",
+    "component": {"mpn": "STM32F411CEU6", "footprint": "Project:stm32f411-ufqfpn48", "pins": {"18": "input", "15": "output"}, "mcu": null},
+    "expected_checks": [
+      {"kind": "serial", "contains": "STM32F4 PA5 RELEASED", "status": "unknown"},
+      {"kind": "serial", "contains": "STM32F4 SOFTWARE RESET", "status": "unknown"}
+    ],
+    "scenario": {
+      "id": "functional", "observe_from_ns": 1000000000, "end_ns": 14000000000, "pulls": {"16": 0},
+      "inputs": [{"at_ns": 10000000000, "gpio": 16, "level": 1}, {"at_ns": 13000000000, "gpio": 16, "level": 0}],
+      "checks": [{"kind": "serial", "contains": "STM32F4 PA5 RELEASED"}, {"kind": "serial", "contains": "STM32F4 SOFTWARE RESET"}]
+    }
   }
 ]
