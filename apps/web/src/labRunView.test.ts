@@ -1,7 +1,13 @@
 import { expect, test } from 'vitest'
 import { pressBlock, serialParts, serialView } from './labRunView'
+import { serialPinNames } from './LabRunView.tsx'
 import { foundSession, newSession } from './liveSession'
 import { appendSerial, EMPTY_TAIL, LEAD_BYTES, SERIAL_PART_BYTES } from './serialTail'
+
+test('serial text names a pin by its port only on port-named targets', () => {
+  expect(serialPinNames('stm32f411ceu6', 5)).toEqual(['PA5'])
+  expect(serialPinNames('esp32-c6-mini-1-n4', 5)).toEqual(['GPIO5', 'GPIO 5'])
+})
 
 test('press block reasons have the required precedence', () => {
   const base = { canWrite: true, current: true, phase: 'on' as const, injectable: [2], gpio: 2 }

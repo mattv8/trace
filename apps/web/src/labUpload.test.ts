@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { checkFile, checkSet, formatBytes, guessRole, probeFile, type UploadProbe, type UploadRole } from './labUpload'
+import { checkFile, checkSet, emptyDeviceUploadPrompt, formatBytes, guessRole, isSingleFileUpload, probeFile, uploadAccept, uploadPickerPrompt, type UploadProbe, type UploadRole } from './labUpload'
 
 const flashBytes = 4_194_304
 const probe = (name: string, size: number, at0: number[] = [], at1000: number[] = [], at8000: number[] = []): UploadProbe =>
@@ -21,6 +21,93 @@ const c6Boot = probe('bootloader.bin', 22_480, header(13))
 const c6App = probe('firmware.bin', 161_584, header(13))
 const c6Flash = probe('flash.bin', flashBytes, header(13), [0xff], [0xaa, 0x50])
 const classicFlash = probe('flash.bin', flashBytes, [0xff], header(0), [0xaa, 0x50])
+const armUpload = { mode: 'single' as const, family: 'STM32F4', roles: ['elf', 'raw'] as ('elf' | 'raw')[], accept: '.elf,.bin,application/octet-stream', max_flash_bytes: 524288, max_transfer_bytes: 4194304, flash_base: 0x08000000, sram_base: 0x20000000, sram_bytes: 131072 }
+const armTarget = { target: 'stm32f411ceu6', flashBytes: 524288, upload: armUpload }
+const armProbe = (bytes: Uint8Array, name = 'app.bin'): UploadProbe => ({ ...probe(name, bytes.length, Array.from(bytes.slice(0, 24))), head: bytes })
+function rawImage(size = 32): Uint8Array {
+  const bytes = new Uint8Array(size)
+  const view = new DataView(bytes.buffer)
+  view.setUint32(0, 0x20020000, true)
+  view.setUint32(4, 0x08000009, true)
+  return bytes
+}
+function elfImage(size = 128): Uint8Array {
+  const bytes = new Uint8Array(size)
+  const view = new DataView(bytes.buffer)
+  bytes.set([0x7f, 0x45, 0x4c, 0x46, 1, 1, 1])
+  view.setUint16(16, 2, true); view.setUint16(18, 40, true); view.setUint32(20, 1, true)
+  view.setUint32(28, 52, true); view.setUint16(42, 32, true); view.setUint16(44, 1, true)
+  view.setUint32(52, 1, true); view.setUint32(56, 96, true)
+  view.setUint32(60, 0x08000000, true); view.setUint32(64, 0x08000000, true)
+  view.setUint32(68, 32, true); view.setUint32(72, 32, true)
+  bytes.set(rawImage(), 96)
+  return bytes
+}
+
+describe('single-file ARM uploads', () => {
+  it('provides profile-driven copy and preserves Espressif copy', () => {
+    expect(isSingleFileUpload(armUpload)).toBe(true)
+    expect(uploadAccept(armUpload)).toBe(armUpload.accept)
+    expect(uploadAccept()).toBe('.bin,application/octet-stream')
+    expect(uploadPickerPrompt(armTarget)).toBe('or drop one .elf file here, or one raw .bin flash image of up to 512 KiB')
+    expect(uploadPickerPrompt(classicTarget)).toContain('bootloader.bin')
+    expect(emptyDeviceUploadPrompt(armUpload)).toBe('No firmware for this revision. Upload one .elf file or raw .bin flash image.')
+    expect(emptyDeviceUploadPrompt()).toContain('partition table')
+  })
+  it('recognizes magic and rejects more than one file', () => {
+    expect(guessRole(armProbe(elfImage()), armTarget)).toBe('elf')
+    expect(guessRole(armProbe(rawImage()), armTarget)).toBe('raw')
+    expect(checkSet([entry(armProbe(rawImage()), 'raw'), entry(armProbe(rawImage()), 'raw')], armTarget)).toBe('Upload one firmware file, not 2. Choose it again.')
+    expect(checkSet([entry(armProbe(rawImage()), 'raw')], armTarget)).toBe('')
+  })
+  it('validates raw vectors and linked offsets', () => {
+    expect(checkFile(armProbe(rawImage()), 'raw', armTarget)).toBe('')
+    // An odd-length image is padded with 0xFF before the server reads its vectors, so a reset vector on its last byte is valid.
+    expect(checkFile(armProbe(rawImage(9)), 'raw', armTarget)).toBe('')
+    const bad = rawImage(); new DataView(bad.buffer).setUint32(4, 0x08004001, true)
+    expect(checkFile(armProbe(bad), 'raw', armTarget)).toContain('not built to start')
+    bad[0] = 1
+    expect(checkFile(armProbe(bad), 'raw', armTarget)).toContain('does not look like')
+  })
+  it('validates ELF segments without counting debug data', () => {
+    expect(checkFile(armProbe(elfImage(1_200_000)), 'elf', armTarget)).toBe('')
+    const wrong = elfImage(); new DataView(wrong.buffer).setUint16(18, 3, true)
+    expect(checkFile(armProbe(wrong), 'elf', armTarget)).toContain('different chip')
+    const sram = elfImage(); new DataView(sram.buffer).setUint32(64, 0x20000000, true)
+    expect(checkFile(armProbe(sram), 'elf', armTarget)).toContain('addresses')
+  })
+  it('rejects invalid ELF headers, segments, vectors and transfer sizes', () => {
+    for (const version of [0, 2]) {
+      const wrongVersion = elfImage(); new DataView(wrongVersion.buffer).setUint32(20, version, true)
+      expect(checkFile(armProbe(wrongVersion), 'elf', armTarget)).toBe('app.bin does not look like an STM32F4 ELF file.')
+    }
+    const truncated = elfImage().slice(0, 60)
+    expect(checkFile(armProbe(truncated), 'elf', armTarget)).toContain('does not look like')
+    const invalidVector = elfImage(); invalidVector[96] = 1
+    expect(checkFile(armProbe(invalidVector), 'elf', armTarget)).toContain('does not look like')
+    const invalidLength = elfImage(); new DataView(invalidLength.buffer).setUint32(68, 33, true)
+    expect(checkFile(armProbe(invalidLength), 'elf', armTarget)).toContain('does not look like')
+    expect(checkFile({ ...armProbe(elfImage()), size: armUpload.max_transfer_bytes + 1 }, 'elf', armTarget)).toContain('at most 4 MiB')
+    expect(checkFile({ ...armProbe(rawImage()), size: armUpload.max_flash_bytes + 1 }, 'raw', armTarget)).toContain('at most 512 KiB')
+  })
+  it('reads ELF beyond the first 64 KiB and bounds probe reads', async () => {
+    const bytes = elfImage(1_200_000)
+    const view = new DataView(bytes.buffer)
+    view.setUint32(56, 1_100_000, true)
+    bytes.set(rawImage(), 1_100_000)
+    const result = await probeFile(Object.assign(new Blob([new Uint8Array(bytes)]), { name: 'debug.elf' }))
+    expect(result.head?.length).toBe(bytes.length)
+    expect(checkFile(result, 'elf', armTarget)).toBe('')
+  })
+  it('rejects unsupported formats before raw validation', () => {
+    expect(checkFile(armProbe(new TextEncoder().encode(':12345678\n')), 'raw', armTarget)).toContain('Intel HEX')
+    expect(checkFile(armProbe(new Uint8Array([0x55, 0x46, 0x32, 0x0a, 0x57, 0x51, 0x5d, 0x9e])), 'raw', armTarget)).toContain('UF2')
+    expect(checkFile(armProbe(new Uint8Array(header(0))), 'raw', armTarget)).toContain('different chip')
+    const uf2 = armProbe(new Uint8Array([0x55, 0x46, 0x32, 0x0a, 0x57, 0x51, 0x5d, 0x9e]), 'app.uf2')
+    expect(guessRole(uf2, armTarget)).toBe('raw')
+    expect(checkFile(uf2, 'raw', armTarget)).toBe('app.uf2 is a UF2 file. Upload the .elf or .bin file from the same build.')
+  })
+})
 
 describe('board-specific firmware uploads', () => {
   it.each([

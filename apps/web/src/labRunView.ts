@@ -4,12 +4,13 @@ import { RECORD_WORDS } from './labPins'
 import { formatBytes, serialNote } from './labSerial'
 import { isOpen, type RunSerial } from './runData'
 import { heldBytes, partCount, SERIAL_PART_BYTES, type SerialTail } from './serialTail'
+import { formatFirmwarePin } from './firmwarePins'
 
-export function pressBlock(input: { canWrite: boolean; current: boolean; phase: SessionPhase; injectable: number[]; gpio: number | null }): string {
+export function pressBlock(input: { canWrite: boolean; current: boolean; phase: SessionPhase; injectable: number[]; gpio: number | null; target?: string }): string {
   if (!input.canWrite) return 'Only owners and editors can press buttons.'
   if (!input.current) return 'The design changed. Power off and on again to press buttons.'
   if (input.phase !== 'on') return 'The device is not on yet.'
-  if (input.gpio === null || !input.injectable.includes(input.gpio)) return `Can't be pressed now: the firmware isn't reading ${input.gpio === null ? 'this pin' : `GPIO${input.gpio}`}.`
+  if (input.gpio === null || !input.injectable.includes(input.gpio)) return `Can't be pressed now: the firmware isn't reading ${input.gpio === null ? 'this pin' : formatFirmwarePin(input.target ?? '', input.gpio)}.`
   return ''
 }
 

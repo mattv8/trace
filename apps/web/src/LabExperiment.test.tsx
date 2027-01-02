@@ -6,6 +6,16 @@ import type { FirmwareRun } from './firmwareLive'
 const run: FirmwareRun = { id: 'r', kind: 'qualification', status: 'pass', revision: 'r', ref: 'U1', target: 'esp', image: 'image', origin: 'hosted', scenario: { id: 'scenario', end_ns: 1, inputs: [], feedback: [], pulls: {} }, checks: [] }
 const props = { run, pins: { '2': 'LED' }, current: true, canWrite: true, unavailable: '', interactive: true, busy: false, notice: '', problem: '', onStart: () => {}, onInject: () => {} }
 
+test('names STM32 injectable pins using ports', () => {
+  const html = renderToStaticMarkup(<LabExperiment {...props} run={{ ...run, target: 'stm32f411ceu6', kind: 'experiment', status: 'running', injectable: [5] }} />)
+  expect(html).toContain('<option value="5">PA5')
+})
+test('does not repeat a port name that is also the net name of the pin', () => {
+  const stm32 = { ...run, target: 'stm32f411ceu6', kind: 'experiment' as const, status: 'running' as const, injectable: [5] }
+  expect(renderToStaticMarkup(<LabExperiment {...props} run={stm32} pins={{ '5': 'PA5' }} />)).toContain('<option value="5">PA5</option>')
+  expect(renderToStaticMarkup(<LabExperiment {...props} run={stm32} pins={{ '5': 'LED' }} />)).toContain('<option value="5">PA5 LED</option>')
+})
+
 test('limits experiment controls to scenario runs and explains disabled starts', () => {
   for (const kind of ['start', 'live'] as const) expect(renderToStaticMarkup(<LabExperiment {...props} run={{ ...run, kind }} />)).toBe('')
   for (const [override, reason] of [[{ canWrite: false }, 'Write access is required.'], [{ current: false }, 'Switch to the latest revision.'], [{ unavailable: 'Unavailable.' }, 'Unavailable.']] as const) {

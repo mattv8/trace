@@ -21,6 +21,17 @@ const props = {
 }
 
 describe('LabPins', () => {
+  it('renders STM32 pins in numeric order with raw hooks and accessible names', () => {
+    const pins: PinEvent[] = [16, 10, 5].map(gpio => ({ at_ns: 0, kind: 'gpio', gpio, level: 1 }))
+    const html = renderToStaticMarkup(<LabPins {...props} {...ofEvents(pins)} target="stm32f411ceu6" labels={{}} />)
+    expect(html).toContain('data-firmware-gpio="5-gpio"')
+    expect(html).toContain('data-firmware-gpio="10-gpio"')
+    expect(html).toContain('data-firmware-gpio="16-gpio"')
+    expect(['5-gpio', '10-gpio', '16-gpio'].map(key => html.indexOf(`data-firmware-gpio="${key}"`))).toEqual(
+      ['5-gpio', '10-gpio', '16-gpio'].map(key => html.indexOf(`data-firmware-gpio="${key}"`)).sort((a, b) => a - b))
+    for (const pin of ['PA5', 'PA10', 'PB0']) expect(html).toContain(pin)
+    expect(html).toContain('aria-label="PA5')
+  })
   it('renders finished replay lanes and their readout', () => {
     const html = renderToStaticMarkup(<LabPins {...props} />)
     expect(html).toContain('>Play</button>')

@@ -1,6 +1,7 @@
 import { Fragment, useId, useState } from 'react'
 import { amountText } from './LabChecks'
 import { MetaRow } from './MetaRow'
+import { formatFirmwarePinSpeech } from './firmwarePins'
 import type { ConverterSlopeVisual, FirmwareChecksVisual, ParameterRangeVisual, ReleaseDecisionValueOrigin, ReleaseDecisionVisual as Visual, SolverStepVisual } from './types'
 
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
@@ -252,6 +253,7 @@ function SolverVisual({ visual, captionId }: { visual: SolverStepVisual; caption
 
 function FirmwareVisual({ visual, captionId, onOpenFirmwareLab }: { visual: FirmwareChecksVisual; captionId: string; onOpenFirmwareLab?: () => void }) {
   const [expanded, setExpanded] = useState(false)
+  const pinTarget = visual.target ?? ''
   const rank = { fail: 0, unknown: 1, pass: 2 }
   const checks = [...visual.checks].sort((a, b) => rank[a.status] - rank[b.status])
   const failed = checks.filter(check => check.status === 'fail').length
@@ -269,7 +271,7 @@ function FirmwareVisual({ visual, captionId, onOpenFirmwareLab }: { visual: Firm
         : [`after ${time(check.observe_from_ns)} to ${time(visual.end_ns)} chip time`, ...(check.min_ns === null ? [] : [`min ${time(check.min_ns)}`]), ...(check.max_ns === null ? [] : [`max ${time(check.max_ns)}`])]
       return <li className="release-decision-fw-check" data-firmware-check key={`${identity}-${occurrence}`}>
         <span className="badge" data-status={check.status === 'unknown' ? 'warning' : check.status}>{check.status === 'fail' ? 'Fail' : check.status === 'unknown' ? 'Not verified' : 'Pass'}</span>
-        <span className="mono">{check.kind === 'serial' ? 'UART' : `GPIO ${check.gpio}`} ({check.kind})</span>
+        <span className="mono">{check.kind === 'serial' ? 'UART' : check.gpio === null ? 'GPIO null' : formatFirmwarePinSpeech(pinTarget, check.gpio)} ({check.kind})</span>
         <MetaRow items={window} /><span>{check.detail}</span>
       </li>
     })}</ul>

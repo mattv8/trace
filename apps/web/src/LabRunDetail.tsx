@@ -11,6 +11,23 @@ import { ResizeHandle } from './ResizeHandle'
 import { useRefusalInView } from './useRefusalInView'
 import { useContainerWidthBand, useIsomorphicLayoutEffect, useResizablePane } from './useResizablePane'
 import './LabRunDetail.css'
+import { formatFirmwarePin, formatFirmwarePinSpeech, isPortNamedTarget } from './firmwarePins'
+
+const STM32_PORT_PIN = /\bP([A-H])(1[0-5]|[0-9])\b/i
+const NRF52_PORT_PIN = /\bP([01])\.(0[0-9]|[12][0-9]|3[01])\b/i
+
+/** Inverts formatFirmwarePin for a pin name written in the detail text of a check. */
+function gpioFromPortName(target: string, detail: string): number | undefined {
+  if (target.startsWith('stm32')) {
+    const match = STM32_PORT_PIN.exec(detail)
+    return match ? 'ABCDEFGH'.indexOf(match[1].toUpperCase()) * 16 + Number(match[2]) : undefined
+  }
+  if (target.startsWith('nrf52')) {
+    const match = NRF52_PORT_PIN.exec(detail)
+    return match ? Number(match[1]) * 32 + Number(match[2]) : undefined
+  }
+  return undefined
+}
 
 type Props = { revisionMeta?: RevisionMeta; run: FirmwareRun; times?: FirmwareTimes; now: Date; revision: string; history: string[]; problem: string; onRetry(): void; io: ReactNode; serial: ReactNode; pins: ReactNode; experiment: ReactNode; serialReadable: boolean
   ioCount?: number; serialMode?: FirmwareSerialMode; namesDevice?: boolean; hideSummary?: boolean; linkedGpios?: ReadonlySet<number>; onHoverGpio?(gpio: number | null): void; pinLabels?: Record<string, { name: string }>
@@ -123,7 +140,7 @@ export function LabRunDetail({ run, times, now, revision, revisionMeta, history,
   const responseObserved = feedbackResult && typeof feedbackResult === 'object' && 'observed' in feedbackResult ? feedbackResult.observed : undefined
   const networkReport = run.checks.find(check => check.kind === 'network')?.report
   const drives = [...(run.scenario.inputs ?? []), ...(run.scenario.analog ?? [])]
-  const driveNames = [...new Set(drives.map(({ gpio }) => pinLabels?.[String(gpio)]?.name || `GPIO${gpio}`))]
+  const driveNames = [...new Set(drives.map(({ gpio }) => pinLabels?.[String(gpio)]?.name || formatFirmwarePin(run.target ?? '', gpio)))]
   return <section id="firmware-run-detail" ref={detailRef} aria-labelledby="firmware-run-title" className="lab-run-detail"
     onFocusCapture={event => {
       const id = (event.target as Element | null)?.id
@@ -173,7 +190,7 @@ export function LabRunDetail({ run, times, now, revision, revisionMeta, history,
         {networkReport && <div id="firmware-experiment-network-observations">
           {([['dns_count', 'DNS queries'], ['dns_answer_count', 'DNS answers'], ['upgrade_count', 'upgrades'], ['reconnect_count', 'reconnects']] as const).map(([key, label]) =>
             typeof networkReport[key] === 'number' ? <p key={key}>Observed {label}: {networkReport[key]}</p> : null)}
-          {typeof networkReport.gpio_at_ns === 'number' && <p>Observed GPIO {run.scenario.network.gpio} at {chipSecondsText(networkReport.gpio_at_ns)} chip time after the peer message. Timing alone does not establish causation.</p>}
+          {typeof networkReport.gpio_at_ns === 'number' && <p>Observed {formatFirmwarePinSpeech(run.target ?? '', run.scenario.network.gpio)} at {chipSecondsText(networkReport.gpio_at_ns)} chip time after the peer message. Timing alone does not establish causation.</p>}
         </div>}
       </div>}
       {!!run.scenario.uart?.length && <div id="firmware-experiment-uart">{run.scenario.uart.map(write => <p key={`${write.uart}-${write.at_ns}`}>UART{write.uart} timed write at {chipSecondsText(write.at_ns)}, {write.baud} baud</p>)}</div>}
@@ -205,15 +222,20 @@ export function LabRunDetail({ run, times, now, revision, revisionMeta, history,
         const word = check.status === 'pass' ? 'Pass' : check.status === 'fail' ? 'Failed' : check.status === 'error' ? 'Error' : 'Not verified'
         const scenarioCheck = run.scenario.checks?.[index]
         const scenarioGpio = scenarioCheck && 'gpio' in scenarioCheck && (!check.kind || check.kind === scenarioCheck.kind) ? scenarioCheck.gpio : undefined
-        const detailMatch = /\bGPIO\s*(\d+)\b/i.exec(check.detail)
-        const candidate = check.gpio ?? check.report?.gpio ?? scenarioGpio ?? (detailMatch ? Number(detailMatch[1]) : undefined)
+        // A serial check quotes the firmware's output, so its detail names no pin of this device.
+        const namesPin = check.kind !== 'serial'
+        const onPortTarget = isPortNamedTarget(run.target ?? '')
+        const structuredGpio = typeof check.gpio === 'number' ? check.gpio : null
+        const detailMatch = namesPin && !onPortTarget ? /\bGPIO\s*(\d+)\b/i.exec(check.detail) : null
+        const portGpio = namesPin && onPortTarget ? gpioFromPortName(run.target ?? '', check.detail) : undefined
+        const candidate = structuredGpio ?? check.report?.gpio ?? scenarioGpio ?? (detailMatch ? Number(detailMatch[1]) : portGpio)
         const gpio = typeof candidate === 'number' && Number.isInteger(candidate) ? candidate : undefined
         const pinName = gpio !== undefined ? pinLabels?.[String(gpio)]?.name : undefined
         return <div className="record-row" data-firmware-check={check.detail} data-linked={gpio !== undefined && linkedGpios?.has(gpio) ? 'true' : undefined} tabIndex={gpio === undefined ? undefined : 0} key={`${check.detail}-${index}`}
           onMouseEnter={gpio === undefined ? undefined : () => onHoverGpio?.(gpio)} onMouseLeave={gpio === undefined ? undefined : () => onHoverGpio?.(null)}
           onFocus={gpio === undefined ? undefined : () => onHoverGpio?.(gpio)} onBlur={gpio === undefined ? undefined : event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) onHoverGpio?.(null) }}>
           <span><span className="badge" data-status={tone}>{word}</span></span>
-          <span>{gpio !== undefined && <>{pinName ? <><strong>{pinName}</strong> <span className="mono muted">GPIO{gpio}</span></> : <span className="mono">GPIO{gpio}</span>}{' '}</>}{check.detail}</span></div>
+          <span>{gpio !== undefined && <>{pinName ? <><strong>{pinName}</strong> <span className="mono muted">{formatFirmwarePin(run.target ?? '', gpio)}</span></> : <span className="mono">{formatFirmwarePin(run.target ?? '', gpio)}</span>}{' '}</>}{check.detail}</span></div>
       }) : <p>{open || isActive(run) ? 'Checked when the run has ended.' : ending.code && ending.code !== 'CRASHED' ? 'Not checked, because the run ended early.' : 'No checks reported.'}</p>}</div>
     </section>}
     {!run.scenario.coupled && !run.scenario.network && experiment}

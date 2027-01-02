@@ -44,11 +44,21 @@
   text-align: end;
 }
 
+.lab-upload-type {
+  min-height: var(--h-control);
+  display: flex;
+  align-items: center;
+  padding-inline: var(--space-2);
+}
+
 .lab-upload-problem {
   grid-column: 1 / -1;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 @container (max-width: 599px) {
   .lab-upload-row { grid-template-columns: minmax(0, 1fr) 72px; }
-  .lab-upload-row .field-quiet { grid-column: 1 / -1; grid-row: 2; }
+  .lab-upload-row .field-quiet, .lab-upload-row .lab-upload-type { grid-column: 1 / -1; grid-row: 2; }
+  .lab-upload-row .lab-upload-type { padding-inline: 0; }
 }

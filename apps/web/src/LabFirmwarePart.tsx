@@ -223,7 +223,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
   function renderDevice(mcu: FirmwareCapabilities['mcus'][number], loaded: FirmwareCapabilities) {
     const { ref } = mcu
     const note = lab.note(ref)
-    return <LabDevice revisionMeta={project} key={ref} mcu={mcu} flashBytes={loaded.flash?.[mcu.target] ?? 0}
+    return <LabDevice revisionMeta={project} key={ref} mcu={mcu} flashBytes={loaded.flash?.[mcu.target] ?? 0} uploadProfile={loaded.profiles?.[mcu.target]?.upload}
       assignment={loaded.assignments?.[ref]} upload={loaded.uploads?.[ref]} scenarios={scenarioRows({ ...loaded, runs, endings }, ref)} reusable={history?.reusable[ref]}
       unavailable={firmwareUnavailableReason(loaded, mcu.target)} canWrite={canWrite} current={current} now={now} projectName={name}
       busy={live.busy && powered.ref === ref ? 'power' : note.busy} problem={problemAt(note, 'device')} notice={note.notice}
@@ -249,6 +249,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
 
   const namesDevice = (found?.length ?? 0) > 1 || open.firmware.some(run => isOpen(run) && !hasDevice(run.firmware.ref)) || [...rows, ...olderRows].some(run => !hasDevice(run.ref))
   const liveMcu = found?.find(mcu => mcu.ref === live.session?.ref)
+  const liveDevice = capabilities && found?.find(item => firmwareSupportsLive(capabilities, item.target))
   const assignment = liveMcu && capabilities?.assignments?.[liveMcu.ref]
   const runList = isOpenPart && <LabOpenRuns revisionMeta={project} session={session} state={{ ...open, starting: lab.isStarting ? { revision, again: null } : null }} entries={entries} revision={revision} canRun={canWrite}
     isCurrentRevision={id => current && id === revision} firmware={{
@@ -291,8 +292,8 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
         ending={{ code: endings[shown.id], limitS: open.limitS, canRun: canWrite, isCurrentRevision: current && shown.revision === revision, isStarting: lab.isStarting, problem: problemAt(lab.note(shown.ref), `again ${shown.id}`), onAgain: (run, limitS) => void repeat(run, limitS) }} /> : found?.length ? <section id="lab-firmware-idle" className="panel" aria-labelledby="lab-firmware-idle-title">
           <div className="empty-state">
             <p id="lab-firmware-idle-title" className="empty-state-title">No firmware runs yet</p>
-            <p>{firmwareSupportsLive(capabilities, found[0].target)
-              ? `Power on${namesDevice ? ` ${found[0].ref}` : ''} for a live session, or run a scenario.`
+            <p>{liveDevice
+              ? `Power on${namesDevice ? ` ${liveDevice.ref}` : ''} for a live session, or run a scenario.`
               : 'Run a scripted scenario.'}</p>
           </div>
         </section> : null}

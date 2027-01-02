@@ -29,6 +29,9 @@ const firmware: FirmwareChecksVisual = {
 }
 const html = (visual?: Visual) => renderToStaticMarkup(<ReleaseDecisionVisual visual={visual} captionId="caption" />)
 
+test('uses the visual target for firmware check pin names', () => {
+  expect(html({ ...firmware, target: 'stm32f411ceu6' })).toContain('PA5 (quiet)')
+})
 test('rejects missing, unknown and invalid numeric data', () => {
   for (const visual of [undefined, { type: 'unknown', ref: 'U1' }, { ...range, low: NaN }, { ...range, low: 11 }, { ...slope, period_s: 0 }, { ...solver, guide_step_s: Infinity }, { ...solver, benches: [{ bench: 'invalid', step_s: 0, max_step_s: null }] }, { ...firmware, end_ns: 0 }]) {
     expect(canRenderReleaseDecisionVisual(visual as Visual)).toBe(false)

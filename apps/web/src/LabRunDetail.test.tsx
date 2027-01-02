@@ -9,6 +9,12 @@ const run: FirmwareRun = { id: 'r', kind: 'qualification', status: 'pass', revis
 const ending: RunEnding = { code: undefined, limitS: 600, canRun: true, isCurrentRevision: true, isStarting: false, problem: '', onAgain: () => {} }
 const props = { open: null, ending, run, now: new Date('2025-01-01T00:01:00Z'), revision: 'new', history: ['new', 'old'], problem: '', onRetry: () => {}, io: <div>io-node</div>, serial: <div>serial-node</div>, pins: <div>pins-node</div>, experiment: <div>experiment-node</div>, serialReadable: true }
 
+test('uses the older run target for drive and check labels', () => {
+  const scenario = { ...run.scenario, inputs: [{ gpio: 5, at_ns: 0, level: 1 }] }
+  const html = renderToStaticMarkup(<LabRunDetail {...props} run={{ ...run, revision: 'old', target: 'stm32f411ceu6', scenario, checks: [{ status: 'pass', detail: 'PA5 idle' }] }} linkedGpios={new Set([5])} />)
+  expect(html).toContain('Scenario drives: PA5.')
+  expect(html).toContain('data-firmware-check="PA5 idle" data-linked="true"')
+})
 test('renders checks and content in order', () => {
   const html = renderToStaticMarkup(<LabRunDetail {...props} />)
   for (const text of ['Qualification run', 'Pass', 'Failed', 'Not verified', 'good', 'bad', 'unknown', 'abcdef123456']) expect(html).toContain(text)
@@ -40,6 +46,17 @@ test('falls back to scenario check gpio and detail text for check labels and lin
   expect(html).toContain('data-firmware-check="no observed transition" data-linked="true"')
   expect(html).toContain('<span class="mono">GPIO27</span>')
   expect(html).toContain('data-firmware-check="GPIO 27 idle" data-linked="true"')
+})
+
+test('does not take a pin from the quoted text of a serial check or from GPIO text on a port-named target', () => {
+  const scenario = { ...run.scenario, checks: [] }
+  const quoted = renderToStaticMarkup(<LabRunDetail {...props} hideSummary run={{ ...run, target: 'stm32f411ceu6', scenario, checks: [{ kind: 'serial', status: 'pass', detail: '"PA5 ready" found in serial output' }] }} linkedGpios={new Set([5])} />)
+  expect(quoted).toContain('found in serial output')
+  expect(quoted).not.toContain('data-linked')
+  expect(quoted).not.toContain('class="mono')
+  const gpioText = renderToStaticMarkup(<LabRunDetail {...props} hideSummary run={{ ...run, target: 'stm32f411ceu6', scenario, checks: [{ status: 'pass', detail: 'GPIO5 idle' }] }} linkedGpios={new Set([5])} />)
+  expect(gpioText).not.toContain('data-linked')
+  expect(gpioText).toContain('GPIO5 idle')
 })
 
 test('shows experiment provenance without exposing UART payloads', () => {

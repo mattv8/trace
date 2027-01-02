@@ -14,6 +14,16 @@ describe('firmware API', () => {
 })
 
 describe('firmware live state', () => {
+  it('uses explicit profile capabilities for any target', () => {
+    const profiles = { stm32f411ceu6: { available: false, live: false, interactive: false }, future: { available: true, live: true, interactive: true }, incomplete: { available: true, live: false } }
+    expect(live.firmwareSupportsLive({ profiles }, 'stm32f411ceu6')).toBe(false)
+    expect(live.firmwareSupportsInteractive({ profiles }, 'stm32f411ceu6')).toBe(false)
+    expect(live.firmwareSupportsInteractive({ profiles }, 'incomplete')).toBe(false)
+    expect(live.firmwareSupportsLive({ profiles }, 'future')).toBe(true)
+    expect(live.firmwareSupportsInteractive({ profiles }, 'future')).toBe(true)
+    expect(live.firmwareUnavailableReason({ origin: 'hosted', profiles }, 'stm32f411ceu6')).toBe(live.FIRMWARE_UNAVAILABLE)
+    expect(live.firmwareUnavailableReason({ origin: 'local', profiles }, 'stm32f411ceu6')).toBe('')
+  })
   it('enables writes only when loaded and requested revisions are latest', () => {
     expect(live.isCurrentLabRevision('new', 'new', ['new', 'old'])).toBe(true)
     expect(live.isCurrentLabRevision('old', 'old', ['new', 'old'])).toBe(false)

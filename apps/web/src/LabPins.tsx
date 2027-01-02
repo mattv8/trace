@@ -4,8 +4,10 @@ import { analogY56, buildLanes, formatScaledVoltage, laneWord, levelAt, levelWor
 import { digitalPath, drawEvents, drawMarks, eventsAtMarks, laneX, NARROWEST_CHANGE_PX, voltagePath56, type LaneDrawing, type TimeRange } from './pinDrawing'
 import { countUntil, eventsAt, timeAfter, timeBefore, type Stretch } from './pinRecord'
 import './LabPins.css'
+import { formatFirmwarePin, formatFirmwarePinSpeech } from './firmwarePins'
 
 type Props = {
+  target?: string
   recordState: RecordState
   mode: PinMode
   /** The end of the time axis, and how far the record goes on it. */
@@ -96,7 +98,7 @@ export function LabPins(props: Props) {
   </section>
 }
 
-function PinLanes({ mode, axisNs: pollAxisNs, reachedNs, liveReceivedAt, isLiveOn, position, onPosition, partNs, onPart, range: providedRange, picture, recordMarks, isRevealed, around, isNextKnown, isLoading, hasProblem, isPartCut, onRetry, labels, liveWindowNs, onLiveWindow, optimistic, optimisticAnalog, draggingAnalog, linkedGpios, onHoverGpio }: Props) {
+function PinLanes({ target = '', mode, axisNs: pollAxisNs, reachedNs, liveReceivedAt, isLiveOn, position, onPosition, partNs, onPart, range: providedRange, picture, recordMarks, isRevealed, around, isNextKnown, isLoading, hasProblem, isPartCut, onRetry, labels, liveWindowNs, onLiveWindow, optimistic, optimisticAnalog, draggingAnalog, linkedGpios, onHoverGpio }: Props) {
   const isLive = mode === 'live'
   const axisNs = useLiveAxis(pollAxisNs, reachedNs, isLive && !!isLiveOn, liveReceivedAt)
   const [localWindowNs, setLocalWindowNs] = useState(LIVE_SHORT_WINDOW_NS)
@@ -155,7 +157,7 @@ function PinLanes({ mode, axisNs: pollAxisNs, reachedNs, liveReceivedAt, isLiveO
     const bOrder = labels[String(b.gpio)]?.order ?? Infinity
     return (aOrder === bOrder ? 0 : aOrder - bOrder) || a.gpio - b.gpio || (a.kind === 'input' ? -1 : b.kind === 'input' ? 1 : a.kind.localeCompare(b.kind))
   })
-  const hiddenAt = (level: PinLevel) => hidden.filter(lane => levelOf(lane) === level).map(lane => `GPIO${lane.gpio}`)
+  const hiddenAt = (level: PinLevel) => hidden.filter(lane => levelOf(lane) === level).map(lane => formatFirmwarePin(target, lane.gpio))
   const styles = new Set(digital.flatMap(lane => drawing(lane.key).lines.map(line => line.style)))
   const isBusy = [...digital, ...analogLanes].some(lane => drawing(lane.key).busy.length)
   const lengths = partLengths(axisNs)
@@ -213,9 +215,9 @@ function PinLanes({ mode, axisNs: pollAxisNs, reachedNs, liveReceivedAt, isLiveO
       const prior = levelOf(lane)
       const digitalOptimistic = opt ? { ...opt, from: (prior === 0 || prior === 1) && prior !== opt.level && opt.at_ns >= range.fromNs ? prior : undefined } : undefined
       return <div className="record-row lab-pin-lane" data-firmware-gpio={lane.key} data-linked={linkedGpios?.has(lane.gpio) ? 'true' : undefined} onMouseEnter={() => onHoverGpio?.(lane.gpio)} onMouseLeave={() => onHoverGpio?.(null)} key={lane.key}>
-        <div className="lab-pin-label"><strong>{label?.name || `GPIO${lane.gpio}`}</strong>{label && <span className="mono muted"> GPIO{lane.gpio}</span>}<span className="muted lab-pin-kind">{laneWord(lane.kind)}</span></div>
+        <div className="lab-pin-label"><strong>{label?.name || formatFirmwarePin(target, lane.gpio)}</strong>{label && <span className="mono muted"> {formatFirmwarePin(target, lane.gpio)}</span>}<span className="muted lab-pin-kind">{laneWord(lane.kind)}</span></div>
         <span className="lab-pin-value">{levelText(lane)}</span>
-        <LaneGraph label={`GPIO ${lane.gpio} ${laneWord(lane.kind)}`} drawing={drawing(lane.key)} range={range} marker={marker} toPath={digitalPath} live={isLive} pending={isLive && axisNs > reachedNs ? reachedNs : undefined} optimistic={digitalOptimistic} />
+        <LaneGraph label={`${formatFirmwarePinSpeech(target, lane.gpio)} ${laneWord(lane.kind)}`} drawing={drawing(lane.key)} range={range} marker={marker} toPath={digitalPath} live={isLive} pending={isLive && axisNs > reachedNs ? reachedNs : undefined} optimistic={digitalOptimistic} />
       </div>
     })}
     {analogLanes.map((lane, index) => {
@@ -226,9 +228,9 @@ function PinLanes({ mode, axisNs: pollAxisNs, reachedNs, liveReceivedAt, isLiveO
       const scaled = voltage === undefined ? null : formatScaledVoltage(voltage, label?.scale)
       const analogOptimistic = opt ? { at_ns: opt.at_ns, mv: opt.mv, fromMv: polled !== undefined && polled !== opt.mv && opt.at_ns >= range.fromNs ? polled : undefined } : undefined
       return <div className="record-row lab-pin-lane" data-firmware-gpio={lane.key} data-linked={linkedGpios?.has(lane.pin) ? 'true' : undefined} onMouseEnter={() => onHoverGpio?.(lane.pin)} onMouseLeave={() => onHoverGpio?.(null)} key={lane.key}>
-        <div className="lab-pin-label"><strong>{label?.name || `GPIO${lane.pin}`}</strong>{label && <span className="mono muted"> GPIO{lane.pin}</span>}<span className="muted lab-pin-kind">{isLive && label?.liveSettable ? 'Voltage, set by you' : 'Voltage'}</span><div className="lab-pin-scale num" aria-hidden="true"><span>3.3 V</span><span>0</span></div></div>
+        <div className="lab-pin-label"><strong>{label?.name || formatFirmwarePin(target, lane.pin)}</strong>{label && <span className="mono muted"> {formatFirmwarePin(target, lane.pin)}</span>}<span className="muted lab-pin-kind">{isLive && label?.liveSettable ? 'Voltage, set by you' : 'Voltage'}</span><div className="lab-pin-scale num" aria-hidden="true"><span>3.3 V</span><span>0</span></div></div>
         <span className="lab-pin-value">{voltageText(lane.pin)}{scaled && <span className="muted lab-pin-kind">{scaled}</span>}</span>
-        <LaneGraph label={`GPIO ${lane.pin} Voltage`} drawing={drawing(lane.key)} range={range} marker={marker} toPath={voltagePath56} analog live={isLive} color={`var(--scope-${label?.scopeIndex ?? (index % 4 + 1)})`} pending={isLive && axisNs > reachedNs ? reachedNs : undefined} analogOptimistic={analogOptimistic} guide={draggingAnalog?.pin === lane.pin ? draggingAnalog.mv : undefined} />
+        <LaneGraph label={`${formatFirmwarePinSpeech(target, lane.pin)} Voltage`} drawing={drawing(lane.key)} range={range} marker={marker} toPath={voltagePath56} analog live={isLive} color={`var(--scope-${label?.scopeIndex ?? (index % 4 + 1)})`} pending={isLive && axisNs > reachedNs ? reachedNs : undefined} analogOptimistic={analogOptimistic} guide={draggingAnalog?.pin === lane.pin ? draggingAnalog.mv : undefined} />
       </div>
     })}
     {!!(digital.length || analogLanes.length) && <div className="lab-pin-axis-row">
@@ -236,8 +238,8 @@ function PinLanes({ mode, axisNs: pollAxisNs, reachedNs, liveReceivedAt, isLiveO
     </div>}
     <dl id="firmware-readout" className="sr-only">
       <dt>Time</dt><dd>{seconds(placeNs)}</dd>
-      {digital.map(lane => <div className="lab-pin-reading" key={lane.key}><dt>GPIO {lane.gpio} {laneWord(lane.kind)} {labels[String(lane.gpio)]?.name}</dt><dd>{levelText(lane)}</dd></div>)}
-      {analogLanes.map(lane => <div className="lab-pin-reading" key={lane.key}><dt>GPIO {lane.pin} Voltage {labels[String(lane.pin)]?.name}</dt><dd>{voltageText(lane.pin)}</dd></div>)}
+      {digital.map(lane => <div className="lab-pin-reading" key={lane.key}><dt>{formatFirmwarePinSpeech(target, lane.gpio)} {laneWord(lane.kind)} {labels[String(lane.gpio)]?.name}</dt><dd>{levelText(lane)}</dd></div>)}
+      {analogLanes.map(lane => <div className="lab-pin-reading" key={lane.key}><dt>{formatFirmwarePinSpeech(target, lane.pin)} Voltage {labels[String(lane.pin)]?.name}</dt><dd>{voltageText(lane.pin)}</dd></div>)}
     </dl>
     {isBusy && <p className="muted">Filled: changes too fast to draw at this width.{canShorten && ' Choose a shorter part under Show.'}</p>}
     {isLive && axisNs > reachedNs && <p className="muted">Shaded: not reported yet.</p>}
