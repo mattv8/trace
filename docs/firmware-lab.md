@@ -80,6 +80,7 @@ Use the full ordering code as the MPN. The supported parts are:
 |---|---|---|
 | ESP32-MINI-1-N4 | `esp32-mini-1-n4` | 4 MiB |
 | ESP32-C6-MINI-1-N4 | `esp32-c6-mini-1-n4` | 4 MiB |
+| STM32F411CEU6 | `stm32f411ceu6` | 512 KiB |
 | TinyPICO | `tinypico` | 4 MiB |
 | ESP32-WROOM-32E-N4, -H4 | `esp32-wroom-32e-n4` | 4 MiB |
 | ESP32-WROOM-32E-N8, -H8 | `esp32-wroom-32e-n8` | 8 MiB |
@@ -172,6 +173,58 @@ capture can make checks unknown; a directly observed failure still counts.
 See [the ESP-IDF fixture](esp32-lab.md#run-the-esp32-c6-fixture) for the example
 scenario and observed timings.
 
+### STM32F411CEU6
+
+Set the component MPN to `STM32F411CEU6`. Use
+`Package_DFN_QFN:QFN-48-1EP_7x7mm_P0.5mm_EP5.6x5.6mm` or
+`Package_QFP:UFQFPN-48-1EP_7x7mm_P0.5mm`, or a `Project:` footprint with an
+HTTPS source and all 36 reviewed GPIO pads. Review the pad geometry against the
+datasheet separately.
+
+The mapping follows Table 7 (UFQFPN48 pinout) of STMicroelectronics'
+[STM32F411xC/xE datasheet (DS10314)](https://www.st.com/resource/en/datasheet/stm32f411ce.pdf).
+Scenarios use the canonical integer `port * 16 + pin` (A = 0, B = 1, C = 2,
+H = 7); the design uses the UFQFPN-48 pad number.
+
+| Port pin | Scenario GPIO | Pad | Port pin | Scenario GPIO | Pad |
+|---|---:|---:|---|---:|---:|
+| PA0 | 0 | 10 | PB0 | 16 | 18 |
+| PA1 | 1 | 11 | PB1 | 17 | 19 |
+| PA2 | 2 | 12 | PB2 | 18 | 20 |
+| PA3 | 3 | 13 | PB3 | 19 | 39 |
+| PA4 | 4 | 14 | PB4 | 20 | 40 |
+| PA5 | 5 | 15 | PB5 | 21 | 41 |
+| PA6 | 6 | 16 | PB6 | 22 | 42 |
+| PA7 | 7 | 17 | PB7 | 23 | 43 |
+| PA8 | 8 | 29 | PB8 | 24 | 45 |
+| PA9 | 9 | 30 | PB9 | 25 | 46 |
+| PA10 | 10 | 31 | PB10 | 26 | 21 |
+| PA11 | 11 | 32 | PB12 | 28 | 25 |
+| PA12 | 12 | 33 | PB13 | 29 | 26 |
+| PA13 | 13 | 34 | PB14 | 30 | 27 |
+| PA14 | 14 | 37 | PB15 | 31 | 28 |
+| PA15 | 15 | 38 | PC13 | 45 | 2 |
+| PC14 | 46 | 3 | PC15 | 47 | 4 |
+| PH0 | 112 | 5 | PH1 | 113 | 6 |
+
+Upload one 32-bit little-endian ARM `.elf` executable (up to 4 MiB transfer
+size), with up to 512 KiB loaded into flash at `0x08000000..0x0807FFFF` and
+runtime segments in flash or 128 KiB SRAM at `0x20000000..0x2001FFFF`. Or upload
+one raw `.bin` flash image linked for `0x08000000`, up to 512 KiB. Intel HEX and
+three-part `firmware_build` are refused, as is cross-family `firmware_reuse`.
+
+`firmware_capabilities` reports `profiles["stm32f411ceu6"]` with
+`emulator: "renode-stm32f4"`, `available`, `live: false`,
+`interactive: false`, and the `upload` formats and limits. A
+[scripted scenario](#run-a-scenario) supports `pulls`, timed digital `inputs`,
+and `pulse`, `quiet` and `level` checks on connected reviewed pins. `serial`
+checks use USART1 TX from application entry to the first reset. Qualification
+requires observed reset-vector entry and a verified stop at `end_ns`.
+
+Live **Power on**, manual input, UART RX, analog/ADC, digital feedback,
+timers/PWM, DMA, USB, I2C, SPI, circuit coupling and simulated network peers are
+unsupported. Instruction emulation is not a hardware measurement.
+
 ### Inspect and save chip statements
 
 Call `firmware_chips(name, revision)` to see the chips of a revision. It returns
@@ -216,10 +269,10 @@ support also offers **Power on**, which opens a full-width live bench.
 Powering off restores the idle panel and **Runs**. A completed run's
 **Checks** appear prominently with its details.
 
-- **Upload firmware** takes `bootloader.bin`, `partitions.bin` and `firmware.bin`,
-  which PlatformIO writes into `.pio/build/<environment>/`. It also takes one raw
-  flash image of exactly the module's flash size. The page checks the files
-  before it sends them.
+- **Upload firmware** takes ESP32 `bootloader.bin`, `partitions.bin` and
+  `firmware.bin` from `.pio/build/<environment>/`, or one raw flash image of
+  exactly the module's flash size. For STM32F411CEU6, upload one `.elf` or raw
+  `.bin` image as described above. The page checks the files before it sends them.
 - **Power on** starts a supported classic ESP32 device that runs the uploaded
   firmware in about real time. It stays on until you press **Power off**, until the
   [time limit of the project](#time-limit-progress-and-stop) is reached, or until
@@ -393,8 +446,9 @@ to check, its checks are unknown. Its record is complete.
    upload the binaries straight from disk in two steps. First call
    `firmware_upload_prepare(name, expected, ref, ...)` with the current
    `expected` revision and MCU `ref`. Pass either `flash: {size, sha256}` for a
-   raw image of 4, 8 or 16 MiB, or `bootloader`, `partitions` and `firmware`,
-   each `{size, sha256}`, for a three-part build. This call does not change the
+    ESP32 raw image of 4, 8 or 16 MiB, or `bootloader`, `partitions` and `firmware`,
+    each `{size, sha256}`, for a three-part ESP32 build. For STM32F411CEU6, pass
+    `flash: {size, sha256}` for one `.elf` or raw `.bin` image. This call does not change the
    project. It issues a link, supersedes any earlier pending link for that chip,
    and reconciles finished run usage. It checks the revision, MCU eligibility,
    part sizes, archive capacity and the account's firmware storage budget up
@@ -424,8 +478,9 @@ to check, its checks are unknown. Its record is complete.
    `firmware_build` does **not** compile source: it assembles already-built,
    base64-encoded `bootloader_b64`, `partitions_b64`, and `firmware_b64` into
    a flash image of exactly the module's size and assigns it. `firmware_register`
-   takes `flash_b64`, an already assembled raw image of that size. Build the
-   firmware for the module's flash size: the boot loader reads the size from its
+    takes `flash_b64`, an already assembled raw ESP32 image of that size, or a
+    single STM32F411CEU6 `.elf` or raw `.bin` image. Build ESP32
+    firmware for the module's flash size: the boot loader reads the size from its
    header. Hosted MCP has an 8 MiB request limit for these, so upload raw images
    larger than 4 MiB with the direct upload or on the Lab page. Both legacy
    tools take `name`, current `expected` revision, and MCU `ref`. No remote

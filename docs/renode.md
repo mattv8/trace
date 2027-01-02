@@ -1,5 +1,10 @@
 # Local Renode GPIO capture
 
+Firmware Lab also has an integrated `renode-stm32f4` service profile for
+`STM32F411CEU6` `.elf` and `.bin` images, running in the confined `emulator`
+service. See the [Firmware Lab reference](firmware-lab.md#stm32f411ceu6) for
+its upload and scenario limits. It is separate from the local CLI below.
+
 This standalone adapter runs a **trusted local ELF**, not an API or MCP service. It uses a minimal STM32F4 platform built from Renode models and records digital PA5 output transitions. The JSON result has `target`, `events` (`time_ms`, `pin`, `level`), and `limitations`. Times are virtual simulation times, not wall-clock or measured hardware timing.
 
 ## Run the included fixture
