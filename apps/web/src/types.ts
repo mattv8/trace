@@ -165,6 +165,7 @@ export interface FirmwareChecksVisual {
   type: 'firmware_checks'
   ref: string
   scenario: string
+  target?: string
   end_ns: number
   observe_from_ns: number
   checks: FirmwareCheckVisualRow[]

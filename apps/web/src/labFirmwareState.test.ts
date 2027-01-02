@@ -16,6 +16,12 @@ const caps: FirmwareCapabilities = {
 const part = (ref: string, gpio: number, traced = true): HumanIoPart => ({ ref, gpio, traced, kind: 'led', label: '', mcu: 'U1', net: null, active: 1, released: 0, pull: null, via: null, strap: false, reason: null })
 
 describe('firmware state', () => {
+  it('deduplicates STM32 pin nets and formats scenario summaries', () => {
+    const stm = { ...caps, mcus: [{ ref: 'U1', target: 'stm32f411ceu6', pins: { '5': 'PA5' }, issues: [] }],
+      scenarios: { U1: { test: { digest: 'd', scenario: { ...scenario, inputs: [{ gpio: 5, at_ns: 0, level: 1 }] } } } } }
+    expect(pinLabels(stm, 'U1')).toEqual({})
+    expect(scenarioRows(stm, 'U1')[0].summary).toBe('1 input (PA5)')
+  })
   it('selects explicit devices or target fallback', () => {
     expect(devices(caps).map(mcu => mcu.ref)).toEqual(['U1'])
     expect(devices({ ...caps, devices: ['U2'] }).map(mcu => mcu.ref)).toEqual(['U2'])

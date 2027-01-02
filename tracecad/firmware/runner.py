@@ -16,9 +16,15 @@ from tracecad import lab_runs
 from tracecad.esp32.flash import ESP32_PROFILE, ESP32C6_PROFILE, efuse, validate_image
 from tracecad.firmware import adapter, checking, execution, owners, work
 from tracecad.firmware.allowance import RunAllowance, Storage, Turnstile, Upkeep
+from tracecad.firmware.arm_image import flatten_arm_flash
 from tracecad.firmware.emulator_service import remove_entry
 from tracecad.firmware.execution import RunFolder, open_child, open_directory
-from tracecad.firmware.inventory import inventory, target_emulator, target_module
+from tracecad.firmware.inventory import (
+    inventory,
+    target_emulator,
+    target_max_image_bytes,
+    target_module,
+)
 from tracecad.firmware.ledger import (
     MAX_EVENTS,
     QUALIFICATION_MAX_EVENTS,
@@ -30,6 +36,7 @@ from tracecad.firmware.ledger import (
 )
 from tracecad.firmware.live import LiveStore, session_check
 from tracecad.firmware.models import Scenario, check_evidence
+from tracecad.firmware.pins import SCRIPTED_PROFILES, VARIABLE_SIZE_PROFILES
 from tracecad.firmware.qualification import digest
 from tracecad.firmware.recorder import Recorder
 from tracecad.firmware.service import TARGETS, ledger_for, read_image
@@ -258,7 +265,7 @@ class _Run:
         self.store, self.name, self.ledger, self.run = store, name, ledger, run
         self.id = run["id"]
         self.profile = target_emulator(run["target"])
-        self.profile_options = {"profile": self.profile} if self.profile == ESP32C6_PROFILE else {}
+        self.profile_options = {"profile": self.profile} if self.profile in SCRIPTED_PROFILES else {}
         self.engine = ""
         self.phase = "validation"
         self.upkeep: Upkeep | None = None
@@ -283,19 +290,26 @@ class _Run:
         self.script = adapter.lab_script(self.scenario, self.mcu)
         self.flash = read_image(self.ledger.root, run["image"])
         self.part = target_module(run["target"])
-        if len(self.flash) != self.part["flash_bytes"]:
-            raise ValueError("invalid flash size")
-        validate_image(self.flash, profile=self.profile)
-        if self.profile == ESP32C6_PROFILE and backend.ready(profile=self.profile) is not True:
-            raise ValueError("C6 unavailable")
+        if self.profile in VARIABLE_SIZE_PROFILES:
+            if not 1 <= len(self.flash) <= target_max_image_bytes(run["target"]):
+                raise ValueError("invalid flash size")
+            self.flash, _ = flatten_arm_flash(self.flash, target=run["target"])
+            if backend.ready(profile=self.profile) is not True:
+                raise ValueError("STM32F4 unavailable")
+        else:
+            if len(self.flash) != self.part["flash_bytes"]:
+                raise ValueError("invalid flash size")
+            validate_image(self.flash, profile=self.profile)
+            if self.profile == ESP32C6_PROFILE and backend.ready(profile=self.profile) is not True:
+                raise ValueError("C6 unavailable")
         self.pins = {int(pin) for pin in self.mcu["pins"]}
         self.inputs = _Inputs(self.ledger, run, self.scenario)
 
     def fill(self, folder: RunFolder) -> None:
         self.phase = "staging"
         folder.create("flash.bin", self.flash)
-        del self.flash  # Up to 16 MiB, and a run may wait long for its checks.
-        folder.create("efuse.bin", b"" if self.profile == ESP32C6_PROFILE else
+        del self.flash  # A run may wait long for its checks.
+        folder.create("efuse.bin", b"" if self.profile in SCRIPTED_PROFILES else
                       efuse(b"\x02\x00\x00\x00\x00\x01", self.part["package"]))
         folder.create("lab.script", self.script.encode("ascii"))
 

@@ -1,5 +1,6 @@
 import type { HumanIoPart } from './firmwareLive'
 import { formatScaledVoltage, levelAt, voltageAt, type PinEvent } from './labPins'
+import { formatFirmwarePin } from './firmwarePins'
 
 export type IoState = 'on' | 'off' | 'unknown' | 'set'
 export type IoReading = { part: HumanIoPart; state: IoState; word: string; line: string; mv?: number; scaled?: string | null; scopeIndex?: 1 | 2 | 3 | 4 }
@@ -7,7 +8,7 @@ export type IoReading = { part: HumanIoPart; state: IoState; word: string; line:
 const LOADING = 'Loading…'
 
 /** The events are null until those at the place are loaded. */
-export function readParts(parts: HumanIoPart[], mcuRef: string, events: PinEvent[] | 'failed' | null, atNs: number): IoReading[] {
+export function readParts(parts: HumanIoPart[], mcuRef: string, events: PinEvent[] | 'failed' | null, atNs: number, target = ''): IoReading[] {
   let analogIndex = 0
   return parts.filter(part => part.traced && part.mcu === mcuRef).map(part => {
     if (part.kind === 'analog') {
@@ -24,8 +25,9 @@ export function readParts(parts: HumanIoPart[], mcuRef: string, events: PinEvent
       : part.kind === 'relay' ? (state === 'on' ? 'Closed' : state === 'off' ? 'Open' : 'Unknown')
         : (state === 'on' ? 'On' : state === 'off' ? 'Off' : 'Unknown')
     const direction = part.active === 1 ? 'high' : 'low'
-    const line = part.kind === 'button' ? `Pulls GPIO${part.gpio} ${direction}`
-      : `${part.kind === 'led' ? 'On' : 'Closed'} when GPIO${part.gpio} is ${direction}`
+    const pin = part.gpio === null ? 'GPIOnull' : formatFirmwarePin(target, part.gpio)
+    const line = part.kind === 'button' ? `Pulls ${pin} ${direction}`
+      : `${part.kind === 'led' ? 'On' : 'Closed'} when ${pin} is ${direction}`
     return { part, state, word, line }
   })
 }

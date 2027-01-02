@@ -1,12 +1,12 @@
 # Explore Firmware Lab
 
-Firmware Lab runs a program on a virtual device. It emulates firmware; it doesn’t measure a physical chip.
+Firmware Lab emulates firmware on a virtual device; it doesn’t measure a physical chip.
 
 ## 1. Open Firmware
 
-Open a project with a supported microcontroller and choose **Lab → Firmware**, then **Upload firmware**. Use only firmware you trust.
+Open a supported project and choose **Lab → Firmware**, then **Upload firmware**. Use only trusted firmware.
 
-For the **ESP32-C6-MINI-1-N4**, upload a 4 MiB flash image or the bootloader, partition table and application files. A saved C6 scenario can run from **Scenarios** once your agent writes it. C6 inputs are scripted; there's no live bench or manual input. See the [ESP32-C6 reference](https://github.com/mattv8/trace/blob/development/docs/firmware-lab.md#esp32-c6). The screenshots use a classic ESP32.
+For the **ESP32-C6-MINI-1-N4**, upload a 4 MiB flash image or the bootloader, partition table and application files. See the [ESP32-C6 reference](https://github.com/mattv8/trace/blob/development/docs/firmware-lab.md#esp32-c6). For the **STM32F411CEU6**, upload one `.elf` file or raw `.bin` flash image; see the [STM32F4 reference](https://github.com/mattv8/trace/blob/development/docs/firmware-lab.md#stm32f411ceu6). For either, run a saved scripted scenario from **Scenarios** once your agent writes it; there's no live bench or manual input. The screenshots use a classic ESP32.
 
 ![The U1 classic ESP32 device with Upload firmware and no runs yet](shot:firmware)
 
@@ -18,7 +18,7 @@ Choose **Power on** for the live bench. In **Board I/O**, hold button cards, cho
 
 ## 3. Review a run
 
-Select a run under **Runs**. Compare **Pins** with what you expected, then review **Checks**. In this example, the **quiet** check starts at 1.5 s, so it doesn’t establish the startup level.
+Select a run under **Runs**. Compare **Pins** with your expectations, then review **Checks**. Here, the **quiet** check starts at 1.5 s, so it doesn’t establish the startup level.
 
 ![Five passing checks with GPIO27’s uncertainty ending before observation](shot:firmware-checks)
 

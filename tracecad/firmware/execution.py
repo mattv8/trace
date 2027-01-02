@@ -24,8 +24,9 @@ from typing import BinaryIO, Protocol
 
 from tracecad.esp32.emulator import Launch, arguments
 from tracecad.firmware import emulator_service, kisi, seats
-from tracecad.firmware.emulator_service import C6, EMULATOR
+from tracecad.firmware.emulator_service import C6, EMULATOR, RENODE_STM32F4
 from tracecad.firmware.models import QUALIFICATION_SECONDS
+from tracecad.firmware.pins import SCRIPTED_PROFILES
 from tracecad.sim.allowance import TICK_S, Allowance, Course, Ended, Reached
 from tracecad.sim.host import machine_cores, memory_bytes
 
@@ -742,6 +743,8 @@ class DockerBackend:
         return True
 
     def ready(self, *, profile: str = EMULATOR) -> bool:
+        if profile == RENODE_STM32F4:
+            return False
         try:
             emulator_service.machine(profile)
             env = _environment()
@@ -769,6 +772,8 @@ class DockerBackend:
                 *, realtime: bool = False, faults: str | None = None, allowance: EmulatorAllowance | None = None,
                 profile: str = EMULATOR) -> str:
         """Run one QEMU process, with at most one scheduled fault, and return its immutable Docker image ID."""
+        if profile == RENODE_STM32F4:
+            raise ValueError("STM32F4 requires the emulator service")
         emulator_service.machine(profile)
         if allowance is not None and faults is not None:
             raise ValueError("scheduled faults are for evidence")
@@ -1247,11 +1252,12 @@ class ServiceBackend:
 
     _stage_type: type[RunFiles] = _Staged
 
-    def __init__(self, place: Place, binary: Path, store_root: Path):
+    def __init__(self, place: Place, binary: Path, store_root: Path, renode_root: Path = emulator_service.RENODE_ROOT):
         self.place = place
         self.directory = place.folder
         self.control = place.seat or place.folder / emulator_service.SOCKET
         self.binary = Path(binary)
+        self.renode_root = Path(renode_root)
         self._store_root = Path(store_root)
         self._unconfirmed = self._store_root / "firmware-workers" / f"{place.name}.unconfirmed"
         self._blocked_since = None
@@ -1394,6 +1400,8 @@ class ServiceBackend:
 
     def _identity(self, profile: str) -> str:
         emulator_service.machine(profile)
+        if profile == RENODE_STM32F4:
+            return emulator_service.renode_digest(self.renode_root)
         return emulator_service.c6_digest(self.binary) if profile == C6 else self.own_digest()
 
     def idle(self, *, profile: str = EMULATOR) -> bool:
@@ -1443,7 +1451,7 @@ class ServiceBackend:
 
     def _accepted(self, run_id: str, params: dict, digest: str, state: _Exchange,
                   before_retry: Callable[[], object] = lambda: None) -> bytearray:
-        if state.profile == C6:
+        if state.profile in SCRIPTED_PROFILES:
             params = {**params, "sha256": digest}
         request = {"schema": emulator_service.SCHEMA, "run": run_id, "emulator": state.profile,
                    "chip": emulator_service.machine(state.profile), "params": params}
@@ -1475,7 +1483,7 @@ class ServiceBackend:
                 profile: str = EMULATOR) -> str:
         """Run one QEMU process in the service; return its binary's identity when the run is complete."""
         _check_parameters(run_id, end_ns, pump, _longest(allowance))
-        if profile == C6 and realtime:
+        if profile in SCRIPTED_PROFILES and realtime:
             raise ValueError("unsupported ESP32-C6 realtime run")
         if peer is not None:
             if profile != EMULATOR:

@@ -1,11 +1,13 @@
 """The emulator service and the worker's service back end, with real processes and a stand-in QEMU."""
 
 import errno
+import hashlib
 import json
 import os
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,220 @@ from tracecad.sim.allowance import Ended
 
 RUN = "a" * 32
 PARTS_TABLE = {"schema": protocol.SCHEMA, "run": RUN, "emulator": "qemu-esp32", "chip": "esp32"}
+
+
+def renode_install(root):
+    files = {
+        "renode": b"#!/bin/sh\nexit 0\n",
+        "librenode_noexec.so": b"shim",
+        "tlib/Antmicro.Renode.translate-arm-m-le.so": b"tlib",
+        "bundle/Renode.dll": b"bundle",
+        "bundle/Antmicro.Renode.Peripherals.dll": b"peripherals",
+    }
+    for name, content in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    (root / "renode").chmod(0o755)
+    manifest = {name: hashlib.sha256(content).hexdigest() for name, content in files.items()
+                if not name.startswith("bundle/")}
+    bundle = sorted((name, content) for name, content in files.items() if name.startswith("bundle/"))
+    data = "".join(f"{name} {hashlib.sha256(content).hexdigest()}\n" for name, content in bundle)
+    manifest.update(bundle_files=len(bundle), bundle_sha256=hashlib.sha256(data.encode()).hexdigest())
+    (root / "renode-runtime.json").write_text(json.dumps(manifest))
+
+
+@pytest.fixture
+def renode_seat(tmp_path):
+    renode_install(tmp_path)
+    service = protocol.SeatService(tmp_path, tmp_path, tmp_path / "renode", renode_root=tmp_path)
+    yield service
+    os.close(service._root)
+
+
+def test_renode_identity_and_readiness(tmp_path, renode_seat):
+    digest = protocol.renode_digest(tmp_path)
+    service = renode_seat
+    assert {"emulator": protocol.RENODE_STM32F4, "chip": "stm32f4", "sha256": digest} in service.ready_answer()["supports"]
+    request = {**PARTS_TABLE, "emulator": protocol.RENODE_STM32F4, "chip": "stm32f4",
+               "params": {"end_ns": 100, "sha256": "0" * 64}}
+    caller, listener = socket.socketpair()
+    with caller, listener:
+        caller.sendall(protocol.encode(request))
+        assert not service._handle(listener)
+        assert protocol.decode(protocol.read_line(caller, 1)) == {"refused": "version"}
+    (tmp_path / "renode-runtime.json").write_text("{}")
+    with pytest.raises(ValueError):
+        protocol.renode_digest(tmp_path)
+
+
+def test_renode_is_refused_without_confinement(tmp_path):
+    renode_install(tmp_path)
+    service = protocol.Service(tmp_path, tmp_path / "missing", renode_root=tmp_path)
+    assert all(row["emulator"] != protocol.RENODE_STM32F4 for row in service.ready_answer()["supports"])
+    request = {**PARTS_TABLE, "emulator": protocol.RENODE_STM32F4, "chip": "stm32f4",
+               "params": {"end_ns": 100, "sha256": protocol.renode_digest(tmp_path)}}
+    caller, listener = socket.socketpair()
+    with caller, listener:
+        caller.sendall(protocol.encode(request))
+        assert not service._handle(listener)
+        assert protocol.decode(protocol.read_line(caller, 1)) == {"refused": "unavailable"}
+    with pytest.raises(protocol.Refused, match="unavailable"):
+        service._start(protocol._request(request))
+    seat = protocol.SeatService(tmp_path, tmp_path, tmp_path / "missing", renode_root=tmp_path)
+    try:
+        assert any(row["emulator"] == protocol.RENODE_STM32F4 for row in seat.ready_answer()["supports"])
+    finally:
+        os.close(seat._root)
+
+
+@pytest.mark.parametrize("damage", ["tlib", "binary", "bundle", "modified_dll", "deleted_dll", "symlink"])
+def test_renode_damaged_installation_is_unavailable(tmp_path, renode_seat, damage):
+    assert protocol.renode_digest(tmp_path)
+    if damage == "tlib":
+        (tmp_path / "tlib/Antmicro.Renode.translate-arm-m-le.so").unlink()
+    elif damage == "binary":
+        (tmp_path / "renode").write_bytes(b"modified")
+    elif damage == "bundle":
+        shutil.rmtree(tmp_path / "bundle")
+    elif damage == "modified_dll":
+        (tmp_path / "bundle/Renode.dll").write_bytes(b"modified")
+    elif damage == "deleted_dll":
+        (tmp_path / "bundle/Renode.dll").unlink()
+    else:
+        (tmp_path / "bundle/link").symlink_to(tmp_path / "renode")
+    with pytest.raises((ValueError, OSError)):
+        protocol.renode_digest(tmp_path)
+    with pytest.raises(protocol.Refused, match="unavailable"):
+        renode_seat._identity(protocol.RENODE_STM32F4)
+    assert all(row["emulator"] != protocol.RENODE_STM32F4 for row in renode_seat.ready_answer()["supports"])
+
+
+def test_renode_child_limits(monkeypatch):
+    limits = []
+    monkeypatch.setattr(protocol, "_largest_file", lambda: 128 * 1024 * 1024)
+    monkeypatch.setattr(protocol.resource, "setrlimit", lambda kind, value: limits.append((kind, value)))
+    monkeypatch.setattr(protocol, "_prctl", lambda *_args: None)
+    protocol._renode_child_limits()
+    assert limits == [(protocol.resource.RLIMIT_FSIZE, (64 * 1024 * 1024,) * 2)]
+    service = protocol.Service.__new__(protocol.Service)
+    service._prepare_child(True, protocol.RENODE_STM32F4)()
+    assert limits[-1] == (protocol.resource.RLIMIT_FSIZE, (64 * 1024 * 1024,) * 2)
+    assert protocol.MAX_OUTPUT == 16 * 1024 * 1024
+
+
+def test_seat_backend_renode_readiness_and_allowance_limit(tmp_path, monkeypatch):
+    scratch = ROOT / ".sessions" / "renode-stm32-stage1"
+    scratch.mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(scratch)
+    with tempfile.TemporaryDirectory(dir=".") as short:
+        shared = Path(Path(short).name) / "shared"
+        shared.mkdir()
+        files = tmp_path / "files"
+        files.mkdir()
+        renode_install(tmp_path)
+        binary = tmp_path / "renode"
+        binary.write_text(
+            f"#!{sys.executable}\n"
+            "import os,time\n"
+            "open(os.path.join(os.environ['TRACE_RUN_ROOT'], 'uart.log'), 'wb').truncate(16777217)\n"
+            "time.sleep(10)\n"
+        )
+        manifest_path = tmp_path / "renode-runtime.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["renode"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+        manifest_path.write_text(json.dumps(manifest))
+        marker = tmp_path / "confined"
+        monkeypatch.setattr(protocol.seats, "_check_room", lambda _: None)
+        monkeypatch.setattr(protocol.confine, "confine", lambda: marker.write_text("called"))
+        reception = protocol.seats.Reception(shared, 1)
+        reception.open()
+        service = protocol.SeatService(shared, files, binary, renode_root=tmp_path)
+        backend = execution.SeatBackend(
+            execution.Place("test", shared, frozenset(), shared / protocol.seats.seat_socket(1)),
+            binary, tmp_path, renode_root=tmp_path,
+        )
+        thread = None
+        try:
+            service.open()
+            thread = threading.Thread(target=service.serve, daemon=True)
+            thread.start()
+            assert backend.ready(profile=protocol.RENODE_STM32F4)
+            request = {**PARTS_TABLE, "emulator": protocol.RENODE_STM32F4, "chip": "stm32f4",
+                       "params": {"end_ns": 100, "sha256": "0" * 64}}
+            with backend._connect(5) as connection:
+                connection.sendall(protocol.encode(request))
+                assert protocol.decode(protocol.read_line(connection, 5)) == {"refused": "version"}
+            with backend.stage(RUN, None) as staged:
+                for name in execution.INPUTS:
+                    staged.create(name, b"")
+                with pytest.raises(Ended) as ended:
+                    backend.execute(RUN, staged, 100, list, allowance=Allowance(), profile=protocol.RENODE_STM32F4)
+                assert ended.value.code == "OUTPUT"
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+            assert marker.read_text() == "called"
+        finally:
+            backend.close()
+            if service._claim is not None:
+                service._claim.give_back()
+            reception.close()
+            os.close(service._root)
+
+
+def test_renode_request_validation():
+    message = {**PARTS_TABLE, "emulator": protocol.RENODE_STM32F4, "chip": "stm32f4",
+               "params": {"end_ns": 100, "sha256": "a" * 64}}
+    assert protocol._request(message).part.profile == protocol.RENODE_STM32F4
+    for extra in ({"realtime": True}, {"peer": None}, {"sha256": "bad"}):
+        with pytest.raises(protocol.ProtocolError):
+            protocol._request({**message, "params": {**message["params"], **extra}})
+
+
+def test_renode_launch_environment(tmp_path, monkeypatch, renode_seat):
+    binary = tmp_path / "renode"
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    service = renode_seat
+    captured = {}
+
+    def popen(command, **kwargs):
+        captured.update(command=command, **kwargs)
+        return object()
+
+    monkeypatch.setattr(protocol.subprocess, "Popen", popen)
+    calls = []
+    monkeypatch.setattr(protocol, "_renode_child_limits", lambda: calls.append("limits"))
+    monkeypatch.setattr(protocol.confine, "confine", lambda: calls.append("confine"))
+    request = protocol._request({**PARTS_TABLE, "emulator": protocol.RENODE_STM32F4, "chip": "stm32f4",
+                                 "params": {"end_ns": 100, "sha256": "a" * 64}})
+    _, stderr = service._start(request)
+    stderr.close()
+    assert captured["command"][:4] == [str(binary), "--disable-xwt", "--console", "-e"]
+    assert captured["stdin"] == subprocess.PIPE
+    assert captured["env"]["LD_PRELOAD"] == str(tmp_path / "librenode_noexec.so")
+    assert captured["env"]["DOTNET_EnableWriteXorExecute"] == "0"
+    assert captured["env"]["TRACE_RUN_ROOT"] == str(tmp_path / RUN)
+    assert captured["env"]["TRACE_END_NS"] == "100"
+    captured["preexec_fn"]()
+    assert calls == ["limits", "confine"]
+
+
+def test_renode_completion_requires_exact_end_marker(renode_seat):
+    service = renode_seat
+    request = protocol._request({**PARTS_TABLE, "emulator": protocol.RENODE_STM32F4, "chip": "stm32f4",
+                                 "params": {"end_ns": 100, "sha256": "a" * 64}})
+    folder = Mock()
+    folder.regular.return_value = True
+    folder.stat.return_value = None
+    with tempfile.TemporaryFile() as stderr:
+        stderr.write(b"trace-end-ns reached 99\n")
+        assert service._finished(SimpleNamespace(returncode=0), folder, stderr, request, execution) == "exited"
+        stderr.seek(0)
+        stderr.truncate()
+        stderr.write(b"trace-end-ns reached 100\n")
+        assert service._finished(SimpleNamespace(returncode=0), folder, stderr, request, execution) == "complete"
+        folder.stat.return_value = SimpleNamespace(st_mode=stat.S_IFREG, st_size=protocol.MAX_OUTPUT + 1)
+        assert service._finished(SimpleNamespace(returncode=0), folder, stderr, request, execution) == "output-limit"
 
 
 

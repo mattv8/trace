@@ -9,6 +9,7 @@ from tracecad.firmware.models import (
     Scenario,
     validate_scenario,
 )
+from tracecad.firmware.pins import STM32F411_TARGET, target_gpios
 
 _GPIO = set(range(20)) | {21, 22, 23, 25, 26, 27} | set(range(32, 40))
 _C6_GPIO = set(range(24)) - {10, 11}
@@ -24,8 +25,10 @@ def lab_script(scenario: Scenario, mcu: dict) -> str:
     used |= {int(pin) for pin in scenario.pulls}
     used |= {pin for link in scenario.feedback for pin in (link.input, link.output)}
     used |= {item.gpio for item in scenario.analog or []}
-    supported = _C6_GPIO if mcu.get("target") == C6_TARGET else _GPIO
-    if not used <= supported or any(link.output >= 34 for link in scenario.feedback):
+    target = mcu.get("target", "")
+    supported = target_gpios(target) if target in (C6_TARGET, STM32F411_TARGET) else _GPIO
+    if (not used <= supported
+            or (target != C6_TARGET and any(link.output >= 34 for link in scenario.feedback))):
         raise ValueError("unsupported physical GPIO")
     inputs = sorted(scenario.inputs, key=lambda item: (item.at_ns, item.gpio))
     if any(item.at_ns >= scenario.end_ns for item in inputs):
@@ -51,7 +54,8 @@ def lab_events(text: str, end_ns: int) -> list[dict]:
     return [event for event, _ in _lab_records(text, end_ns)]
 
 
-def _lab_records(text: str, end_ns: int, *, c6: bool = False) -> list[tuple[dict, int | None]]:
+def _lab_records(text: str, end_ns: int, *, c6: bool = False,
+                 allowed_gpios: frozenset[int] | None = None) -> list[tuple[dict, int | None]]:
     if not text.endswith("\n"):
         raise ValueError("incomplete lab event stream")
     lines = text.splitlines()
@@ -96,7 +100,8 @@ def _lab_records(text: str, end_ns: int, *, c6: bool = False) -> list[tuple[dict
         numbers = [int(value) for value in fields[1:-1]]
         timestamp, *pins = numbers
         if (timestamp < previous or timestamp >= end_ns
-                or any(pin not in (_C6_GPIO if c6 else _GPIO) for pin in pins)
+                or any(pin not in (allowed_gpios if allowed_gpios is not None else (_C6_GPIO if c6 else _GPIO))
+                       for pin in pins)
                 or (fields[0] == "F" and pins[0] >= 34)
                 or fields[-1] not in ("0", "1", "Z", "X")):
             raise ValueError("invalid lab event value")

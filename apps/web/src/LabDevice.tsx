@@ -3,16 +3,17 @@ import { AgentPrompt } from './AgentPrompt'
 import { LabUpload } from './LabUpload.tsx'
 import { MetaRow } from './MetaRow'
 import { formatRevision, type RevisionMeta } from './RevisionSelect'
-import type { FirmwareUpload } from './firmwareLive'
+import type { FirmwareUpload, FirmwareUploadFormatProfile } from './firmwareLive'
 import type { ScenarioRow } from './labFirmwareState'
 import { chipSecondsText, endedBadge, relativeTime } from './labRuns'
-import { formatBytes, type UploadPayload } from './labUpload'
+import { emptyDeviceUploadPrompt, formatBytes, type UploadPayload } from './labUpload'
 import './LabDevice.css'
 
 export type LabDeviceProps = {
   revisionMeta?: RevisionMeta
   mcu: { ref: string; target: string; mpn?: string; issues: string[] }
   flashBytes: number
+  uploadProfile?: FirmwareUploadFormatProfile
   assignment?: { target: string; image: string }
   upload?: FirmwareUpload
   scenarios: ScenarioRow[]
@@ -35,7 +36,7 @@ export type LabDeviceProps = {
 }
 
 export function LabDevice(props: LabDeviceProps) {
-  const { mcu, flashBytes, assignment, upload, scenarios, controls, reusable, unavailable, canWrite, current, busy, problem, notice, uploadProblem, now, projectName, uploadOpen, onUploadOpen, onUpload, onRun, onReuse, revisionMeta } = props
+  const { mcu, flashBytes, uploadProfile, assignment, upload, scenarios, controls, reusable, unavailable, canWrite, current, busy, problem, notice, uploadProblem, now, projectName, uploadOpen, onUploadOpen, onUpload, onRun, onReuse, revisionMeta } = props
   const uploadRef = useRef<HTMLButtonElement>(null)
   const reasonId = useId()
   const prompt = `Write a firmware scenario for ${mcu.ref} in ${projectName} that checks what the board must do, then run it.`
@@ -64,10 +65,10 @@ export function LabDevice(props: LabDeviceProps) {
     {controls}
     {problem && <p role="alert">{problem}</p>}
     {notice && <p role="status" className="muted">{notice}</p>}
-    {uploadOpen && <LabUpload mcuRef={mcu.ref} target={mcu.target} flashBytes={flashBytes} busy={busy === 'upload'} error={uploadProblem} onUpload={onUpload} onCancel={() => { onUploadOpen(false); uploadRef.current?.focus() }} />}
+    {uploadOpen && <LabUpload mcuRef={mcu.ref} target={mcu.target} flashBytes={flashBytes} uploadProfile={uploadProfile} busy={busy === 'upload'} error={uploadProblem} onUpload={onUpload} onCancel={() => { onUploadOpen(false); uploadRef.current?.focus() }} />}
     {!!mcu.issues.length && <div role="note" className="banner" data-tone="warning">{mcu.ref} can't run until this is fixed:<ul>{mcu.issues.map(issue => <li key={issue}>{issue}</li>)}</ul></div>}
     {!assignment && !mcu.issues.length && <>
-      <p className="muted">No firmware for this revision. Upload the boot loader, partition table and application, or one full flash image.</p>
+      <p className="muted">{emptyDeviceUploadPrompt(uploadProfile)}</p>
       {reusable && canWrite && current && <button type="button" className="btn lab-device-reuse" data-variant="secondary" data-lab-reuse={mcu.ref} aria-disabled={busy === 'reuse'} onClick={() => { if (!busy) onReuse() }}>{busy === 'reuse' ? 'Copying…' : `Use firmware${reuseWords} from ${formatRevision(revisionMeta, reusable.revision)}`}</button>}
     </>}
     <section data-scenarios-for={mcu.ref}>

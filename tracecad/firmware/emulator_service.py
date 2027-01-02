@@ -12,6 +12,7 @@ fresh container. Importing it needs only the standard library; the QEMU helpers 
 import argparse
 import ctypes
 import hashlib
+import json
 import os
 import re
 import resource
@@ -94,12 +95,16 @@ class Part:
 
 
 C6, C6_CHIP = "qemu-esp32c6", "esp32c6"
+RENODE_STM32F4, RENODE_STM32F4_CHIP = "renode-stm32f4", "stm32f4"
+RENODE_ROOT = Path("/opt/renode")
+RENODE_FSIZE = 64 * 1024 * 1024
 C6_BINARY = "qemu-system-riscv32"
 C6_ROM = "esp32c6_rev0_rom.elf"
 C6_ROM_SHA256 = "788e1d38724aeb8fd974fa10c4a7b089c02627d35342ce84b9e0b12b239f3551"
 PARTS = {
     (EMULATOR, CHIP): Part(params=("end_ns",), control=True),
     (C6, C6_CHIP): Part(params=("end_ns", "sha256"), control=False, profile=C6),
+    (RENODE_STM32F4, RENODE_STM32F4_CHIP): Part(params=("end_ns", "sha256"), control=False, profile=RENODE_STM32F4),
 }
 
 
@@ -200,7 +205,7 @@ def _request(message: dict) -> Request:
     end_ns = params["end_ns"]
     allowance = params.get("allowance", False)
     peer = params.get("peer")
-    if emulator == C6 and ("peer" in params or params.get("realtime") or type(params["sha256"]) is not str
+    if emulator in (C6, RENODE_STM32F4) and ("peer" in params or params.get("realtime") or type(params["sha256"]) is not str
                            or not re.fullmatch("[0-9a-f]{64}", params["sha256"])):
         raise ProtocolError("invalid C6 parameters")
     if "peer" in params:
@@ -245,7 +250,7 @@ def c6_files(binary: Path) -> tuple[Path, Path]:
     return binary.with_name(C6_BINARY), binary.parent.parent / "share/qemu" / C6_ROM
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=16)
 def _artifact_digest(path: Path, _stamp: tuple[int, ...]) -> str:
     """Avoid hashing the same read-only executable during every health check."""
     return digest_file(path)
@@ -271,6 +276,66 @@ def c6_digest(binary: Path) -> str:
     return hashlib.sha256(f"{C6}:{executable}:{C6_ROM_SHA256}".encode()).hexdigest()
 
 
+def renode_files(renode_root: Path = RENODE_ROOT) -> tuple[Path, Path, Path, Path, Path]:
+    tools = Path(__file__).resolve().parents[2] / "tools" / "renode"
+    return (renode_root / "renode", renode_root / "renode-runtime.json",
+            renode_root / "librenode_noexec.so", tools / "stm32f411ceu6.repl", tools / "stm32_lab_tap.py")
+
+
+@lru_cache(maxsize=4)
+def _bundle_digest_cached(root: Path, entries: tuple[tuple[str, tuple[int, ...]], ...]) -> tuple[int, str]:
+    data = "".join(f"{name} {_artifact_digest(root / name, stamp)}\n" for name, stamp in entries)
+    return len(entries), hashlib.sha256(data.encode()).hexdigest()
+
+
+def bundle_digest(renode_root: Path) -> tuple[int, str]:
+    root = Path(renode_root)
+    bundle = root / "bundle"
+    if not stat.S_ISDIR(bundle.lstat().st_mode):
+        raise ValueError("invalid Renode bundle")
+    entries = []
+    pending = [bundle]
+    while pending:
+        directory = pending.pop()
+        with os.scandir(directory) as children:
+            for child in children:
+                info = child.stat(follow_symlinks=False)
+                path = Path(child.path)
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(path)
+                elif stat.S_ISREG(info.st_mode):
+                    stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                    entries.append((path.relative_to(root).as_posix(), stamp))
+                else:
+                    raise ValueError("invalid Renode bundle")
+    return _bundle_digest_cached(root, tuple(sorted(entries)))
+
+
+def renode_digest(renode_root: Path = RENODE_ROOT) -> str:
+    binary, manifest, shim, repl, tap = renode_files(renode_root)
+    info = manifest.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+        raise ValueError("invalid Renode installation")
+    try:
+        contents = json.loads(manifest.read_bytes())
+    except (ValueError, UnicodeDecodeError) as error:
+        raise ValueError("invalid Renode installation") from error
+    hashes = ("renode", "librenode_noexec.so", "tlib/Antmicro.Renode.translate-arm-m-le.so", "bundle_sha256")
+    if (not isinstance(contents, dict) or set(contents) != {*hashes, "bundle_files"}
+            or type(contents["bundle_files"]) is not int or contents["bundle_files"] < 1
+            or any(not isinstance(contents[key], str) or not re.fullmatch(r"[0-9a-f]{64}", contents[key])
+                   for key in hashes)):
+        raise ValueError("invalid Renode installation")
+    if (not os.access(binary, os.X_OK) or _installed_digest(binary) != contents["renode"]
+            or _installed_digest(shim) != contents["librenode_noexec.so"]
+            or _installed_digest(renode_root / hashes[2]) != contents[hashes[2]]
+            or bundle_digest(renode_root) != (contents["bundle_files"], contents["bundle_sha256"])):
+        raise ValueError("invalid Renode installation")
+    identity = (f"{RENODE_STM32F4}:{contents['renode']}:{contents['bundle_sha256']}:"
+                f"{contents[hashes[1]]}:{contents[hashes[2]]}:{_installed_digest(repl)}:{_installed_digest(tap)}")
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
 def _prctl(option: int, value: int = 0) -> int | None:
     if not _LINUX:
         return None
@@ -290,6 +355,13 @@ def _harden() -> bool:
 
 def _child_limits() -> None:
     resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_OUTPUT, MAX_OUTPUT))
+    _prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
+
+
+def _renode_child_limits() -> None:
+    largest = _largest_file()
+    limit = RENODE_FSIZE if largest == resource.RLIM_INFINITY else min(RENODE_FSIZE, largest)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
     _prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
 
 
@@ -605,9 +677,10 @@ def _is_stopped(process: subprocess.Popen) -> bool:
 
 
 class Service:
-    def __init__(self, volume: Path, binary: Path, run_seconds: float = RUN_SECONDS):
+    def __init__(self, volume: Path, binary: Path, run_seconds: float = RUN_SECONDS, renode_root: Path = RENODE_ROOT):
         self.volume = Path(volume)
         self.binary = Path(binary)
+        self.renode_root = Path(renode_root)
         self.run_seconds = run_seconds
         try:
             self.digest = digest_file(self.binary)
@@ -616,7 +689,10 @@ class Service:
             try:
                 c6_digest(self.binary)
             except (OSError, ValueError):
-                raise missing from None
+                try:
+                    renode_digest(self.renode_root)
+                except (OSError, ValueError):
+                    raise missing from None
         self.listener = None
         self.busy = False
 
@@ -685,9 +761,17 @@ class Service:
         """The folder of a run that was asked for, with its inputs. The worker has staged it on the volume."""
         return _open_run(self.volume, run, inputs, outputs)
 
-    def _prepare_child(self, has_allowance: bool) -> Callable[[], None]:
+    def _prepare_child(self, has_allowance: bool, profile: str = EMULATOR) -> Callable[[], None]:
         """What a child does before it becomes QEMU or kisi."""
-        return _user_child_limits if has_allowance else _child_limits
+        if has_allowance:
+            if profile == RENODE_STM32F4:
+                def prepare_renode_user() -> None:
+                    _renode_child_limits()
+                    with suppress(OSError):
+                        Path("/proc/self/oom_score_adj").write_text("1000")
+                return prepare_renode_user
+            return _user_child_limits
+        return _renode_child_limits if profile == RENODE_STM32F4 else _child_limits
 
     def _answer_about_itself(self, message: dict) -> dict | None:
         """The answer to a question that is no run, which it answers at any time."""
@@ -708,7 +792,7 @@ class Service:
         try:
             request = _request(message)
             digest = self._identity(request.part.profile)
-            if request.part.profile == C6 and message["params"]["sha256"] != digest:
+            if request.part.profile in (C6, RENODE_STM32F4) and message["params"]["sha256"] != digest:
                 raise Refused("version")
             folder = self._run_folder(connection, request.run, _execution().INPUTS, _execution().OUTPUTS)
         except Refused as refusal:
@@ -719,7 +803,7 @@ class Service:
             return False
         try:
             # A seat may wait up to GO_SECONDS for the worker to finish staging.
-            if request.part.profile == C6 and self._identity(C6) != digest:
+            if request.part.profile in (C6, RENODE_STM32F4) and self._identity(request.part.profile) != digest:
                 raise Refused("version")
             process, stderr = self._start(request)
         except Refused as refusal:
@@ -737,12 +821,18 @@ class Service:
             stderr.close()
         return True
 
+    def _supports_renode(self) -> bool:
+        return False
+
     def _identity(self, profile: str) -> str:
         if profile == EMULATOR and self.digest is not None:
             return self.digest
         if profile == C6:
             with suppress(OSError, ValueError):
                 return c6_digest(self.binary)
+        if profile == RENODE_STM32F4 and self._supports_renode():
+            with suppress(OSError, ValueError):
+                return renode_digest(self.renode_root)
         raise Refused("unavailable")
 
     def ready_answer(self) -> dict:
@@ -819,12 +909,29 @@ class Service:
         profile = request.part.profile
         binary = self.binary
         clock = f"{root}/{execution.CLOCK}"
-        if request.allowance:
+        if profile == RENODE_STM32F4:
+            if not self._supports_renode():
+                raise Refused("unavailable")
+            if request.realtime or request.peer is not None:
+                raise Refused("invalid")
+            binary, _, shim, repl, tap = renode_files(self.renode_root)
+            qemu = ["--disable-xwt", "--console", "-e", f"include @{tap}"]
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/tmp", "TMPDIR": "/tmp",
+                "DOTNET_BUNDLE_EXTRACT_BASE_DIR": str(self.renode_root / "bundle"),
+                "DOTNET_EnableDiagnostics": "0", "DOTNET_EnableWriteXorExecute": "0",
+                "DOTNET_GCHeapHardLimit": "0x10000000", "LD_PRELOAD": str(shim),
+                "TRACE_RUN_ROOT": root, "TRACE_END_NS": str(request.end_ns),
+                "TRACE_CLOCK_PATH": clock, "TRACE_REPL_PATH": str(repl),
+            }
+        elif request.allowance:
             qemu = execution.user_arguments(root, request.end_ns, realtime=request.realtime, clock=clock, profile=profile)
         else:
             sleeps = request.realtime or request.peer is not None  # With a clock its idle waits would be cut into short steps.
             qemu = execution.qemu_arguments(root, request.end_ns, realtime=sleeps,
                                             clock=None if sleeps else clock, profile=profile)
+        if profile != RENODE_STM32F4:
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
         if profile == C6:
             binary, rom = c6_files(self.binary)
             qemu.extend(["-bios", str(rom)])
@@ -840,8 +947,8 @@ class Service:
                 ]
             process = subprocess.Popen(
                 [str(binary), *qemu], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr,
-                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
-                preexec_fn=self._prepare_child(request.allowance),  # noqa: PLW1509 - the service runs one thread
+                env=env,
+                preexec_fn=self._prepare_child(request.allowance, profile),  # noqa: PLW1509 - the service runs one thread
                 **({"pass_fds": (child.fileno(),)} if child is not None else {}),
             )
         except BaseException as error:
@@ -958,6 +1065,8 @@ class Service:
                 ended = run.listen(connection)
                 if os.fstat(stderr.fileno()).st_size > MAX_STDERR:
                     ended = ended or "exited"
+                if request.part.profile == RENODE_STM32F4 and _oversized(folder, stderr, limit=MAX_OUTPUT):
+                    ended = ended or "output-limit"
                 run.stand_or_go()
                 run.confirm(connection)
                 self._flush(process, run.outgoing)
@@ -968,6 +1077,8 @@ class Service:
         if ended == "invalid":
             _send(connection, {"refused": "invalid"})
             return
+        if request.part.profile == RENODE_STM32F4 and _oversized(folder, stderr, limit=MAX_OUTPUT):
+            ended = ended or "output-limit"
         if ended is None:
             ended = self._finished_user(process, folder, stderr, request.end_ns)
         _send(connection, {"exit": process.returncode if process.returncode >= 0 else None, "ended": ended})
@@ -1094,12 +1205,15 @@ class SeatService(Service):
     The files of a run lie in a folder of this container only. The worker gets them open, before the run starts.
     """
 
-    def __init__(self, folder: Path, files: Path, binary: Path):
-        super().__init__(files, binary)
+    def __init__(self, folder: Path, files: Path, binary: Path, renode_root: Path = RENODE_ROOT):
+        super().__init__(files, binary, renode_root=renode_root)
         self._shared = Path(folder)
         self._name = uuid.uuid4().hex  # Only this process and its health check know it.
         self._root = os.open(files, _DIRECTORY)
         self._claim: seats.Claim | None = None
+
+    def _supports_renode(self) -> bool:
+        return True
 
     def open(self) -> None:
         self._claim = seats.claim(self._shared, self.volume, self._name)
@@ -1134,8 +1248,8 @@ class SeatService(Service):
             raise
         return folder
 
-    def _prepare_child(self, has_allowance: bool) -> Callable[[], None]:
-        limit = super()._prepare_child(has_allowance)
+    def _prepare_child(self, has_allowance: bool, profile: str = EMULATOR) -> Callable[[], None]:
+        limit = super()._prepare_child(has_allowance, profile)
 
         def prepare() -> None:
             limit()

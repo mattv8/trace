@@ -5,6 +5,12 @@ import re
 from pydantic import ValidationError
 
 from tracecad.engine import NonProgrammable, source_url
+from tracecad.firmware.pins import (
+    RENODE_STM32F4,
+    STM32F411_MPN,
+    STM32F411_TARGET,
+    STM32F411CEU6_PADS,
+)
 from tracecad.parts.fixed_function import fixed_function, names_other_part
 from tracecad.parts.kicad import KICAD, Library
 from tracecad.parts.models import SourceError
@@ -29,6 +35,10 @@ _NINA_W106_PADS = {
 
 _C6_MPN = "ESP32-C6-MINI-1-N4"
 _C6_FOOTPRINT = "RF_Module:ESP32-C6-MINI-1"
+_STM32_FOOTPRINTS = frozenset({
+    "Package_DFN_QFN:QFN-48-1EP_7x7mm_P0.5mm_EP5.6x5.6mm",
+    "Package_QFP:UFQFPN-48-1EP_7x7mm_P0.5mm",
+})
 
 EMULATOR_PARTS = {
     "ESP32-MINI-1-N4": {
@@ -93,6 +103,11 @@ EMULATOR_PARTS = {
             "20": "26", "21": "27", "22": "28", "23": "29",
         },
     },
+    STM32F411_MPN: {
+        "target": STM32F411_TARGET, "emulator": RENODE_STM32F4, "chip": "stm32f4",
+        "flash_bytes": 524_288, "max_image_bytes": 4_194_304,
+        "package": None, "pads": STM32F411CEU6_PADS,
+    },
 }
 _TARGET_MODULES = {part["target"]: part for part in EMULATOR_PARTS.values()}
 SUPPORTED_TARGETS = tuple(_TARGET_MODULES)
@@ -108,6 +123,11 @@ def target_emulator(target: str) -> str | None:
     """Return the reviewed emulator profile for a target, if there is one."""
     part = _TARGET_MODULES.get(target)
     return part["emulator"] if part else None
+
+
+def target_max_image_bytes(target: str) -> int | None:
+    part = _TARGET_MODULES.get(target)
+    return part.get("max_image_bytes", part["flash_bytes"]) if part else None
 
 
 def is_classic_esp32_target(target: str) -> bool:
@@ -137,10 +157,15 @@ def _is_c6_mini(identity: str) -> bool:
     return bool(re.match(r"ESP32-C6-MINI-1U?(?:-|$)", identity))
 
 
+def _is_stm32f411(identity: str) -> bool:
+    return identity.startswith("STM32F411")
+
+
 def is_recognised_module(component: dict) -> bool:
     """Whether either identity names a recognised emulator part or module."""
     identities = ((component.get(key) or "").strip().upper() for key in ("mpn", "value"))
-    return any(identity in EMULATOR_PARTS or _is_wroom(identity) or _is_nina_w106(identity) or _is_c6_mini(identity)
+    return any(identity in EMULATOR_PARTS or _is_wroom(identity) or _is_nina_w106(identity)
+               or _is_c6_mini(identity) or _is_stm32f411(identity)
                for identity in identities)
 
 
@@ -177,12 +202,12 @@ def non_programmable(design: dict) -> list[dict]:
     )
 
 
-def _c6_footprint_issue(design: dict, footprint: str, reviewed_pads: dict) -> str | None:
-    if footprint == _C6_FOOTPRINT:
+def _footprint_issue(design: dict, footprint: str, reviewed_pads: dict, footprints: frozenset[str]) -> str | None:
+    if footprint in footprints:
         return None
     library, _, identifier = footprint.partition(":")
     if library != "Project":
-        return f"Use the reviewed {_C6_FOOTPRINT} footprint or a sourced Project footprint"
+        return f"Use the reviewed {' or '.join(sorted(footprints))} footprint or a sourced Project footprint"
     definition = (design.get("project_footprints") or {}).get(identifier)
     try:
         project_footprint = ProjectFootprint.model_validate(definition)
@@ -220,9 +245,11 @@ def inventory(design: dict) -> list[dict]:
         library = footprint.partition(":")[0]
         value = (component.get("value") or "").strip().upper()
         c6_identity = _is_c6_mini(identity) or _is_c6_mini(value)
+        stm32_identity = _is_stm32f411(identity) or _is_stm32f411(value)
         chip_package = (library.lower().startswith("package_")
                         and not re.fullmatch(r"[QD][0-9]+", ref.upper()))
-        if (classification is None and metadata is None and known_target is None and not family and not c6_identity
+        if (classification is None and metadata is None and known_target is None and not family
+                and not c6_identity and not stm32_identity
                 and not ref.upper().startswith(("U", "IC"))
                 and "module" not in library.lower() and not chip_package):
             continue
@@ -231,7 +258,8 @@ def inventory(design: dict) -> list[dict]:
         issues = []
         if classification_issue:
             issues.append(classification_issue)
-        elif _is_c6_mini(value) and not _is_c6_mini(identity):
+        elif ((_is_c6_mini(value) and not _is_c6_mini(identity))
+              or (_is_stm32f411(value) and not _is_stm32f411(identity))):
             issues.append("MCU value conflicts with component MPN")
         elif metadata is None and psram:
             issues.append("This module has PSRAM, which the emulator does not model")
@@ -240,6 +268,8 @@ def inventory(design: dict) -> list[dict]:
             issues.append(f"Use the full ordering code, such as {example}, so that flash and PSRAM are known")
         elif metadata is None and c6_identity and known_part is None:
             issues.append(f"Only the exact {_C6_MPN} ordering code has reviewed emulator support")
+        elif metadata is None and stm32_identity and known_part is None:
+            issues.append(f"Only the exact {STM32F411_MPN} ordering code has reviewed emulator support")
         elif metadata is None and known_target is None:
             issues.append("Look up the part in the manufacturer's datasheet or a supplier or KiCad catalog, "
                           "then declare mcu or non_programmable with mpn, reason and source")
@@ -264,7 +294,15 @@ def inventory(design: dict) -> list[dict]:
                 issues.append(f"Exact MCU MPN {_C6_MPN} is required")
             if value not in {_C6_MPN, "ESP32-C6-MINI-1"} and is_recognised_module({"value": value}):
                 issues.append("MCU value conflicts with the reviewed component identity")
-            footprint_issue = _c6_footprint_issue(design, footprint, reviewed_pads)
+            footprint_issue = _footprint_issue(design, footprint, reviewed_pads, frozenset({_C6_FOOTPRINT}))
+            if footprint_issue:
+                issues.append(footprint_issue)
+        if identity == STM32F411_MPN and target == known_target:
+            if not (component.get("mpn") or "").strip():
+                issues.append(f"Exact MCU MPN {STM32F411_MPN} is required")
+            if value and not _is_stm32f411(value) and is_recognised_module({"value": value}):
+                issues.append("MCU value conflicts with the reviewed component identity")
+            footprint_issue = _footprint_issue(design, footprint, reviewed_pads, _STM32_FOOTPRINTS)
             if footprint_issue:
                 issues.append(footprint_issue)
         pads = metadata.get("pads", {}) if metadata is not None else reviewed_pads
@@ -285,7 +323,7 @@ def inventory(design: dict) -> list[dict]:
                 pins[gpio] = net
             elif metadata is not None:
                 issues.append(f"GPIO {gpio} pad {pad} is not connected")
-        if not pins and not ((family or c6_identity) and known_part is None and metadata is None):
+        if not pins and not ((family or c6_identity or stm32_identity) and known_part is None and metadata is None):
             issues.append("No reviewed GPIO pads are connected")
         required = set(metadata.get("required", [])) if metadata is not None else set()
         if not required:

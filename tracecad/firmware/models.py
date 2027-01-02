@@ -5,12 +5,18 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from tracecad.firmware.pins import (
+    STM32F411_TARGET,
+    format_pin,
+    is_port_named_target,
+    target_gpios,
+)
 from tracecad.firmware.refusals import Refusal
 
 QUALIFICATION_NS = 60_000_000_000
 QUALIFICATION_SECONDS = 120  # On the clock of the wall. Part of released evidence, so it is no setting.
 LONGEST_NS = 2**53 - 1  # The largest whole number that the page and JSON keep exactly.
-GPIO = Annotated[int, Field(strict=True, ge=0, le=39)]
+GPIO = Annotated[int, Field(strict=True, ge=0, le=127)]
 Level = Annotated[int, Field(strict=True, ge=0, le=1)]
 Time = Annotated[int, Field(strict=True, ge=0, le=LONGEST_NS)]
 SerialText = Annotated[str, Field(min_length=1, max_length=256, pattern=r"^[\x20-\x7e]+$")]
@@ -20,6 +26,10 @@ C6_LIMITATIONS = (
     "ESP32-C6 instruction emulation covers direct GPIO and UART0 TX. "
     "RF (Wi-Fi, Bluetooth, 802.15.4), USB protocol, advanced peripherals, "
     "LP CPU and circuit coupling are unsupported."
+)
+STM32F4_LIMITATIONS = (
+    "STM32F411CEU6 instruction emulation in Renode covers direct GPIO on ports A, B, C and H and USART1 TX. "
+    "Analog/ADC, timers/PWM, DMA, USB, I2C, SPI, EXTI edge timing guarantees, live mode and circuit coupling are unsupported."
 )
 
 
@@ -221,14 +231,19 @@ def check_evidence(scenario: "Scenario | dict") -> None:
 
 def validate_scenario(scenario: Scenario, mcu: dict) -> None:
     pins = mcu.get("pins", {})
+    target = mcu.get("target", "")
     if mcu.get("target") == C6_TARGET and (scenario.feedback or scenario.analog or scenario.uart):
         raise ValueError("ESP32-C6 does not support feedback, analog input or UART RX")
+    if target == STM32F411_TARGET and (scenario.feedback or scenario.analog or scenario.uart):
+        raise ValueError("STM32F4 does not support feedback, analog input or UART RX")
     digital_pins = {item.gpio for item in scenario.inputs} | {
         item.gpio for item in scenario.checks if isinstance(item, Check)
     }
     digital_pins |= {int(key) for key in scenario.pulls}
     digital_pins |= {pin for link in scenario.feedback for pin in (link.input, link.output)}
     used = digital_pins | {item.gpio for item in scenario.analog or []}
+    if not used <= target_gpios(target):
+        raise ValueError("unsupported physical GPIO")
     if any(str(pin) not in pins or not pins[str(pin)] for pin in used):
         raise ValueError("scenario refers to an unbound GPIO")
 
@@ -411,7 +426,8 @@ def _unmodeled_c6_inputs(scenario: Scenario, events: list[dict]) -> set[int]:
 
 
 def evaluate(scenario: Scenario, events: list[dict], *, serial: bytes = b"",
-             inconclusive_feedback: bool = False, restarted: bool = False, c6_evidence: dict | None = None) -> dict:
+             inconclusive_feedback: bool = False, restarted: bool = False, c6_evidence: dict | None = None,
+             target: str | None = None) -> dict:
     valid_events = [
         event for event in events
         if type(event.get("at_ns")) is int and 0 <= event["at_ns"] < scenario.end_ns
@@ -495,14 +511,16 @@ def evaluate(scenario: Scenario, events: list[dict], *, serial: bytes = b"",
         else:
             result = _serial_result(item, serial, complete=complete)
         if c6_evidence is not None:
-            result.update(c6_evidence=c6_evidence, limitations=C6_LIMITATIONS)
+            stm32 = target == STM32F411_TARGET
+            chip = "STM32F4" if stm32 else "ESP32-C6"
+            result.update(c6_evidence=c6_evidence, limitations=STM32F4_LIMITATIONS if stm32 else C6_LIMITATIONS)
             if c6_evidence.get("app_ns") is None:
-                result.update(status="unknown", detail="ESP32-C6 application execution was not observed")
+                result.update(status="unknown", detail=f"{chip} application execution was not observed")
             elif unknown_inputs and result["status"] != "fail":
-                pins_text = ", ".join(f"GPIO{gpio}" for gpio in sorted(unknown_inputs))
-                result.update(status="unknown", detail=f"Unmodeled ESP32-C6 input route: {pins_text}")
+                pins_text = ", ".join(format_pin(target, gpio) for gpio in sorted(unknown_inputs))
+                result.update(status="unknown", detail=f"Unmodeled {chip} input route: {pins_text}")
             elif not complete and result["status"] != "fail":
-                result.update(status="unknown", detail="Incomplete ESP32-C6 application or chip-time observations")
+                result.update(status="unknown", detail=f"Incomplete {chip} application or chip-time observations")
         checks.append(result)
     for check in checks:
         if restarted and check["kind"] == "serial" and check["status"] == "pass":
@@ -517,7 +535,9 @@ def evaluate(scenario: Scenario, events: list[dict], *, serial: bytes = b"",
             if check["status"] == "pass":
                 detail = "unmodeled or incomplete observations"
                 if undriven_source is not None:
-                    detail += (f'; undriven pull on feedback source GPIO {undriven_source["gpio"]}'
+                    name = (format_pin(target, undriven_source["gpio"]) if is_port_named_target(target or "")
+                            else f'GPIO {undriven_source["gpio"]}')
+                    detail += (f'; undriven pull on feedback source {name}'
                                f' at {undriven_source["at_ns"]} ns')
                 if check["kind"] == "serial":
                     detail = f'{check["detail"]}; {detail}'
@@ -528,7 +548,8 @@ def evaluate(scenario: Scenario, events: list[dict], *, serial: bytes = b"",
             begin, end = pull_intervals[gpio]
             ending = f"{end} ns" if end is not None else f"end of run ({scenario.end_ns} ns)"
             note = " (ended before observation)" if end is not None and end < start_ns else ""
-            check["detail"] += f"; GPIO {gpio} uncertainty from undriven pull, {begin} ns to {ending}{note}"
+            name = format_pin(target, gpio) if is_port_named_target(target or "") else f"GPIO {gpio}"
+            check["detail"] += f"; {name} uncertainty from undriven pull, {begin} ns to {ending}{note}"
     statuses = {check["status"] for check in checks}
     status = "fail" if "fail" in statuses else "unknown" if not checks or "unknown" in statuses else "pass"
     return {"status": status, "checks": checks}

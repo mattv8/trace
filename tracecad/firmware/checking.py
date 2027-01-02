@@ -35,7 +35,7 @@ def check(root: Path, run_id: str, scenario: Scenario, recorder: Recorder, tick:
     request = json.dumps({
         "root": str(Path(root).resolve()), "run_id": run_id, "scenario": scenario.model_dump(mode="json"),
         "serial": recorder.serial_matches.stored(), "restarted": recorder.restarted,
-        "c6_evidence": recorder.c6_evidence,
+        "c6_evidence": recorder.c6_evidence, "target": getattr(recorder, "target", None),
         "inconclusive_feedback": recorder.inconclusive_feedback, "memory_bytes": MEMORY_BYTES})
     while not _one_at_a_time.acquire(timeout=TICK_S):
         tick()
@@ -127,7 +127,7 @@ def main() -> None:
         answer = evaluate(scenario, relevant(scenario, events, c6=request["c6_evidence"] is not None),
                           serial=SerialMatches.restored(request["serial"]), restarted=request["restarted"],
                           c6_evidence=request["c6_evidence"],
-                          inconclusive_feedback=request["inconclusive_feedback"])
+                          inconclusive_feedback=request["inconclusive_feedback"], target=request.get("target"))
     except MemoryError:
         sys.exit(_NO_MEMORY)
     print(json.dumps(answer))

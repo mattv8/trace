@@ -88,7 +88,7 @@ def _submitted(ledger: Ledger, run_id: str) -> float | None:
 def test_emulator_parts_name_the_emulator_and_chip():
     assert EMULATOR_PARTS["ESP32-C6-MINI-1-N4"]["target"] == "esp32-c6-mini-1-n4"
     for mpn, part in EMULATOR_PARTS.items():
-        expected = ("qemu-esp32c6", "esp32c6") if mpn == "ESP32-C6-MINI-1-N4" else ("qemu-esp32", "esp32")
+        expected = {"ESP32-C6-MINI-1-N4": ("qemu-esp32c6", "esp32c6"), "STM32F411CEU6": ("renode-stm32f4", "stm32f4")}.get(mpn, ("qemu-esp32", "esp32"))
         assert (part["emulator"], part["chip"]) == expected
 
 
@@ -151,6 +151,24 @@ def test_capabilities_report_availability_and_local_is_always_available(tmp_path
         assert Lab(store, "hosted").capabilities("garage-controller")["available"] is True
     finally:
         _stop(worker, kill=True)
+
+
+def test_stm32_profile_presence_is_independent(tmp_path):
+    from tracecad.firmware.service import profile_presence_root
+
+    store = Store(tmp_path)
+    store.save(firmware_design(), None)
+    lab = Lab(store, "hosted")
+    root = profile_presence_root(tmp_path, "renode-stm32f4")
+    lease = presence.Lease(root, "hosted")
+    lease.hold()
+    try:
+        result = lab.capabilities("garage-controller")
+        assert not result["available"]
+        assert result["profiles"]["stm32f411ceu6"]["available"]
+        assert not result["profiles"]["esp32-c6-mini-1-n4"]["available"]
+    finally:
+        lease.release()
 
 
 def test_hosted_run_is_refused_before_anything_is_stored(tmp_path):
@@ -322,7 +340,8 @@ def test_worker_reconciliation_ends_runs_nobody_took(tmp_path):
 
 def test_the_service_runs_exactly_what_the_parts_table_names():
     named = {(part["emulator"], part["chip"]) for part in EMULATOR_PARTS.values()}
-    assert named == {(emulator_service.EMULATOR, emulator_service.CHIP), (emulator_service.C6, emulator_service.C6_CHIP)}
+    assert named == {(emulator_service.EMULATOR, emulator_service.CHIP), (emulator_service.C6, emulator_service.C6_CHIP),
+                     (emulator_service.RENODE_STM32F4, emulator_service.RENODE_STM32F4_CHIP)}
     assert set(emulator_service.PARTS) == named
     for emulator, chip in named:
         assert emulator_service.machine(emulator) == chip

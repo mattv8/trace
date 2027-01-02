@@ -82,6 +82,45 @@ def test_c6_stack_cases_infer_gpio_mapping_from_the_project_footprint():
         validate_scenario(Scenario.model_validate(row["scenario"]), mcu)
 
 
+def test_stm32_stack_cases_infer_gpio_mapping_and_upload_single_images():
+    from stack.client import SCENARIOS, STM32_TARGET, design, upload_payload
+
+    from tracecad.engine import Design
+    from tracecad.firmware.inventory import inventory
+    from tracecad.firmware.models import Scenario, validate_scenario
+
+    rows = [row for row in SCENARIOS if row.get("target") == STM32_TARGET]
+    assert len(rows) == 4
+    for row in rows:
+        board = design(row["project"], row["component"])
+        normalized = Design.model_validate(board).model_dump(exclude_none=True)
+        mcu, = inventory(normalized)
+        assert mcu["target"] == STM32_TARGET
+        assert mcu["pins"] == {"16": "input", "5": "output"}
+        assert mcu["issues"] == []
+        validate_scenario(Scenario.model_validate(row["scenario"]), mcu)
+        route, payload = upload_payload(row, {row["image_file"]: b"image"})
+        assert route == "/register"
+        assert base64.b64decode(payload["flash_b64"]) == b"image"
+
+
+def test_stm32_stack_rejects_dead_output_and_missing_reset(monkeypatch):
+    from stack import client
+
+    row = next(row for row in client.SCENARIOS if row["project"] == "stm32f4-mirror-elf")
+    evidence = {"app_ns": 10, "terminal_ns": row["scenario"]["end_ns"]}
+    checks = [{"c6_evidence": evidence}]
+    events = [{"kind": "gpio", "gpio": 5, "at_ns": 20, "level": 0}]
+    monkeypatch.setattr(client, "trace_events", lambda _path: iter(events))
+    monkeypatch.setattr(client, "request", lambda _path: {"text": "STM32F4 APP READY\n"})
+    with pytest.raises(RuntimeError, match="one pulse"):
+        client.check_stm32_run(row, "/run", checks)
+    reset = next(row for row in client.SCENARIOS if row["project"] == "stm32f4-release-reset")
+    evidence["terminal_ns"] = reset["scenario"]["end_ns"]
+    with pytest.raises(RuntimeError, match="software reset"):
+        client.check_stm32_run(reset, "/run", checks)
+
+
 def test_c6_stack_rejects_pulse_that_does_not_follow_changed_input():
     from stack.client import SCENARIOS, check_c6_mirror
 

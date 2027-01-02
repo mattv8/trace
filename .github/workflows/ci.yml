@@ -252,7 +252,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y clang lld
       - run: uv sync --frozen
       - run: docker pull --platform linux/amd64 antmicro/renode:1.16.1
-      - run: uv run pytest -q tools/renode/test_adapter.py
+      - run: uv run pytest -q tools/renode/test_adapter.py tests/test_stm32_guest_fixture.py
         env:
           TRACE_RENODE_TEST: "1"
 
@@ -373,7 +373,7 @@ jobs:
             if [ "${#parent_list[@]}" -ne 3 ]; then
               echo "changed=true" >> "$GITHUB_OUTPUT"
             else
-              changes=$(git diff --name-only HEAD^1 HEAD -- .github/workflows/ci.yml docker docker-compose.yml .env.example tools/esp32/qemu tools/ngspice tracecad examples firmware/rmt_host firmware/esp32_guest tests tools/renode tools/mcu apps/web pyproject.toml uv.lock LICENSE .dockerignore)
+              changes=$(git diff --name-only HEAD^1 HEAD -- .github/workflows/ci.yml docker docker-compose.yml .env.example tools/esp32/qemu tools/ngspice tracecad examples firmware/rmt_host firmware/esp32_guest firmware/stm32_guest tests tools/renode tools/mcu apps/web pyproject.toml uv.lock LICENSE .dockerignore)
               if [ -n "$changes" ]; then
                 echo "changed=true" >> "$GITHUB_OUTPUT"
               else
@@ -501,7 +501,11 @@ jobs:
         env:
           STACK_IMAGE: trace:ci
         run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
           mkdir -p "$RUNNER_TEMP/lab-build"
+          python3 firmware/stm32_guest/lab_stm32f4/build.py "$RUNNER_TEMP/lab-build/lab-stm32f4"
+          test -s "$RUNNER_TEMP/lab-build/lab-stm32f4/firmware.elf"
+          test -s "$RUNNER_TEMP/lab-build/lab-stm32f4/firmware.bin"
           for build in firmware/esp32_guest/lab_*/.pio/build/*/; do
             destination="$RUNNER_TEMP/lab-build/$(basename "$build")"
             mkdir -p "$destination"
@@ -532,6 +536,17 @@ jobs:
           # Some calls have nothing to compare with where the system itself refuses them. Nothing else may be skipped.
           if grep '^SKIPPED' "$RUNNER_TEMP/confine.log" | grep -v 'this system itself'; then
             echo "::error::A test of the emulator's isolation was skipped."
+            exit 1
+          fi
+      - name: Verify confined Renode loader and STM32 tap in the release image
+        if: steps.changes.outputs.changed == 'true'
+        shell: bash
+        env:
+          TRACE_RENODE_IMAGE: trace:ci
+        run: |
+          uv run --frozen pytest -q -rs -p no:cacheprovider tools/renode/test_noexec_shim.py tools/renode/test_stm32_lab_tap.py | tee "$RUNNER_TEMP/renode-tap.log"
+          if grep -q '^SKIPPED' "$RUNNER_TEMP/renode-tap.log"; then
+            echo "::error::A Renode release image test was skipped."
             exit 1
           fi
       - name: Couple firmware with circuits

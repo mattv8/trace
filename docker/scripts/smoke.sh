@@ -54,6 +54,53 @@ PY
 rm -rf "$spice_dir"
 node --version
 renode --version
+python - <<'PY'
+import hashlib
+import json
+import os
+import pathlib
+import resource
+import subprocess
+import tempfile
+from tracecad.firmware import confine
+
+root = pathlib.Path("/opt/renode")
+for path in (root / "librenode_noexec.so", root / "tlib/Antmicro.Renode.translate-arm-m-le.so",
+             root / "renode-runtime.json"):
+    assert path.is_file() and not os.access(path, os.W_OK), path
+manifest = json.loads((root / "renode-runtime.json").read_text())
+for name in ("renode", "librenode_noexec.so", "tlib/Antmicro.Renode.translate-arm-m-le.so"):
+    assert manifest[name] == hashlib.sha256((root / name).read_bytes()).hexdigest(), name
+assert type(manifest["bundle_files"]) is int and manifest["bundle_files"] > 0
+files = sorted((p for p in (root / "bundle").rglob("*") if p.is_file()),
+               key=lambda p: p.relative_to(root).as_posix())
+data = "".join(f"{p.relative_to(root).as_posix()} {hashlib.sha256(p.read_bytes()).hexdigest()}\n" for p in files)
+assert len(files) == manifest["bundle_files"]
+assert hashlib.sha256(data.encode()).hexdigest() == manifest["bundle_sha256"]
+env = dict(os.environ, LD_PRELOAD=str(root / "librenode_noexec.so"),
+           DOTNET_BUNDLE_EXTRACT_BASE_DIR=str(root / "bundle"), DOTNET_EnableDiagnostics="0",
+           DOTNET_EnableWriteXorExecute="0", DOTNET_GCHeapHardLimit="0x10000000")
+def prepare():
+    resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 1024 * 1024,) * 2)
+    confine.confine()
+with tempfile.TemporaryDirectory() as folder:
+    platform = pathlib.Path(folder) / "stm32f4.repl"
+    source = (root / "platforms/cpus/stm32f4.repl").read_text()
+    # SVD register names are optional and the upstream URL is unavailable offline.
+    platform.write_text("\n".join(line for line in source.splitlines() if "ApplySVD @https:" not in line))
+    command = f'mach create "w"; machine LoadPlatformDescription @{platform}; python "import System; System.Environment.Exit(0)"'
+    p = subprocess.Popen([str(root / "renode"), "--disable-xwt", "--console", "-e", command],
+                         env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         preexec_fn=prepare)
+    try:
+        p.wait(timeout=120)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+        raise
+    output = p.stdout.read()
+    assert p.returncode == 0, output
+PY
 qemu-system-xtensa --version
 test -z "$(ldd /opt/qemu/bin/qemu-system-xtensa | grep 'not found' || true)"
 c6_qemu=/opt/qemu/bin/qemu-system-riscv32

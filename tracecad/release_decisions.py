@@ -205,8 +205,12 @@ def _firmware_visuals(design: dict, firmware: dict, items: list[dict], ledger_sn
         result = _firmware_rows(run)
         if result:
             end, observe, rows = result
-            visuals[item["id"]] = {"type": "firmware_checks", "ref": item["ref"], "scenario": item["scenario"],
-                                   "end_ns": end, "observe_from_ns": observe, "checks": rows}
+            visual = {"type": "firmware_checks", "ref": item["ref"], "scenario": item["scenario"],
+                      "end_ns": end, "observe_from_ns": observe, "checks": rows}
+            target = run.get("target") or targets.get(ref, "")
+            if isinstance(target, str) and target:
+                visual["target"] = target
+            visuals[item["id"]] = visual
     return visuals
 
 

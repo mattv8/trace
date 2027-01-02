@@ -37,6 +37,12 @@ from tracecad.firmware.models import (
     Scenario,
     SerialMatches,
 )
+from tracecad.firmware.pins import (
+    RENODE_STM32F4,
+    SCRIPTED_PROFILES,
+    STM32F411_TARGET,
+    target_gpios,
+)
 from tracecad.firmware.records import MAX_BATCH_EVENTS, LastSerial
 from tracecad.firmware.stream import _ICOUNT_ROUNDING_NS, _pin_events
 from tracecad.pintrace import MAX_RESETS
@@ -153,10 +159,11 @@ class _Tap(_Lines):
     header = _TAP_HEADER
 
     def __init__(self, stage, end_ns: int, pins: set[int], outputs: set[int], *, evidence: bool = False,
-                 c6: bool = False):
+                 c6: bool = False, target: str | None = None):
         super().__init__(stage, "tap.txt", end_ns)
         self._c6 = c6
-        self._pads = range(31 if c6 else ALL_PADS)
+        self._target = target
+        self._pads = target_gpios(target) if target == STM32F411_TARGET else range(31 if c6 else ALL_PADS)
         self._resets_left, self._unmodeled_left = (MAX_RESETS, MAX_UNMODELLED) if evidence else (inf, inf)
         self.pins, self.outputs = pins, outputs
         self.restarted = False
@@ -208,13 +215,14 @@ class _Tap(_Lines):
         self._reset_pad_ns = 0
 
     def _pin(self, at_ns: int, fields: list[str], number: int) -> None:
-        gpio = _gpio(fields[2], number)
+        gpio = _number(fields[2], number, limit=127) if self._c6 else _gpio(fields[2], number)
         drive = _choice(fields[3], _DRIVES, number, "drive")
         pull = _choice(fields[4], _PULLS, number, "pull")
         source = _token(fields[5], number)
         timing = _choice(fields[6], _TIMING, number, "timing")
         if self._c6 and (gpio not in self._pads or source not in ("gpio", "reset", "unknown")
-                         or (source == "reset" and (drive, pull) != ("hiz", "none"))
+                         or (source == "reset" and (drive != "hiz" or
+                             (pull != "none" and (self._target != STM32F411_TARGET or pull not in ("up", "down")))))
                          or (source == "unknown" and drive != "unknown")):
             raise ValueError("invalid ESP32-C6 pad")
         if source == "reset-pad" and (
@@ -230,7 +238,8 @@ class _Tap(_Lines):
             self._reset_pads.add(gpio)
         if gpio not in self.pins:
             return
-        self.waiting.extend((at_ns, event) for event in _pin_events(at_ns, gpio, fields[3], fields[4], self.outputs))
+        self.waiting.extend((at_ns, event) for event in
+                            _pin_events(at_ns, gpio, fields[3], fields[4], self.outputs, target=self._target))
 
     def _reset(self, at_ns: int, fields: list[str], number: int) -> None:
         mask = _number(fields[2], number, base=16)
@@ -260,9 +269,10 @@ class _Lab(_Lines):
 
     header = _LAB_HEADER
 
-    def __init__(self, stage, end_ns: int, *, c6: bool = False):
+    def __init__(self, stage, end_ns: int, *, c6: bool = False, target: str | None = None):
         super().__init__(stage, "lab.events", end_ns)
         self._c6 = c6
+        self._allowed_gpios = target_gpios(target) if target == STM32F411_TARGET else None
         self.terminal_sizes: tuple[int, int] | None = None
 
     def _decode(self, lines: list[str]) -> None:
@@ -276,7 +286,8 @@ class _Lab(_Lines):
             self.terminal_sizes = int(fields[2]), int(fields[3])
             if not lines:
                 return
-        records = _lab_records("\n".join((_LAB_HEADER, *lines, "")), self.end_ns, c6=self._c6)
+        records = _lab_records("\n".join((_LAB_HEADER, *lines, "")), self.end_ns, c6=self._c6,
+                               allowed_gpios=self._allowed_gpios)
         self._advance(records[0][0]["at_ns"])
         self._advance(records[-1][0]["at_ns"])
         for _, (event, output) in zip(lines, records, strict=True):
@@ -405,15 +416,17 @@ class Recorder:
     def __init__(self, stage, scenario: Scenario, pins: set[int], *, evidence: bool = False, live: bool = False,
                  profile: str = "qemu-esp32"):
         self.stage, self.pins = stage, pins
-        if profile not in ("qemu-esp32", "qemu-esp32c6"):
+        if profile != "qemu-esp32" and profile not in SCRIPTED_PROFILES:
             raise ValueError("unsupported recorder profile")
-        c6 = profile == "qemu-esp32c6"
+        c6 = profile in SCRIPTED_PROFILES
+        self.target = STM32F411_TARGET if profile == RENODE_STM32F4 else (
+            "esp32-c6-mini-1-n4" if c6 else None)
         self.c6_evidence = {"app_ns": None, "terminal_ns": None} if c6 else None
         self._application = False
         outputs = {check.gpio for check in scenario.checks if isinstance(check, Check)}
         outputs |= {link.output for link in scenario.feedback}
-        self._tap = _Tap(stage, scenario.end_ns, pins, outputs, evidence=evidence, c6=c6)
-        self._lab = _Lab(stage, scenario.end_ns, c6=c6)
+        self._tap = _Tap(stage, scenario.end_ns, pins, outputs, evidence=evidence, c6=c6, target=self.target)
+        self._lab = _Lab(stage, scenario.end_ns, c6=c6, target=self.target)
         self._uart = _Output(stage, "uart.log")
         self._most_serial = QUALIFICATION_MAX_UART_BYTES if evidence else inf
         self._expected = _Expected(scenario, live=live, c6=c6)

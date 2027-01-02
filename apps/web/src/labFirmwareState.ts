@@ -9,6 +9,7 @@ import type { PinLabel } from './labPins'
 import { longestChipTime } from './labRecord'
 import { awaitedByText } from './openRunTexts'
 import { formatRevision, type RevisionMeta } from './RevisionSelect'
+import { formatFirmwarePin } from './firmwarePins'
 
 export function devices(capabilities: FirmwareCapabilities): FirmwareCapabilities['mcus'] {
   return capabilities.mcus.filter(mcu => capabilities.devices
@@ -21,9 +22,10 @@ export type ScenarioRow = { id: string; endNs: number; isTooLong: boolean; title
 
 function deriveScenarioSummary(scenario: FirmwareRun['scenario'], capabilities: FirmwareCapabilities, ref: string): string | undefined {
   const labels = pinLabels(capabilities, ref)
+  const target = capabilities.mcus.find(mcu => mcu.ref === ref)?.target ?? ''
   const describe = (items: { gpio: number }[], name: string) => {
     if (!items.length) return ''
-    const pins = [...new Set(items.map(item => labels[String(item.gpio)]?.name || `GPIO${item.gpio}`))]
+    const pins = [...new Set(items.map(item => labels[String(item.gpio)]?.name || formatFirmwarePin(target, item.gpio)))]
     return `${items.length} ${name}${items.length === 1 ? '' : 's'} (${pins.join(', ')})`
   }
   const parts = [describe(scenario.inputs ?? [], 'input'), describe(scenario.analog ?? [], 'analog input')]
@@ -46,6 +48,7 @@ export function scenarioRows(capabilities: FirmwareCapabilities, ref: string): S
 export function pinLabels(capabilities: FirmwareCapabilities, ref: string, options?: { injectableAnalog?: ReadonlySet<number> | number[] }): Record<string, PinLabel> {
   const labels: Record<string, PinLabel> = {}
   const nets = capabilities.mcus.find(mcu => mcu.ref === ref)?.pins ?? {}
+  const target = capabilities.mcus.find(mcu => mcu.ref === ref)?.target ?? ''
   const io = (capabilities.human_io ?? []).filter(part => part.mcu === ref && part.gpio !== null && part.traced)
   const analog = io.filter(part => part.kind === 'analog')
   const injectable = new Set(options?.injectableAnalog)
@@ -63,7 +66,7 @@ export function pinLabels(capabilities: FirmwareCapabilities, ref: string, optio
       labels[gpio] = { name: parts.map(part => part.ref).join(', '), order: io.indexOf(parts[0]),
         ...(analogPart && { kind: 'analog', scale: analogPart.scale, scopeIndex: ([1, 2, 3, 4] as const)[analog.indexOf(analogPart) % 4], liveSettable: injectable.has(Number(gpio)) }) }
     }
-    else if (net && net !== `GPIO${gpio}`) labels[gpio] = { name: net }
+    else if (net && net !== formatFirmwarePin(target, Number(gpio))) labels[gpio] = { name: net }
   }
   return labels
 }

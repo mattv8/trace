@@ -51,6 +51,14 @@ describe('LabDevice', () => {
     expect(html).toContain('No firmware for this revision.')
     expect(html).not.toContain('data-lab-reuse')
   })
+  it('uses the target upload profile for the empty prompt and picker', () => {
+    const html = render({
+      assignment: undefined, uploadOpen: true, mcu: { ref: 'U1', target: 'stm32f411ceu6', issues: [] }, flashBytes: 524288,
+      uploadProfile: { mode: 'single', family: 'STM32F4', roles: ['elf', 'raw'], accept: '.elf,.bin', max_flash_bytes: 524288, max_transfer_bytes: 4194304 },
+    })
+    expect(html).toContain('No firmware for this revision. Upload one .elf file or raw .bin flash image.')
+    expect(html).toContain('>Choose file</button>')
+  })
   it('shows issues', () => expect(render({ mcu: { ref: 'U1', target: 'esp32', issues: ['Fix pin'] } })).toContain('Fix pin'))
   it('hides power and reuse for a viewer and disables upload', () => {
     const html = render({ canWrite: false, assignment: undefined, reusable: { revision: 'abc', image: 'x', uploaded: null, scenarios: [] } })

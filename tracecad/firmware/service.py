@@ -31,6 +31,7 @@ from tracecad.esp32.flash import (
     validate_image,
 )
 from tracecad.firmware import human_io, presence, runs
+from tracecad.firmware.arm_image import validate_arm_image
 from tracecad.firmware.chips import chip_overview, with_statements
 from tracecad.firmware.inventory import (
     EMULATOR_PARTS,
@@ -41,6 +42,7 @@ from tracecad.firmware.inventory import (
     is_microcontroller,
     non_programmable,
     target_emulator,
+    target_max_image_bytes,
     target_module,
 )
 from tracecad.firmware.ledger import (
@@ -62,9 +64,16 @@ from tracecad.firmware.models import (
     C6_LIMITATIONS,
     LONGEST_NS,
     QUALIFICATION_NS,
+    STM32F4_LIMITATIONS,
     Scenario,
     check_evidence,
     validate_scenario,
+)
+from tracecad.firmware.pins import (
+    RENODE_STM32F4,
+    SCRIPTED_PROFILES,
+    VARIABLE_SIZE_PROFILES,
+    format_pin,
 )
 from tracecad.firmware.qualification import (
     circuit_digest,
@@ -194,7 +203,11 @@ def _verify_regular_image(path: Path, expected_size: int, expected_sha256: str, 
                 return None
             if profile:
                 source.seek(0)
-                validate_image(source.read(expected_size), profile=profile)
+                image = source.read(expected_size)
+                if profile == RENODE_STM32F4:
+                    validate_arm_image(image)
+                else:
+                    validate_image(image, profile=profile)
     except (OSError, ValueError):
         return None
     return (info.st_dev, info.st_ino), not info.st_mode & 0o222
@@ -238,7 +251,13 @@ def _validate_mcu_and_image(design: dict, ref: str, mcu: dict, size: int, *, reu
         if not isinstance(component.get("mcu"), dict) or component["mcu"].get("target") != mcu["target"]:
             raise Refusal("mcu-unsupported", "unsupported MCU must be explicitly declared")
     part = target_module(mcu["target"])
-    if part and size != part["flash_bytes"]:
+    if part and target_emulator(mcu["target"]) in VARIABLE_SIZE_PROFILES:
+        maximum = target_max_image_bytes(mcu["target"])
+        if not 1 <= size <= maximum:
+            message = ("invalid flash size" if reuse else
+                       f"Firmware image must be at most {maximum // (1024 * 1024)} MiB for {mcu['target']}")
+            raise Refusal("flash-size", message)
+    elif part and size != part["flash_bytes"]:
         message = ("invalid flash size" if reuse else
                    f"Flash image must be exactly {part['flash_bytes'] // (1024 * 1024)} MiB for {mcu['target']}")
         raise Refusal("flash-size", message)
@@ -255,8 +274,13 @@ def _require_supported(mcu: dict) -> None:
 def _check_image(target: str, image: bytes) -> None:
     if profile := target_emulator(target):
         try:
-            validate_image(image, profile=profile)
+            if profile == RENODE_STM32F4:
+                validate_arm_image(image, target=target)
+            else:
+                validate_image(image, profile=profile)
         except ValueError as error:
+            if profile == RENODE_STM32F4:
+                raise Refusal("image-invalid", f"Invalid firmware image for {target}: {error}") from error
             raise Refusal("image-invalid", f"Invalid flash image for {target}") from error
 
 
@@ -551,13 +575,28 @@ def _iso(value: float | None) -> str | None:
     return None if value is None else datetime.fromtimestamp(value, UTC).isoformat().replace("+00:00", "Z")
 
 
+def profile_presence_root(root: Path, profile: str) -> Path:
+    return root / "firmware-workers" / profile
+
+
 def c6_presence_root(root: Path) -> Path:
     """Keep C6 readiness separate, including when a classic-only worker owns this store."""
-    return root / "firmware-workers" / ESP32C6_PROFILE
+    return profile_presence_root(root, ESP32C6_PROFILE)
 
 
-def _profile(target: str, available: bool, c6_available: bool) -> dict:
+def _profile(target: str, available: bool, c6_available: bool, stm32_available: bool) -> dict:
     emulator = target_emulator(target)
+    if emulator == RENODE_STM32F4:
+        return {
+            "emulator": emulator, "available": stm32_available,
+            "bootloader_offset": None, "bootloader_limit": None,
+            "live": False, "interactive": False, "uart_input": False, "analog": False, "feedback": False,
+            "limitations": STM32F4_LIMITATIONS + " GPIO inputs must be scripted. No live mode, feedback, analog input, UART RX or networking.",
+            "upload": {"mode": "single", "family": "STM32F4", "roles": ["elf", "raw"],
+                       "accept": ".elf,.bin,application/octet-stream", "max_flash_bytes": 524_288,
+                       "max_transfer_bytes": 4_194_304, "flash_base": 0x0800_0000,
+                       "sram_base": 0x2000_0000, "sram_bytes": 131_072},
+        }
     c6 = emulator == ESP32C6_PROFILE
     return {"emulator": emulator, "available": c6_available if c6 else available,
             "bootloader_offset": bootloader_offset(emulator), "bootloader_limit": bootloader_limit(emulator),
@@ -582,7 +621,7 @@ def _injectable(root: Path, run: dict, pins: dict, state: dict | None = None) ->
 
 
 def _injectable_analog(root: Path, run: dict, pins: dict, state: dict | None = None) -> list[int]:
-    if run["kind"] != "live" or not accepts_commands(run):
+    if run["kind"] != "live" or not accepts_commands(run) or not is_classic_esp32_target(run["target"]):
         return []
     scenario = run["scenario"]
     if "network" in scenario or "coupled" in scenario:
@@ -615,7 +654,7 @@ def _signal_mismatch(scenario: dict, source: dict, destination: dict) -> str | N
         old = source["pins"].get(pin, "")
         new = destination["pins"].get(pin, "")
         if old != new:
-            return f"GPIO{pin}: source net {old!r}, destination net {new!r}"
+            return f"{format_pin(destination.get('target'), int(pin))}: source net {old!r}, destination net {new!r}"
     return None
 
 
@@ -650,10 +689,12 @@ class Lab:
 
     def _require_runtime(self, mcu: dict, kind: str) -> None:
         _require_supported(mcu)
-        if target_emulator(mcu["target"]) == ESP32C6_PROFILE:
+        emulator = target_emulator(mcu["target"])
+        if emulator in SCRIPTED_PROFILES:
             if kind == "live":
-                raise Refusal("unsupported-mode", "ESP32-C6 does not support live mode")
-            if self.origin != "local" and not presence.available(c6_presence_root(self.store.root), self.origin):
+                label = "ESP32-C6" if emulator == ESP32C6_PROFILE else "STM32F4"
+                raise Refusal("unsupported-mode", f"{label} does not support live mode")
+            if self.origin != "local" and not presence.available(profile_presence_root(self.store.root, emulator), self.origin):
                 raise FirmwareUnavailable()
         elif not self.available():
             raise FirmwareUnavailable()
@@ -686,7 +727,10 @@ class Lab:
     @contextmanager
     def _admit_run(self, name: str, expected: str, ref: str, kind: str):
         """Refuse an offline server before project lookup, and an offline target before ledger creation."""
-        if not self.available() and not presence.available(c6_presence_root(self.store.root), self.origin):
+        if not self.available() and not any(
+            presence.available(profile_presence_root(self.store.root, profile), self.origin)
+            for profile in SCRIPTED_PROFILES
+        ):
             raise FirmwareUnavailable()
         with self._admit(name, expected, "run") as project:
             mcu = _mcu(project["design"], ref)
@@ -725,8 +769,9 @@ class Lab:
         io_parts = human_io.parts(project["design"], rows)
         available = self.available()
         c6_available = presence.available(c6_presence_root(self.store.root), self.origin)
+        stm32_available = presence.available(profile_presence_root(self.store.root, RENODE_STM32F4), self.origin)
         return {"revision": project["revision"], "origin": self.origin, "available": available,
-                "profiles": {target: _profile(target, available, c6_available) for target in TARGETS},
+                "profiles": {target: _profile(target, available, c6_available, stm32_available) for target in TARGETS},
                 "mcus": rows, "targets": list(TARGETS),
                 "flash": {target: target_module(target)["flash_bytes"] for target in TARGETS},
                 "non_programmable": non_programmable(project["design"]),
@@ -864,6 +909,8 @@ class Lab:
                 stored = search.raw(parts["flash"])
             else:
                 _require_supported(mcu)
+                if profile == RENODE_STM32F4:
+                    raise Refusal("upload-invalid", "STM32F4 uses a single .elf or raw .bin image, not three-part assembly.")
                 flash_bytes = target_module(mcu["target"])["flash_bytes"]
                 _check_part_sizes(parts, flash_bytes, profile)
                 stored = search.build(parts, flash_bytes)
@@ -978,7 +1025,10 @@ class Lab:
 
     def register(self, name: str, expected: str, ref: str, flash_b64: str) -> dict:
         with self._write(name, expected, "write") as (project, ledger):
-            return self._assign(ledger, project, ref, _decode(flash_b64))
+            mcu = _mcu(project["design"], ref)
+            maximum = (target_max_image_bytes(mcu["target"])
+                       if target_emulator(mcu["target"]) in VARIABLE_SIZE_PROFILES else MAX_FLASH_BYTES)
+            return self._assign(ledger, project, ref, _decode(flash_b64, maximum))
 
     def build(self, name: str, expected: str, ref: str, bootloader_b64: str,
               partitions_b64: str, firmware_b64: str) -> dict:
@@ -987,6 +1037,8 @@ class Lab:
             _require_supported(mcu)
             flash_bytes = target_module(mcu["target"])["flash_bytes"]
             profile = target_emulator(mcu["target"])
+            if profile == RENODE_STM32F4:
+                raise Refusal("upload-invalid", "STM32F4 uses a single .elf or raw .bin image, not three-part assembly.")
             with tempfile.TemporaryDirectory(dir=ledger.root) as directory:
                 root = Path(directory)
                 paths, digests = {}, {}
@@ -1173,10 +1225,10 @@ class Lab:
             if not stat.S_ISREG(source_stat.st_mode):
                 raise ValueError("invalid source image")
             source_image = read_image(source_root, digest)
-            if len(source_image) != flash_bytes:
-                raise ValueError("invalid source image")
-            validate_image(source_image, profile=target_emulator(mcu["target"]))
-        except (OSError, ValueError) as error:
+            _validate_mcu_and_image(project["design"], ref, mcu, len(source_image), reuse=True)
+            _check_image(mcu["target"], source_image)
+            flash_bytes = len(source_image)
+        except (OSError, ValueError, Refusal) as error:
             raise Refusal("image-gone", "firmware image is no longer stored or invalid") from error
         images = destination_root / "images"
         destination = images / digest
@@ -1291,8 +1343,11 @@ class Lab:
             if not assignment or assignment["target"] != mcu["target"]:
                 raise Refusal("no-firmware", "assignment missing")
             flash = read_image(ledger.root, assignment["image"])
-            if len(flash) != target_module(mcu["target"])["flash_bytes"]:
+            if (target_emulator(mcu["target"]) not in VARIABLE_SIZE_PROFILES
+                    and len(flash) != target_module(mcu["target"])["flash_bytes"]):
                 raise Refusal("flash-size", "invalid ESP32 flash")
+            if target_emulator(mcu["target"]) in VARIABLE_SIZE_PROFILES:
+                _validate_mcu_and_image(design, ref, mcu, len(flash), reuse=True)
             _check_image(mcu["target"], flash)
             if kind == "live" and ledger.active("live"):
                 raise Conflict("already-on", "a device is already on")
@@ -1379,8 +1434,11 @@ class Lab:
             if kind == "qualification":
                 check_evidence(model)
             flash = read_image(ledger.root, image)
-            if len(flash) != target_module(mcu["target"])["flash_bytes"]:
+            if (target_emulator(mcu["target"]) not in VARIABLE_SIZE_PROFILES
+                    and len(flash) != target_module(mcu["target"])["flash_bytes"]):
                 raise Refusal("flash-size", "invalid ESP32 flash")
+            if target_emulator(mcu["target"]) in VARIABLE_SIZE_PROFILES:
+                _validate_mcu_and_image(project["design"], ref, mcu, len(flash), reuse=True)
             _check_image(mcu["target"], flash)
             project["account"].admit_run(ledger, source_run)
             with project["account"].publishing(ledger):

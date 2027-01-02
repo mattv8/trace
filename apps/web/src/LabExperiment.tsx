@@ -1,7 +1,14 @@
 import { useState } from 'react'
 import { injectablePins, type FirmwareRun } from './firmwareLive'
+import { formatFirmwarePin, isPortNamedTarget } from './firmwarePins'
 
 type Props = { run: FirmwareRun; pins: Record<string, string>; current: boolean; canWrite: boolean; unavailable: string; interactive: boolean; busy: boolean; notice: string; problem: string; onStart(): void; onInject(gpio: number, level: 0 | 1): void }
+
+/** The pin, then its net name unless that name only repeats the pin (as pinLabels drops it). */
+function pinOptionText(target: string, gpio: number, net: string | undefined): string {
+  const pin = isPortNamedTarget(target) ? formatFirmwarePin(target, gpio) : String(gpio)
+  return net && net !== formatFirmwarePin(target, gpio) ? `${pin} ${net}` : pin
+}
 
 export function LabExperiment({ run, pins, current, canWrite, unavailable, interactive, busy, notice, problem, onStart, onInject }: Props) {
   const [pin, setPin] = useState('')
@@ -17,7 +24,7 @@ export function LabExperiment({ run, pins, current, canWrite, unavailable, inter
     {startReason && <p id="firmware-experiment-reason" className="muted">{startReason}</p>}
     {run.kind === 'experiment' && interactive && <section id="firmware-injection">
       <h3>Experiment input</h3>
-      <label>Injectable GPIO <select className="field-quiet" value={pin} onChange={event => setPin(event.target.value)}><option value="">Select pin</option>{freePins.map(value => <option key={value} value={value}>{value} {pins[value]}</option>)}</select></label>
+      <label>Injectable GPIO <select className="field-quiet" value={pin} onChange={event => setPin(event.target.value)}><option value="">Select pin</option>{freePins.map(value => <option key={value} value={value}>{pinOptionText(run.target ?? '', Number(value), pins[value])}</option>)}</select></label>
       <div id="firmware-injection-toolbar" className="toolbar">
         <button className="btn" type="button" disabled={!!injectionReason} onClick={() => onInject(Number(pin), 1)}>Inject high</button>
         <button className="btn" type="button" disabled={!!injectionReason} onClick={() => onInject(Number(pin), 0)}>Inject low</button>

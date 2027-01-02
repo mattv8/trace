@@ -137,6 +137,8 @@ subdirectories with the built `bootloader.bin`, `partitions.bin` and
 `firmware.bin` files. See [the ESP32-C6 fixture build](firmware/esp32_guest/lab_c6/README.md)
 for the C6 binaries. The stack test assembles its own raw flash image for the
 raw upload case.
+The Cortex-M4 guest fixture at `firmware/stm32_guest/lab_stm32f4` uses
+`clang --target=arm-none-eabi` and `lld`.
 
 Before you change a part model, the compiler, the closed loop of firmware and
 circuit, or a test that runs ngspice, read

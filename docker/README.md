@@ -88,6 +88,13 @@ from Ubuntu's identical copy, and `/opt/kisi/SOURCE` says where its complete sou
 is: in the same release, then on kisi's page. System package notices are in
 `/usr/share/doc`, and Node dependency notices in the respective
 `/app/tools/mcu/node_modules` packages. Trace's license is `/app/LICENSE`.
+Renode's pre-extracted .NET bundle is in `/opt/renode/bundle`; its ARM
+translation library is in `/opt/renode/tlib`. The compatibility loader is
+`/opt/renode/librenode_noexec.so`, and `/opt/renode/renode-runtime.json`
+records file digests and the bundle file count and digest. The bundle digest
+hashes sorted `bundle/`-relative-to-`/opt/renode` paths, a space, each file's
+SHA-256 and a newline. These files are not writable by the
+runtime user.
 Upstream source: https://github.com/renode/renode/tree/v1.16.1,
 https://github.com/fipsi7/esp_qemu (commit above, the Espressif fork),
 https://sourceforge.net/projects/ngspice/files/ng-spice-rework/old-releases/45.2/

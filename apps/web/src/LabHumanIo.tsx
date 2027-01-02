@@ -4,8 +4,10 @@ import type { IoReading } from './labHumanIo'
 import { formatScaledVoltage } from './labPins'
 import { useHold } from './useHold'
 import './LabHumanIo.css'
+import { formatFirmwarePin } from './firmwarePins'
 
 type Props = {
+  target?: string
   readings: IoReading[]
   live: boolean
   pressed: ReadonlySet<string>
@@ -66,7 +68,7 @@ function presets(part: HumanIoPart): [string, number][] {
   return [['0 V', 0], ['1.65 V', 1650], ['3.3 V', 3300]]
 }
 
-function AnalogTile({ reading, injectableAnalog, onAnalog, onDragAnalog }: Pick<Props, 'injectableAnalog' | 'onAnalog' | 'onDragAnalog'> & { reading: IoReading }) {
+function AnalogTile({ reading, target = '', injectableAnalog, onAnalog, onDragAnalog }: Pick<Props, 'target' | 'injectableAnalog' | 'onAnalog' | 'onDragAnalog'> & { reading: IoReading }) {
   const { part } = reading
   const sliderId = `lab-io-analog-${part.ref}`
   const noteId = `lab-io-analog-note-${part.ref}`
@@ -148,7 +150,7 @@ function AnalogTile({ reading, injectableAnalog, onAnalog, onDragAnalog }: Pick<
         {presets(part).map(([label, mv]) => <button type="button" key={label} disabled={!allowed} aria-pressed={value === mv} onClick={() => { change(mv); finish() }}>{label}</button>)}
       </div>
     </div>
-    {!allowed && <p id={noteId} className="lab-io-note muted">{part.gpio === null ? 'This input is not connected to a GPIO.' : !onAnalog ? 'Analog control is unavailable for this session.' : `GPIO${part.gpio} is not available for analog input.`}</p>}
+    {!allowed && <p id={noteId} className="lab-io-note muted">{part.gpio === null ? 'This input is not connected to a GPIO.' : !onAnalog ? 'Analog control is unavailable for this session.' : `${formatFirmwarePin(target, part.gpio)} is not available for analog input.`}</p>}
   </>
 }
 
@@ -165,7 +167,7 @@ function Readout({ reading }: { reading: IoReading }) {
   </div>
 }
 
-export function LabHumanIo({ readings, live, pressed, blocked, onPress, onRelease, restart, board, view, onView, problem, injectableAnalog, onAnalog, onDragAnalog, linkedGpios, onHoverGpio }: Props) {
+export function LabHumanIo({ target, readings, live, pressed, blocked, onPress, onRelease, restart, board, view, onView, problem, injectableAnalog, onAnalog, onDragAnalog, linkedGpios, onHoverGpio }: Props) {
   return <section id="lab-io" className="panel" aria-labelledby="lab-io-title" data-replay={!live || undefined} data-empty={!readings.length || undefined}>
     <div className="lab-io-head">
       <h3 id="lab-io-title" className="section-title">Board I/O</h3>
@@ -186,7 +188,7 @@ export function LabHumanIo({ readings, live, pressed, blocked, onPress, onReleas
               <Glyph reading={reading} /><span><span className="mono">{part.ref}</span> {part.label}</span><span className="lab-io-state">Restart</span>
             </button><p id={noteId} className="lab-io-note muted">{reading.line}</p></>
               : live && part.kind === 'button' ? <HoldButton reading={reading} held={pressed.has(part.ref)} reason={blocked(part)} onPress={onPress} onRelease={onRelease} />
-                : live && part.kind === 'analog' ? <AnalogTile reading={reading} injectableAnalog={injectableAnalog} onAnalog={onAnalog} onDragAnalog={onDragAnalog} />
+                : live && part.kind === 'analog' ? <AnalogTile target={target} reading={reading} injectableAnalog={injectableAnalog} onAnalog={onAnalog} onDragAnalog={onDragAnalog} />
                   : <Readout reading={reading} />}
           </li>
         })}</ul>

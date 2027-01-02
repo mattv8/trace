@@ -31,7 +31,18 @@ export type HumanIoPart = { ref: string; kind: 'led' | 'relay' | 'button' | 'res
 export type LiveSessionState = { began: string | null; elapsed_ms: number | null; limit_ms: number; reached_ns?: number | null; stopping: boolean; ended: string | null; reason: string | null }
 export type SessionPhase = 'off' | 'waiting' | 'starting' | 'on' | 'stopping'
 export type FirmwareLiveAnswer = { run: Pick<FirmwareRun, 'id' | 'revision' | 'ref' | 'kind' | 'status' | 'checks'>; phase: SessionPhase; session: LiveSessionState | null; events: FirmwareEvent[]; next: number; more: boolean; serial: { data: string; next: number; bytes: number; truncated: boolean } | null; serial_allowed: boolean; injectable: number[]; injectable_analog?: number[] }
-type FirmwareProfile = { available: boolean; live: boolean; interactive?: boolean }
+export type FirmwareUploadFormatProfile = {
+  mode: 'single'
+  family: string
+  roles: ('elf' | 'raw')[]
+  accept: string
+  max_flash_bytes: number
+  max_transfer_bytes: number
+  flash_base?: number
+  sram_base?: number
+  sram_bytes?: number
+}
+type FirmwareProfile = { available: boolean; live: boolean; interactive?: boolean; upload?: FirmwareUploadFormatProfile; uart_input?: boolean; analog?: boolean; feedback?: boolean; limitations?: string }
 export type FirmwareCapabilities = { revision: string; origin: 'hosted' | 'local'; available?: boolean; profiles?: Record<string, FirmwareProfile>; mcus: { ref: string; target: string; mpn?: string; pins: Record<string, string>; issues: string[] }[]; runs: FirmwareRun[]; targets?: string[]; flash?: Record<string, number>; assignments?: Record<string, { target: string; image: string }>; scenarios?: Record<string, Record<string, { digest: string; scenario: FirmwareScenario }>>; scenario_notes?: Record<string, Record<string, { title?: string | null; summary?: string | null }>>; devices?: string[]; uploads?: Record<string, FirmwareUpload>; times?: Record<string, FirmwareTimes>; endings?: FirmwareEndings; limits?: { start_ns: number; live_seconds: number; serial_bytes: number; longest_ns?: number; qualification_ns?: number }; human_io?: HumanIoPart[] }
 
 export const FIRMWARE_UNAVAILABLE = 'Firmware runs are not available on this server.'
@@ -44,11 +55,13 @@ export function firmwareUnavailableReason(capabilities: Partial<Pick<FirmwareCap
 }
 
 export function firmwareSupportsLive({ profiles }: Pick<FirmwareCapabilities, 'profiles'>, target: string): boolean {
-  return profiles?.[target]?.live ?? target !== C6_TARGET
+  const profile = profiles?.[target]
+  return profile ? profile.live === true : target !== C6_TARGET
 }
 
 export function firmwareSupportsInteractive({ profiles }: Pick<FirmwareCapabilities, 'profiles'>, target: string): boolean {
-  return profiles?.[target]?.interactive ?? target !== C6_TARGET
+  const profile = profiles?.[target]
+  return profile ? profile.interactive === true : target !== C6_TARGET
 }
 export type FirmwareTrace = {
   events: FirmwareEvent[]; next: number; more: boolean

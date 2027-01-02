@@ -161,6 +161,38 @@ CLASSIC_TARGET = "esp32-mini-1-n4"
 C6_TARGET = "esp32-c6-mini-1-n4"
 
 
+def test_stm32_only_worker_advertises_and_releases_lease(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    store.list = list
+    place, = worker.execution.places([tmp_path])
+
+    class Backend(FakeBackend):
+        def ready(self, *, profile="qemu-esp32"):
+            return profile == "renode-stm32f4"
+
+    lease = presence.Lease(tmp_path, "hosted")
+    serving = worker.Serving(store, "hosted", {place: Backend()}, lease, 4)
+    monkeypatch.setattr(serving, "_reconcile", lambda now: None)
+    try:
+        serving.emulators[place].answers()
+        serving.step()
+        readiness = serving._profile_readiness["renode-stm32f4"]
+        assert readiness.lease.held
+        assert presence.available(tmp_path / "firmware-workers" / "renode-stm32f4", "hosted")
+        assert not lease.held and not serving._c6.lease.held
+        row = {"id": "stm", "target": "stm32f411ceu6", "kind": "qualification",
+               "scenario": {"end_ns": 100}, "submitted": 0, "work": {}}
+        serving._enter("test", [row])
+        entry = serving._entries["test", "stm"]
+        serving._ready_places()
+        assert entry.job.eligible == (place,)
+        serving._leave(entry)
+    finally:
+        serving.close()
+        lease.release()
+    assert not readiness.lease.held
+
+
 @pytest.fixture
 def placement(tmp_path, monkeypatch):
     """Use the worker queue and real scheduler, stopping before launching a guest thread."""

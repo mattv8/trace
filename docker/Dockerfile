@@ -303,6 +303,62 @@ COPY tracecad/ tracecad/
 COPY examples/ examples/
 COPY firmware/rmt_host/ firmware/rmt_host/
 COPY tools/renode/ tools/renode/
+RUN --network=none <<'SH'
+set -eu
+cat > /tmp/capture.cpp <<'CPP'
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <cstring>
+typedef void* (*Loader)(const char*, int);
+static void* capture(const char* path, int flags) {
+    static Loader load = (Loader)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.34");
+    if (path && strstr(path, "0-Antmicro.Renode.translate-arm-m-le.so")) {
+        int in = open(path, O_RDONLY);
+        int out = open("/opt/renode/tlib/Antmicro.Renode.translate-arm-m-le.so", O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        char buf[8192]; ssize_t n;
+        if (in < 0 || out < 0) _exit(1);
+        while ((n = read(in, buf, sizeof(buf))) > 0) {
+            ssize_t written = 0;
+            while (written < n) {
+                ssize_t count = write(out, buf + written, n - written);
+                if (count <= 0) _exit(1);
+                written += count;
+            }
+        }
+        if (n < 0 || close(in) || close(out)) _exit(1);
+    }
+    return load(path, flags);
+}
+extern "C" void* dlopen(const char* path, int flags) { return capture(path, flags); }
+extern "C" void* dlsym(void* handle, const char* name) {
+    if (name && !strcmp(name, "dlopen")) return (void*)&capture;
+    typedef void* (*Lookup)(void*, const char*);
+    return ((Lookup)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34"))(handle, name);
+}
+CPP
+mkdir -p /opt/renode/bundle /opt/renode/tlib /tmp/build-home
+g++ -shared -fPIC -O2 /tmp/capture.cpp -o /tmp/capture.so -ldl
+# The upstream platform's SVD is downloaded from the network; register tags
+# are unnecessary for extraction and the build runs offline.
+sed '/ApplySVD @https:/d' /opt/renode/platforms/cpus/stm32f4.repl > /tmp/stm32f4-offline.repl
+HOME=/tmp/build-home LD_PRELOAD=/tmp/capture.so DOTNET_BUNDLE_EXTRACT_BASE_DIR=/opt/renode/bundle DOTNET_EnableDiagnostics=0 \
+  python3 -c 'import subprocess; p=subprocess.Popen(["/opt/renode/renode", "--disable-xwt", "--console", "-e", "mach create \"w\"; machine LoadPlatformDescription @/tmp/stm32f4-offline.repl; python \"import System; System.Environment.Exit(0)\""], stdin=subprocess.PIPE); p.wait(timeout=120); assert p.returncode == 0, p.returncode'
+test -s /opt/renode/tlib/Antmicro.Renode.translate-arm-m-le.so
+rm -rf /tmp/*
+g++ -shared -fPIC -O2 tools/renode/noexec_shim.cpp -o /opt/renode/librenode_noexec.so -ldl
+python3 -c 'import hashlib,json,pathlib
+r=pathlib.Path("/opt/renode")
+digest=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+files=sorted((p for p in (r/"bundle").rglob("*") if p.is_file()), key=lambda p: p.relative_to(r).as_posix())
+data="".join(f"{p.relative_to(r).as_posix()} {digest(p)}\n" for p in files)
+manifest={name:digest(r/name) for name in ("renode","librenode_noexec.so","tlib/Antmicro.Renode.translate-arm-m-le.so")}
+manifest.update(bundle_files=len(files),bundle_sha256=hashlib.sha256(data.encode()).hexdigest())
+(r/"renode-runtime.json").write_text(json.dumps(manifest,indent=2)+"\n")'
+chown -R root:root /opt/renode/bundle /opt/renode/tlib /opt/renode/librenode_noexec.so /opt/renode/renode-runtime.json
+chmod -R a+rX,a-w /opt/renode/bundle /opt/renode/tlib /opt/renode/librenode_noexec.so /opt/renode/renode-runtime.json
+chmod 0444 /opt/renode/renode-runtime.json
+SH
 COPY tools/ngspice/check.sh tools/ngspice/check.sh
 COPY --from=mcu /app/tools/mcu/ tools/mcu/
 COPY docker/scripts/smoke.sh docker/scripts/smoke.sh

@@ -3,6 +3,7 @@
 import re
 
 from tracecad.firmware.inventory import target_emulator
+from tracecad.firmware.pins import format_pin
 from tracecad.sim import models
 
 _NO_PIN = "Its pin is not connected to a microcontroller pin."
@@ -203,12 +204,12 @@ def _analog_rows(components, mcus, resistors, rails, rows):
                 ics = [p for p in components if p.get("ref", "").startswith("U")
                        and p["ref"] != mcu["ref"] and net in p.get("pins", {}).values()]
                 kind = "cc" if net.upper().startswith(("CC1", "CC2")) else "sensor" if ics else "pin"
-                ref = ics[0]["ref"] if len(ics) == 1 else f"{mcu['ref']}:GPIO{gpio}"
+                ref = ics[0]["ref"] if len(ics) == 1 else f"{mcu['ref']}:{format_pin(mcu.get('target'), gpio)}"
                 label, via, default, scale = net, None, 0 if kind == "cc" else 1650, None
             else:
                 continue
             if ref in used_refs:
-                ref = f"{mcu['ref']}:GPIO{gpio}"
+                ref = f"{mcu['ref']}:{format_pin(mcu.get('target'), gpio)}"
                 while ref in used_refs:
                     ref += "_"
             used_refs.add(ref)

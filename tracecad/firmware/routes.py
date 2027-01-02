@@ -128,7 +128,7 @@ class Stop(Payload):
 class Inject(Payload):
     expected: Revision
     run_id: Revision
-    gpio: Annotated[int, Field(ge=0, le=39)]
+    gpio: Annotated[int, Field(ge=0, le=127)]
     level: Annotated[int, Field(strict=True, ge=0, le=1)] | None = None
     mv: Annotated[int, Field(strict=True, ge=0, le=3300)] | None = None
 
